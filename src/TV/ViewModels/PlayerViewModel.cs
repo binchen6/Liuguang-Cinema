@@ -1975,7 +1975,7 @@ public sealed partial class PlayerViewModel : ObservableObject, IDisposable
 
             SnapshotUpdated?.Invoke(this, IsMusicMode
                 ? snapshot with { IsPlaying = decision.EffectivePlaying, TimeMs = decision.DisplayPositionMs, PositionPending = positionPending }
-                : snapshot with { PositionPending = positionPending });
+                : snapshot with { IsPlaying = decision.EffectivePlaying, PositionPending = positionPending });
 
             if (request.Kind == PlaybackKind.Vod)
             {

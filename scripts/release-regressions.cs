@@ -60,7 +60,8 @@ async Task CheckThrows<T>(Func<Task> action, string label) where T : Exception
 var stressIndex = Array.IndexOf(args, "--playback-stress");
 if (stressIndex >= 0)
 {
-    await PlaybackStabilityRegressions.RunAsync(args[stressIndex + 1], args[0], int.Parse(args[stressIndex + 2], CultureInfo.InvariantCulture), Check);
+    await PlaybackStabilityRegressions.RunAsync(args[stressIndex + 1], args[0], int.Parse(args[stressIndex + 2], CultureInfo.InvariantCulture), Check,
+        args.Contains("--playback-stress-auto-quality", StringComparer.Ordinal));
     Console.WriteLine($"{checks} playback stress checks passed");
     return;
 }
@@ -545,21 +546,38 @@ using (var localDanmakuHttp = new SourceHttpClient())
 long ClockStamp(double seconds) => (long)(seconds * Stopwatch.Frequency);
 var commentClock = new DanmakuClock();
 Check(commentClock.Sync(8, ClockStamp(1), 1, true, ClockStamp(1)), "Danmaku initializes from the media clock");
-for (var frame = 1; frame <= 120; frame++) commentClock.Step(ClockStamp(1 + frame / 60d));
+for (var frame = 1; frame <= 240; frame++) commentClock.Step(ClockStamp(1 + frame / 60d));
 var heldClock = commentClock.Time;
-Check(heldClock is > 9.4 and < 9.601, "Danmaku bounds extrapolation when the media silently stops");
+Check(heldClock is > 10.4 and < 10.601, "Danmaku bounds extrapolation when the media silently stops");
 Check(!commentClock.Sync(8, ClockStamp(3), 1, true, ClockStamp(3)), "Repeated native PTS does not reset the lane cursor");
 commentClock.Hold();
 commentClock.Step(ClockStamp(4));
 Check(commentClock.Time == heldClock, "Danmaku motion freezes while paused or settling after a seek");
-Check(!commentClock.Sync(9.5, ClockStamp(4), 2, true, ClockStamp(4)), "A rate change keeps live comments");
+Check(!commentClock.Sync(10.5, ClockStamp(4), 2, true, ClockStamp(4)), "A rate change keeps live comments");
 var motion = commentClock.Motion;
 Check(motion.At(ClockStamp(4.0083)) > motion.From && motion.At(ClockStamp(4.0166)) > motion.At(ClockStamp(4.0083)) &&
-      motion.At(ClockStamp(6)) == motion.To, "Composed danmaku has continuous sub-frame movement and a bounded end timestamp");
+      motion.At(ClockStamp(7)) == motion.To, "Composed danmaku has continuous sub-frame movement and a bounded end timestamp");
 commentClock.Step(ClockStamp(4.1));
-Check(commentClock.Time > heldClock && commentClock.Time < 9.85 &&
+Check(commentClock.Time > heldClock && commentClock.Time < 10.85 &&
     commentClock.Sync(3, ClockStamp(4.2), 2, true, ClockStamp(4.2)) && commentClock.Time == 3,
     "Danmaku slews forward through rate changes and resets on a confirmed backward jump");
+{
+    var jitterClock = new DanmakuClock();
+    var stops = 0;
+    for (var frame = 0; frame < 120 * 240; frame++)
+    {
+        var elapsed = frame / 240d;
+        var stamp = ClockStamp(100 + elapsed);
+        if (frame % 36 == 0)
+        {
+            var phase = (int)(elapsed / 15) % 2 == 0 ? 0 : -0.8;
+            jitterClock.Sync(Math.Max(0, Math.Floor(elapsed) + phase), stamp, 1, true, stamp);
+        }
+        jitterClock.Step(stamp);
+        if (jitterClock.Motion.DurationSeconds <= 0 || jitterClock.Motion.Elapsed(stamp) >= jitterClock.Motion.DurationSeconds) stops++;
+    }
+    Check(stops == 0, "Sparse PTS with periodic phase corrections never produces a zero-length danmaku motion plan");
+}
 foreach (var refresh in new[] { 60, 120, 240 })
 {
     var coarseClock = new DanmakuClock();

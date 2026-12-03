@@ -16,7 +16,7 @@ internal sealed class DanmakuClock
     // Native adaptive demuxers can publish PTS only once per second. A shorter
     // horizon stops compositor motion between valid samples during normal playback.
     // Explicit pause/buffering/seek still calls Hold immediately.
-    private const double PredictionWindow = 1.5;
+    private const double PredictionWindow = 2.5;
     private double _sample;
     private long _sampleStamp;
     private double _rate = 1;
@@ -74,14 +74,16 @@ internal sealed class DanmakuClock
             else
             {
                 var target = _sample + Math.Clamp(Stopwatch.GetElapsedTime(_sampleStamp, now).TotalSeconds, 0, PredictionWindow) * _rate;
-                if (target - Time > 0.85)
+                if (target - Time > 2.5 * _rate)
                 {
                     Time = target;
                     discontinuity = true;
                 }
-                var speed = _rate * Math.Clamp(1 + (target - Time) * 2, 0, 1.5);
-                var room = Math.Max(0, _sample + PredictionWindow * _rate + 0.04 - Time);
-                var seconds = speed > 0 ? Math.Min(PredictionWindow, room / speed) : 0;
+                // Phase correction must never stop motion while samples are fresh.
+                // Deriving the deadline from phase error produced zero-length plans
+                // every few segments when native PTS trailed the interpolated clock.
+                var speed = _rate * Math.Clamp(1 + (target - Time) * 0.1, 0.95, 1.05);
+                var seconds = Math.Max(0, PredictionWindow - Stopwatch.GetElapsedTime(_sampleStamp, now).TotalSeconds);
                 Motion = new(now, Time, Time + speed * seconds, seconds);
             }
         }

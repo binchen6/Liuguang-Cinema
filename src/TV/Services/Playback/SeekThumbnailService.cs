@@ -364,6 +364,9 @@ internal sealed class SeekThumbnailService : IDisposable
             _media.AddOption(":no-audio");
             _media.AddOption(":no-spu");
             _media.AddOption(":no-video-title-show");
+            // A 288px preview needs one stable light rendition, not ABR ramp-up
+            // and repeated decoder/segment switches toward the main video's quality.
+            _media.AddOption(":adaptive-logic=lowest");
             _media.AddOption(":avcodec-threads=4");
             _media.AddOption(":avcodec-fast");
             _media.AddOption(":avcodec-skiploopfilter=all");

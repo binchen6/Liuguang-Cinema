@@ -22,7 +22,7 @@ using TV.Services.Playback;
 
 internal static class PlaybackStabilityRegressions
 {
-    internal static async Task RunAsync(string file, string output, int seconds, Action<bool, string> check)
+    internal static async Task RunAsync(string file, string output, int seconds, Action<bool, string> check, bool automaticQuality = false)
     {
         using var deadline = new CancellationTokenSource(TimeSpan.FromSeconds(seconds * 2 + 180));
         var token = deadline.Token;
@@ -65,7 +65,7 @@ internal static class PlaybackStabilityRegressions
             {
                 var original = request.Copy();
                 request = await services!.Playback.ResolveAsync(request, new QualityOption("自动", 0), _ => Task.FromResult(false), token);
-                var quality = request.AvailableQualities?.Where(q => q.Height is > 0 and <= 1080).OrderByDescending(q => q.Height).FirstOrDefault();
+                var quality = automaticQuality ? null : request.AvailableQualities?.Where(q => q.Height is > 0 and <= 1080).OrderByDescending(q => q.Height).FirstOrDefault();
                 if (quality is not null)
                     request = await services.Playback.ResolveAsync(original, quality, _ => Task.FromResult(false), token);
                 else if (!HlsManifest.IsPlaylist(file, null) && !DashManifest.IsPlaylist(file, null)) request.Url = proxyUrl;

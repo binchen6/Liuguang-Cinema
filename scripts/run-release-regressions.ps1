@@ -6,6 +6,7 @@ param(
     [switch]$VerifyPython,
     [switch]$VerifyBundledRuntimes,
     [string]$PlaybackStressMedia,
+    [switch]$PlaybackStressAutoQuality,
     [ValidateRange(20, 600)][int]$PlaybackStressSeconds = 90
 )
 
@@ -48,6 +49,7 @@ try {
             $stressUri.AbsoluteUri
         } else { (Get-Item -LiteralPath $PlaybackStressMedia).FullName }
         $launchArgs += @('--playback-stress', $stressAddress, [string]$PlaybackStressSeconds)
+        if ($PlaybackStressAutoQuality) { $launchArgs += '--playback-stress-auto-quality' }
     }
     & $dotnet @launchArgs
     $regressionExitCode = $LASTEXITCODE
