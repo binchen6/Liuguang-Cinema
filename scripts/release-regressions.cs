@@ -2111,6 +2111,48 @@ using (var thumbnailDeadline = new CancellationTokenSource(TimeSpan.FromSeconds(
           thumbnails.TryPeekCached(media, 2400, 12000, out var cached) && ReferenceEquals(cached, warm),
         "Cold and warm native thumbnail seeks return opaque pixels from the requested timeline position");
 }
+{
+    var requests = new List<long>();
+    var shown = new List<long>();
+    var pending = new TaskCompletionSource<SeekThumbnail?>();
+    var first = new SeekThumbnail(1, 1, [0, 0, 0, 255], 1000);
+    var queue = new SeekThumbnailQueue(frame => shown.Add(frame.TimestampMs))
+    {
+        Provider = (target, _, _) => { requests.Add(target); return pending.Task; },
+        CachePeek = (target, _) => target == 1000 ? first : null
+    };
+    queue.Request(1000, 12000);
+    queue.Request(2000, 12000);
+    queue.Request(3000, 12000);
+    queue.Request(1000, 12000);
+    pending.SetResult(first with { TimestampMs = 2000 });
+    Check(requests.SequenceEqual(new long[] { 2000 }) && shown.SequenceEqual(new long[] { 1000 }),
+        "Returning to the visible thumbnail never paints an obsolete capture");
+
+    var slow = pending = new();
+    queue.Request(4000, 12000);
+    queue.Request(5000, 12000);
+    queue.Request(6000, 12000);
+    pending = new();
+    slow.SetResult(first with { TimestampMs = 4000 });
+    pending.SetResult(first with { TimestampMs = 6000 });
+    Check(requests.SequenceEqual(new long[] { 2000, 4000, 6000 }) && shown.Last() == 6000,
+        "Cold thumbnail capture starts immediately and continuous movement coalesces to the latest target");
+    pending = new();
+    queue.Request(7000, 12000);
+    queue.Reset();
+    pending.SetResult(first with { TimestampMs = 7000 });
+    Check(shown.Last() == 6000, "Closing the preview discards even a provider that finishes after cancellation");
+
+    var retryRequests = 0;
+    var retryQueue = new SeekThumbnailQueue(frame => shown.Add(frame.TimestampMs))
+    {
+        Provider = (target, _, _) => Task.FromResult(++retryRequests == 1 ? null : first with { TimestampMs = target })
+    };
+    retryQueue.Request(8000, 12000);
+    Check(retryRequests == 2 && shown.Last() == 8000,
+        "A transient fast thumbnail failure retries immediately once without a fixed backoff delay");
+}
 using (var bailian = new BailianSubtitleService(database, new BailianMusicFixture()))
 {
     var cues = new[] { new SubtitleCue(TimeSpan.FromSeconds(1), TimeSpan.FromSeconds(2), "Hallo"),
@@ -3198,19 +3240,26 @@ Check(!opticsCs.Contains("玻璃光效初始化", StringComparison.Ordinal) &&
     using (var resyncCts = new CancellationTokenSource(TimeSpan.FromSeconds(15)))
     {
         resyncPlayer.SetVolume(0);
+        var nativeSeeks = 0;
+        resyncPlayer.LibVLC.Log += (_, e) =>
+        {
+            if (e.Module == "avcodec" && e.Message.StartsWith("DEMUX_SET_TIME:", StringComparison.Ordinal))
+                Interlocked.Increment(ref nativeSeeks);
+        };
         await resyncPlayer.PlayAsync(new PlaybackRequest
         {
             Kind = PlaybackKind.Vod, Title = "音频时钟重同步验证", Url = new Uri(syncWave).AbsoluteUri,
-            IsMusic = true, UseAvformatDemuxer = true
+            IsMusic = true, UseAvformatDemuxer = true, StartPositionMs = 4000, KnownDurationMs = 12000
         }, resyncCts.Token);
         PlayerSnapshot snap;
         while (true)
         {
             snap = await resyncPlayer.ReadSnapshotAsync(resyncCts.Token);
-            if (snap.State == VLCState.Playing && snap.AudioTrack >= 0 && snap.TimeMs >= 300) break;
+            if (snap.State == VLCState.Playing && snap.AudioTrack >= 0 && !snap.PositionPending && snap.TimeMs >= 4000) break;
             await Task.Delay(50, resyncCts.Token);
         }
         var originalTrack = snap.AudioTrack;
+        Check(nativeSeeks == 1 && snap.TimeMs < 6000, "History resume opens at the requested audio clock with a single native seek");
         var originalGen = snap.MediaGeneration;
         var timeBefore = snap.TimeMs;
         var disabled = await resyncPlayer.SelectTrackAsync(subtitle: false, id: -1);
@@ -3279,6 +3328,9 @@ Check(!opticsCs.Contains("玻璃光效初始化", StringComparison.Ordinal) &&
     }
     var uncachedOffset = WeakNetworkFixture.RangeVideoSize - 4096L;
     var cachedHitBefore = blockCache is not null && blockCache.HasCachedBlockAt(0);
+    Check(blockCache?.TryGetCachedRange(0, 4095)?.Sum(chunk => chunk.Length) == 4096 &&
+          blockCache.TryGetCachedRange(0, uncachedOffset) is null,
+        "A preview range that starts in RAM cannot fetch its missing tail through the playback cache");
     using (var previewReq = new HttpRequestMessage(HttpMethod.Get, previewAddr))
     {
         previewReq.Headers.Range = new RangeHeaderValue(uncachedOffset, uncachedOffset + 4095);

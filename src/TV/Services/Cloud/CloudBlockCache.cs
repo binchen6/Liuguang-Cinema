@@ -34,6 +34,7 @@ internal sealed class CloudBlockCache : IDisposable
         private int _activeReaders;
         private bool _completed;
         private bool _recycled;
+        private bool _sharedWithClient;
         private Exception? _error;
 
         public ProgressiveBlock(long blockIndex, int expectedLength, bool isPrefetch = false, byte[]? recycledBuffer = null)
@@ -55,9 +56,22 @@ internal sealed class CloudBlockCache : IDisposable
             buffer = null;
             lock (_sync)
             {
-                if (_recycled || !_completed || _activeReaders > 0 || Buffer.Length != expectedLength) return false;
+                if (_recycled || _sharedWithClient || !_completed || _activeReaders > 0 || Buffer.Length != expectedLength) return false;
                 _recycled = true;
                 buffer = Buffer;
+                return true;
+            }
+        }
+
+        public bool TryShare(int offset, int length, out ReadOnlyMemory<byte> bytes)
+        {
+            lock (_sync)
+            {
+                bytes = default;
+                if (_recycled || _error is not null || length > _written - offset) return false;
+                // Appends only touch unwritten bytes. A response can outlive cache eviction.
+                _sharedWithClient = true;
+                bytes = Buffer.AsMemory(offset, length);
                 return true;
             }
         }
@@ -391,8 +405,24 @@ internal sealed class CloudBlockCache : IDisposable
         return _blocks.TryGetValue(blockIndex, out var block) && block.Error is null;
     }
 
-    public Stream OpenRangeStream(long start, long endInclusive, bool isPreview = false) =>
-        new RangeReaderStream(this, start, endInclusive, isPreview);
+    internal List<ReadOnlyMemory<byte>>? TryGetCachedRange(long start, long endInclusive)
+    {
+        if (IsDisposed || start < 0 || endInclusive < start || endInclusive >= _totalLength) return null;
+        if (endInclusive / _blockSize - start / _blockSize >= _blocks.Count) return null;
+        var chunks = new List<ReadOnlyMemory<byte>>();
+        while (start <= endInclusive)
+        {
+            var index = start / _blockSize;
+            var offset = (int)(start % _blockSize);
+            var length = (int)Math.Min(_blockSize - offset, endInclusive - start + 1);
+            if (!_blocks.TryGetValue(index, out var block) || !block.TryShare(offset, length, out var bytes)) return null;
+            chunks.Add(bytes);
+            start += length;
+        }
+        return chunks;
+    }
+
+    public Stream OpenRangeStream(long start, long endInclusive) => new RangeReaderStream(this, start, endInclusive);
 
     internal void NotifyDemandBlock(long blockIndex, int offsetInBlock = 0)
     {
@@ -456,7 +486,7 @@ internal sealed class CloudBlockCache : IDisposable
             return _prefetchCts.Token;
     }
 
-    private ProgressiveBlock GetOrStartBlock(long blockIndex, bool isDemand, int offsetInBlock = 0, bool isPreview = false)
+    private ProgressiveBlock GetOrStartBlock(long blockIndex, bool isDemand, int offsetInBlock = 0)
     {
         if (isDemand) NotifyDemandBlock(blockIndex, offsetInBlock);
 
@@ -477,7 +507,7 @@ internal sealed class CloudBlockCache : IDisposable
         if (ReferenceEquals(actual, created))
         {
             EvictIfNeeded(blockIndex);
-            var fetchToken = isDemand || isPreview ? _lifetime.Token : CurrentPrefetchToken();
+            var fetchToken = isDemand ? _lifetime.Token : CurrentPrefetchToken();
             _ = FetchBlockAsync(blockIndex, created, isDemand, fetchToken);
         }
         else
@@ -761,7 +791,7 @@ internal sealed class CloudBlockCache : IDisposable
         _refreshLock.Dispose();
     }
 
-    private sealed class RangeReaderStream(CloudBlockCache cache, long start, long endInclusive, bool isPreview = false) : Stream
+    private sealed class RangeReaderStream(CloudBlockCache cache, long start, long endInclusive) : Stream
     {
         private readonly long _start = start;
         private long _position = start;
@@ -778,30 +808,25 @@ internal sealed class CloudBlockCache : IDisposable
             var remainingInRange = _endExclusive - _position;
             var slice = buffer.Length > remainingInRange ? buffer[..(int)remainingInRange] : buffer;
 
-            // Preview thumbnail probes must not shift demand cursor or cancel main playback lookahead.
-            var block = cache.GetOrStartBlock(blockIndex, isDemand: !isPreview, offsetInBlock: offsetInBlock, isPreview: isPreview);
-
-            if (!isPreview && blockIndex != _lastLookaheadBlock)
+            while (true)
             {
-                _lastLookaheadBlock = blockIndex;
-                cache.ScheduleLookahead(blockIndex, _maxBlockIndex);
-            }
-
-            try
-            {
-                var read = await block.ReadAsync(offsetInBlock, slice, cancellationToken).ConfigureAwait(false);
-                _position += read;
-                if (!isPreview) cache.RecordConsumption(read);
-                return read;
-            }
-            catch (OperationCanceledException) when (!cancellationToken.IsCancellationRequested && block.IsPrefetch)
-            {
-                // The block was a speculative prefetch cancelled by a concurrent seek; retry cleanly as a demand block
-                block = cache.GetOrStartBlock(blockIndex, isDemand: !isPreview, offsetInBlock: offsetInBlock, isPreview: isPreview);
-                var read = await block.ReadAsync(offsetInBlock, slice, cancellationToken).ConfigureAwait(false);
-                _position += read;
-                if (!isPreview) cache.RecordConsumption(read);
-                return read;
+                cancellationToken.ThrowIfCancellationRequested();
+                ObjectDisposedException.ThrowIf(cache.IsDisposed, cache);
+                var block = cache.GetOrStartBlock(blockIndex, isDemand: true, offsetInBlock: offsetInBlock);
+                if (blockIndex != _lastLookaheadBlock)
+                {
+                    _lastLookaheadBlock = blockIndex;
+                    cache.ScheduleLookahead(blockIndex, _maxBlockIndex);
+                }
+                try
+                {
+                    var read = await block.ReadAsync(offsetInBlock, slice, cancellationToken).ConfigureAwait(false);
+                    _position += read;
+                    cache.RecordConsumption(read);
+                    return read;
+                }
+                catch (OperationCanceledException) when (block.IsPrefetch && !cancellationToken.IsCancellationRequested && !cache.IsDisposed) { }
+                catch (ObjectDisposedException) when (!cache.IsDisposed) { } // Eviction raced the read.
             }
         }
 

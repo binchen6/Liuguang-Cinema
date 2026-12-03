@@ -15,21 +15,18 @@ public sealed partial class PlayerSeekBar : UserControl
 {
     private bool _updating;
     private int _inputVersion;
-    private int _thumbnailGeneration;
-    private long _thumbnailBucketMs = -1;
-    private long _displayedBucketMs = -1;
-    private long _retryAfterMs;
+    private readonly SeekThumbnailQueue _thumbnails;
     private uint _scrubPointerId;
-    private CancellationTokenSource? _thumbnailRequest;
     private WriteableBitmap? _reusableBitmap;
     private bool _hasPreviewImage;
     private double _previewX;
 
-    internal Func<long, long, CancellationToken, Task<SeekThumbnail?>>? ThumbnailProvider { get; set; }
-    internal Func<long, long, SeekThumbnail?>? ThumbnailCachePeek { get; set; }
+    internal Func<long, long, CancellationToken, Task<SeekThumbnail?>>? ThumbnailProvider { set => _thumbnails.Provider = value; }
+    internal Func<long, long, SeekThumbnail?>? ThumbnailCachePeek { set => _thumbnails.CachePeek = value; }
 
     public PlayerSeekBar()
     {
+        _thumbnails = new(DisplayThumbnail);
         InitializeComponent();
         Track.AddHandler(PointerPressedEvent, new PointerEventHandler(OnPointerPressed), true);
         Track.AddHandler(PointerEnteredEvent, new PointerEventHandler(OnPointerEntered), true);
@@ -145,6 +142,7 @@ public sealed partial class PlayerSeekBar : UserControl
             {
                 var x = pointer.X - rect.X;
                 if (!PreviewPopup.IsOpen || Math.Abs(x - _previewX) >= 1) ShowPreview(x, explicitTimeMs: null);
+                else _thumbnails.Request((long)SeekPreviewPlacement.PositionFromPointer(x, Track.ActualWidth, Duration), (long)Duration);
                 return;
             }
         }
@@ -186,7 +184,7 @@ public sealed partial class PlayerSeekBar : UserControl
             PreviewPopup.IsOpen = true;
         }
 
-        QueueThumbnail((long)Math.Max(0, rawMs));
+        _thumbnails.Request((long)Math.Max(0, rawMs), (long)Duration);
     }
 
     private void ApplyPreviewLayout(double pointerX, double timeMs, string timeText)
@@ -202,58 +200,6 @@ public sealed partial class PlayerSeekBar : UserControl
         PreviewPopup.HorizontalOffset = layout.HorizontalOffset;
         PreviewPopup.VerticalOffset = layout.VerticalOffset;
         PreviewCaret.Margin = new Thickness(layout.CaretOffsetX, 0, 0, 0);
-    }
-
-    private void QueueThumbnail(long milliseconds)
-    {
-        if (ThumbnailProvider is not { } provider || !Track.IsEnabled || Duration <= 0) return;
-        var durationMs = (long)Math.Max(0, Duration);
-        var bucketMs = SeekThumbnailService.QuantizeBucketMs(milliseconds, durationMs);
-        if (bucketMs == _displayedBucketMs ||
-            bucketMs == _thumbnailBucketMs && (_thumbnailRequest is not null || Environment.TickCount64 < _retryAfterMs)) return;
-
-        CancelPendingRequestOnly();
-        _thumbnailBucketMs = bucketMs;
-        _retryAfterMs = 0;
-        var generation = ++_thumbnailGeneration;
-        if (ThumbnailCachePeek?.Invoke(milliseconds, durationMs) is { } cached)
-        {
-            DisplayThumbnail(cached);
-            return;
-        }
-
-        // Keep any currently displayed preview frame up until the newly decoded bucket arrives.
-        var request = new CancellationTokenSource();
-        _thumbnailRequest = request;
-        _ = LoadThumbnailAsync(provider, milliseconds, durationMs, generation, request);
-    }
-
-    private async Task LoadThumbnailAsync(
-        Func<long, long, CancellationToken, Task<SeekThumbnail?>> provider,
-        long milliseconds,
-        long durationMs,
-        int generation,
-        CancellationTokenSource request)
-    {
-        var token = request.Token;
-        try
-        {
-            await Task.Delay(IsScrubbing ? 120 : 85, token);
-            var frame = await provider(milliseconds, durationMs, token);
-            if (generation != _thumbnailGeneration || token.IsCancellationRequested || !PreviewPopup.IsOpen) return;
-            if (frame is not null) DisplayThumbnail(frame);
-        }
-        catch (OperationCanceledException) when (token.IsCancellationRequested) { }
-        catch (Exception ex) { Diagnostics.Log($"进度缩略图显示失败: {ex.GetType().Name}"); }
-        finally
-        {
-            if (ReferenceEquals(_thumbnailRequest, request))
-            {
-                _thumbnailRequest = null;
-                _retryAfterMs = Environment.TickCount64 + 750;
-            }
-            request.Dispose();
-        }
     }
 
     private void DisplayThumbnail(SeekThumbnail frame)
@@ -272,20 +218,12 @@ public sealed partial class PlayerSeekBar : UserControl
             _hasPreviewImage = true;
             PreviewImageHost.Visibility = Visibility.Visible;
         }
-        _displayedBucketMs = _thumbnailBucketMs;
         var currentMs = SeekPreviewPlacement.PositionFromPointer(_previewX, Track.ActualWidth, Duration);
         ApplyPreviewLayout(_previewX, IsScrubbing ? Track.Value : currentMs, PreviewTime.Text);
     }
 
-    private void CancelPendingRequestOnly()
-    {
-        _thumbnailRequest?.Cancel();
-        _thumbnailRequest = null;
-    }
-
     private void ClearDisplayedThumbnail()
     {
-        _displayedBucketMs = -1;
         if (!_hasPreviewImage) return;
         _hasPreviewImage = false;
         PreviewImageHost.Visibility = Visibility.Collapsed;
@@ -301,10 +239,7 @@ public sealed partial class PlayerSeekBar : UserControl
 
     private void CancelThumbnail(bool releaseBitmap)
     {
-        _thumbnailGeneration++;
-        _thumbnailBucketMs = -1;
-        _retryAfterMs = 0;
-        CancelPendingRequestOnly();
+        _thumbnails.Reset();
         ClearDisplayedThumbnail();
         if (releaseBitmap)
         {

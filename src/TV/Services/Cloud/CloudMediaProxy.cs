@@ -626,12 +626,11 @@ public sealed partial class CloudMediaProxy : IDisposable
                 }
                 if (!isPreviewRequest && !head && range is null && await TryServePrefetchedSegmentAsync(id, stream).ConfigureAwait(false)) return;
 
-                // 2. Fast-path: Serve directly from already-warmed shared CloudBlockCache (zero upstream RTT on seeks & reconnects!)
-                //    For preview thumbnail requests, use RAM cache ONLY when the target block is already cached (e.g. moov/header),
-                //    so uncached future seeks never pull full 6-8 MB blocks into main playback RAM.
+                // A preview may borrow resident bytes but must never fetch or evict playback blocks.
+                List<ReadOnlyMemory<byte>>? previewBytes = null;
                 if (!head && session.BlockCache is { } existingCache &&
                     TryResolveClientRange(range, existingCache.TotalLength, out var rStart, out var rEnd, out var clientHasRange) &&
-                    (!isPreviewRequest || existingCache.HasCachedBlockAt(rStart)))
+                    (!isPreviewRequest || (previewBytes = existingCache.TryGetCachedRange(rStart, rEnd)) is not null))
                 {
                     if (!isPreviewRequest && (!existingCache.ContentType.StartsWith("audio/", StringComparison.OrdinalIgnoreCase) ||
                         Volatile.Read(ref _activeBlockCache) is null or { IsDisposed: true }))
@@ -645,8 +644,15 @@ public sealed partial class CloudMediaProxy : IDisposable
                     var replyLen = rEnd - rStart + 1;
                     await WriteResponseHeadAsync(stream, clientHasRange ? 206 : 200, clientHasRange ? "Partial Content" : "OK",
                         existingCache.ContentType, replyLen, cacheHeaders).ConfigureAwait(false);
-                    await using var cachedStream = existingCache.OpenRangeStream(rStart, rEnd, isPreview: isPreviewRequest);
-                    await CopyToClientAsync(cachedStream, stream, applyReadIdleTimeout: false).ConfigureAwait(false);
+                    if (previewBytes is not null)
+                    {
+                        foreach (var bytes in previewBytes) await stream.WriteAsync(bytes, _cts.Token).ConfigureAwait(false);
+                    }
+                    else
+                    {
+                        await using var cachedStream = existingCache.OpenRangeStream(rStart, rEnd);
+                        await CopyToClientAsync(cachedStream, stream, applyReadIdleTimeout: false).ConfigureAwait(false);
+                    }
                     return;
                 }
 
@@ -670,17 +676,21 @@ public sealed partial class CloudMediaProxy : IDisposable
                 }
 
                 if (session.Refresh is not null &&
-                    (session.Result.ExpiresAt <= DateTimeOffset.UtcNow || (int)upstream.Response.StatusCode is 401 or 403 or 412))
+                    ((!isPreviewRequest && session.Result.ExpiresAt <= DateTimeOffset.UtcNow) ||
+                    (int)upstream.Response.StatusCode is 401 or 403 or 412))
                 {
                     upstream.Response.Dispose();
                     var refreshed = await session.Refresh(_cts.Token).ConfigureAwait(false);
-                    lock (session.Sync)
+                    if (!isPreviewRequest)
                     {
-                        session.Result = refreshed;
-                        session.ResolvedUri = null;
-                        session.ResolvedHeaders = null;
-                        session.BlockCache?.Dispose();
-                        session.BlockCache = null;
+                        lock (session.Sync)
+                        {
+                            session.Result = refreshed;
+                            session.ResolvedUri = null;
+                            session.ResolvedHeaders = null;
+                            session.BlockCache?.Dispose();
+                            session.BlockCache = null;
+                        }
                     }
                     origin = new Uri(refreshed.Url);
                     planned = head || isPreviewRequest ? null : PlanBlockFetch(session, range);
@@ -698,7 +708,7 @@ public sealed partial class CloudMediaProxy : IDisposable
                 }
 
                 // Cache resolved redirect target so future seeks/blocks skip 302 hops
-                if (upstream.Response.IsSuccessStatusCode)
+                if (!isPreviewRequest && upstream.Response.IsSuccessStatusCode)
                 {
                     session.ResolvedUri = upstream.FinalUri;
                     session.ResolvedHeaders = upstream.Headers;
@@ -793,7 +803,7 @@ public sealed partial class CloudMediaProxy : IDisposable
                     var resumeBaseOffset = response.Content.Headers.ContentRange?.From ?? 0L;
                     await CopyPassThroughWithResumeAsync(
                         response, stream, session, origin, upstream.FinalUri, upstream.Headers, upstreamAgent,
-                        supportsResume, resumeBaseOffset, length).ConfigureAwait(false);
+                        supportsResume, resumeBaseOffset, length, isPreviewRequest).ConfigureAwait(false);
                     disposeResponseHere = false;
                 }
                 finally
@@ -1438,7 +1448,7 @@ public sealed partial class CloudMediaProxy : IDisposable
         string? agent,
         bool supportsResume,
         long startOffset,
-        long expectedLength)
+        long expectedLength, bool isPreviewRequest)
     {
         var current = initialResponse;
         long totalSent = 0;
@@ -1458,7 +1468,7 @@ public sealed partial class CloudMediaProxy : IDisposable
                 try
                 {
                     await using var source = await current.Content.ReadAsStreamAsync(_cts.Token).ConfigureAwait(false);
-                    await CopyToClientAsync(source, destination, measureThroughput: true, applyReadIdleTimeout: true,
+                    await CopyToClientAsync(source, destination, measureThroughput: !isPreviewRequest, applyReadIdleTimeout: true,
                         maxBytes: remaining, onBytesWritten: written => totalSent += written).ConfigureAwait(false);
                     if (expectedLength <= 0 || totalSent >= expectedLength) break;
                     upstreamFailed = true; // Premature EOF before Content-Length
@@ -1494,17 +1504,20 @@ public sealed partial class CloudMediaProxy : IDisposable
                 var resumeFrom = startOffset + totalSent;
                 var resumeTo = startOffset + expectedLength - 1;
                 var rangeHeader = $"bytes={resumeFrom}-{resumeTo}";
-                var next = await SendUpstreamAsync(HttpMethod.Get, origin, session.ResolvedUri ?? currentUri,
-                    session.ResolvedHeaders ?? currentHeaders, rangeHeader, agent, _cts.Token).ConfigureAwait(false);
+                var next = await SendUpstreamAsync(HttpMethod.Get, origin, isPreviewRequest ? currentUri : session.ResolvedUri ?? currentUri,
+                    isPreviewRequest ? currentHeaders : session.ResolvedHeaders ?? currentHeaders, rangeHeader, agent, _cts.Token).ConfigureAwait(false);
                 if (session.Refresh is not null && (int)next.Response.StatusCode is 401 or 403 or 412)
                 {
                     next.Response.Dispose();
                     var refreshed = await session.Refresh(_cts.Token).ConfigureAwait(false);
-                    lock (session.Sync)
+                    if (!isPreviewRequest)
                     {
-                        session.Result = refreshed;
-                        session.ResolvedUri = null;
-                        session.ResolvedHeaders = null;
+                        lock (session.Sync)
+                        {
+                            session.Result = refreshed;
+                            session.ResolvedUri = null;
+                            session.ResolvedHeaders = null;
+                        }
                     }
                     origin = new Uri(refreshed.Url);
                     next = await SendUpstreamAsync(HttpMethod.Get, origin, origin, refreshed.Headers, rangeHeader, agent, _cts.Token).ConfigureAwait(false);
@@ -1515,8 +1528,11 @@ public sealed partial class CloudMediaProxy : IDisposable
                 var cr = current.Content.Headers.ContentRange;
                 if (current.StatusCode != HttpStatusCode.PartialContent || cr?.From != resumeFrom)
                     break;
-                session.ResolvedUri = currentUri;
-                session.ResolvedHeaders = currentHeaders;
+                if (!isPreviewRequest)
+                {
+                    session.ResolvedUri = currentUri;
+                    session.ResolvedHeaders = currentHeaders;
+                }
                 Diagnostics.Log($"代理透传流自动断点续传成功: resume={totalResumes}, offset={resumeFrom}/{startOffset + expectedLength}");
             }
         }

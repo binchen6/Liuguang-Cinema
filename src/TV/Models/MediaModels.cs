@@ -92,6 +92,7 @@ public sealed class PlaybackRequest
     public string VodId { get; set; } = string.Empty;
     public string? Picture { get; set; }
     public long StartPositionMs { get; set; }
+    [JsonIgnore] internal long KnownDurationMs { get; set; }
     [JsonIgnore] internal bool PreserveRequestedPosition { get; set; }
     public bool IsMusic { get; set; }
     public string? MusicCover { get; set; }
@@ -142,7 +143,7 @@ public sealed class PlaybackRequest
     {
         Kind = Kind, Title = Title, Subtitle = Subtitle, Url = Url, SiteKey = SiteKey, VodId = VodId,
         Picture = Picture, StartPositionMs = StartPositionMs, Headers = new(Headers, StringComparer.OrdinalIgnoreCase),
-        PreserveRequestedPosition = PreserveRequestedPosition,
+        PreserveRequestedPosition = PreserveRequestedPosition, KnownDurationMs = KnownDurationMs,
         IsMusic = IsMusic, MusicCover = MusicCover, MusicLyrics = MusicLyrics,
         MusicTranslatedLyrics = MusicTranslatedLyrics, MusicTitle = MusicTitle, MusicArtist = MusicArtist, MusicAlbum = MusicAlbum,
         Item = Item, Lines = Lines, LineIndex = LineIndex, EpisodeIndex = EpisodeIndex, Channel = Channel,

@@ -111,19 +111,19 @@ public sealed partial class PlayerPage : Page, IDisposable
         return hwnd != 0 && GetForegroundWindow() == hwnd;
     }
 
-    private bool TryGetOwnedScreenCursor(out NativePoint point)
+    private bool TryGetOwnedScreenCursor(out NativePoint point, bool requireForeground = true)
     {
         point = default;
         var hwnd = GetCachedWindowHwnd();
-        if (hwnd == 0 || (!_compactLayout && GetForegroundWindow() != hwnd) || !GetCursorPos(out point)) return false;
+        if (hwnd == 0 || (requireForeground && !_compactLayout && GetForegroundWindow() != hwnd) || !GetCursorPos(out point)) return false;
         var hit = WindowFromPoint(point);
         return hit == hwnd || (hit != 0 && GetAncestor(hit, RootWindow) == hwnd);
     }
 
-    private bool TryGetClientDipCursor(out Windows.Foundation.Point dipPoint)
+    private bool TryGetClientDipCursor(out Windows.Foundation.Point dipPoint, bool requireForeground = true)
     {
         dipPoint = default;
-        return TryGetOwnedScreenCursor(out var screen) && TryConvertToClientDip(screen, out dipPoint);
+        return TryGetOwnedScreenCursor(out var screen, requireForeground) && TryConvertToClientDip(screen, out dipPoint);
     }
 
     private bool TryConvertToClientDip(NativePoint screen, out Windows.Foundation.Point dipPoint)
@@ -151,7 +151,7 @@ public sealed partial class PlayerPage : Page, IDisposable
 
     private bool IsCursorOverControls()
     {
-        if (!TryGetClientDipCursor(out var dip)) return false;
+        if (!TryGetClientDipCursor(out var dip, requireForeground: false)) return false;
         if (_compactLayout) return IsPointInsideElement(CompactPlaybackControls, dip);
         var overChrome = _controlsVisible && ControlsLayer.Visibility == Visibility.Visible && ControlsLayer.IsHitTestVisible
             && (IsPointInsideElement(TopGlassSurface, dip)
@@ -727,7 +727,7 @@ public sealed partial class PlayerPage : Page, IDisposable
             DanmakuLayer.SyncPlayback(snapshot, ViewModel.IsBuffering, snapshot.PositionPending);
             // Swap-chain input can swallow the routed mouse event. Sample the owned pointer with the playback clock.
             if (_controlsVisible && !_compactLayout && !ProgressRow.IsScrubbing)
-                ProgressRow.SyncMousePreview(!AnyFlyoutOpen() && TryGetClientDipCursor(out var pointer) ? pointer : null);
+                ProgressRow.SyncMousePreview(!AnyFlyoutOpen() && TryGetClientDipCursor(out var pointer, requireForeground: false) ? pointer : null);
         }
         if (ViewModel.ShowMediaInfo) UpdateMediaInfoDetails(snapshot);
     }

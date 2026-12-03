@@ -27,6 +27,7 @@ public sealed partial class HistoryEntry
     {
         if (ReadRequest() is not { } request) return null;
         request.StartPositionMs = ResumePosition(PositionMs, DurationMs);
+        request.KnownDurationMs = DurationMs;
         request.PreserveRequestedPosition = true;
         request.RecoverMissingSource = true;
         return request;

@@ -110,7 +110,7 @@ internal sealed class SeekThumbnailService : IDisposable
     private const int Pitch = Width * 4;
     private const int FrameBytes = Pitch * Height;
     private const int MaxCacheEntries = 32; // <= ~5.9 MB ceiling
-    private static readonly TimeSpan IdleReleaseDelay = TimeSpan.FromSeconds(8);
+    private static readonly TimeSpan IdleReleaseDelay = TimeSpan.FromSeconds(20);
     internal const string PreviewUserAgent = "LiuguangSeekPreview/1.0";
     internal volatile bool SuspendRemoteCapture;
 
@@ -144,6 +144,7 @@ internal sealed class SeekThumbnailService : IDisposable
     private int _disposalStarted;
     private long _releaseAfterMs;
     private long _lastSuspendLogMs;
+    private int _cacheVersion;
     private readonly MediaPlayer.LibVLCVideoLockCb _lock;
     private readonly MediaPlayer.LibVLCVideoDisplayCb _display;
 
@@ -195,9 +196,10 @@ internal sealed class SeekThumbnailService : IDisposable
             if (_disposed) return null;
             if (TryGetCached(key, out cached)) return cached;
             _idleTimer.Change(Timeout.InfiniteTimeSpan, Timeout.InfiniteTimeSpan);
+            var cacheVersion = Volatile.Read(ref _cacheVersion);
             var toleranceMs = Math.Clamp(SeekPreviewPlacement.ComputeBucketSeconds(durationMs) * 350L, 600, 1500);
             var frame = await CaptureCoreAsync(request, bucketMs, toleranceMs, captureToken).ConfigureAwait(false);
-            if (frame is not null) Cache(key, request.Url, frame);
+            if (frame is not null && !captureToken.IsCancellationRequested) Cache(key, request.Url, frame, cacheVersion);
             return frame;
         }
         finally
@@ -229,6 +231,7 @@ internal sealed class SeekThumbnailService : IDisposable
         var count = 0;
         lock (_cacheSync)
         {
+            _cacheVersion++;
             count = _cache.Count;
             foreach (var node in _lru) bytes += node.Frame.Bgra.Length;
             _cache.Clear();
@@ -243,6 +246,7 @@ internal sealed class SeekThumbnailService : IDisposable
         if (_disposed) return;
         lock (_cacheSync)
         {
+            _cacheVersion++;
             if (string.IsNullOrEmpty(url))
             {
                 _cache.Clear();
@@ -271,7 +275,9 @@ internal sealed class SeekThumbnailService : IDisposable
         if (_disposed) return;
         try
         {
-            if (!await _gate.WaitAsync(TimeSpan.FromMilliseconds(400)).ConfigureAwait(false)) return;
+            // Stop() can wait on native decoder threads, including when the gate is already free.
+            await Task.CompletedTask.ConfigureAwait(ConfigureAwaitOptions.ForceYielding);
+            await _gate.WaitAsync(_lifetimeToken).ConfigureAwait(false);
             try
             {
                 if (_disposed || _player is null) return;
@@ -281,6 +287,7 @@ internal sealed class SeekThumbnailService : IDisposable
             }
             finally { _gate.Release(); }
         }
+        catch (OperationCanceledException) when (_lifetimeToken.IsCancellationRequested) { }
         catch (ObjectDisposedException) { }
     }
 
@@ -350,6 +357,7 @@ internal sealed class SeekThumbnailService : IDisposable
         }
         catch (OperationCanceledException) when (token.IsCancellationRequested)
         {
+            if (player.State is VLCState.Opening or VLCState.Buffering) StopActiveMediaLocked();
             return null;
         }
         catch (Exception ex)
@@ -468,10 +476,11 @@ internal sealed class SeekThumbnailService : IDisposable
         }
     }
 
-    private void Cache(string key, string url, SeekThumbnail frame)
+    private void Cache(string key, string url, SeekThumbnail frame, int version)
     {
         lock (_cacheSync)
         {
+            if (version != _cacheVersion) return;
             if (_cache.Remove(key, out var existing)) _lru.Remove(existing);
             var node = new LinkedListNode<(string Key, string Url, SeekThumbnail Frame)>((key, url, frame));
             _lru.AddFirst(node);

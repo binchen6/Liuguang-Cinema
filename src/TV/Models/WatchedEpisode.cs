@@ -49,6 +49,7 @@ internal sealed partial record WatchedEpisode(
                 request.Danmaku = null;
             }
             request.StartPositionMs = HistoryEntry.ResumePosition(PositionMs, DurationMs);
+            request.KnownDurationMs = DurationMs;
             request.PreserveRequestedPosition = true;
             request.RecoverMissingSource = true;
             return request;

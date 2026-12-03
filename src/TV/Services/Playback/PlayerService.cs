@@ -38,6 +38,7 @@ public sealed class PlayerService : IDisposable
     private MediaInput? _currentInput;
     private MagnetPlayback? _currentMagnet;
     private long _pendingStartPosition;
+    private bool _startTimeOptionSet;
     private PlaybackSeek? _pendingSeek;
     private bool _positionApplied;
     private readonly PlaybackPositionSync _positionSync = new();
@@ -72,12 +73,6 @@ public sealed class PlayerService : IDisposable
     private int _pendingSoftAudioRestoreTrack = -1;
     private long _pendingSoftAudioRestoreDueMs;
     private int _softAudioRestoreRetries;
-    private readonly object _audioDriftSync = new();
-    private long _audioDriftWindowStartMs;
-    private int _audioDriftBurstCount;
-    private int _audioDriftResyncPending;
-    private int _audioClockResyncs;
-    private long _nextAudioClockResyncMs;
     private long _playStartedTickMs;
     private long _firstReadyTickMs;
     private bool _useDirectSoundFallback;
@@ -220,12 +215,11 @@ public sealed class PlayerService : IDisposable
 
     private void OnNativeLog(object? sender, LogEventArgs e)
     {
-        var drift = IsAudioResampleDriftLog(e.Module, e.Message);
         if (e.Module == "direct3d11" && e.Message.StartsWith("using colorspace ", StringComparison.Ordinal))
             Diagnostics.Log("LibVLC output " + e.Message);
         else if (e.Level >= LogLevel.Warning)
         {
-            var starvation = drift || IsAudioStarvationLog(e.Module, e.Message);
+            var starvation = IsAudioResampleDriftLog(e.Module, e.Message) || IsAudioStarvationLog(e.Module, e.Message);
             var now = Environment.TickCount64;
             if (!starvation || now - Interlocked.Read(ref _lastAudioStarvationLogMs) >= 5000)
             {
@@ -235,25 +229,6 @@ public sealed class PlayerService : IDisposable
         }
 
         if (_disposed || _stopping != 0 || _currentMedia is null) return;
-
-        if (drift && !_audioDisabledByUser)
-        {
-            var now = Environment.TickCount64;
-            lock (_audioDriftSync)
-            {
-                if (_audioDriftWindowStartMs == 0 || now - _audioDriftWindowStartMs > 3000)
-                {
-                    _audioDriftWindowStartMs = now;
-                    _audioDriftBurstCount = 1;
-                }
-                else if (++_audioDriftBurstCount >= 10)
-                {
-                    Interlocked.Exchange(ref _audioDriftResyncPending, 1);
-                    _audioDriftWindowStartMs = 0;
-                    _audioDriftBurstCount = 0;
-                }
-            }
-        }
 
         if (IsHardwareDecodeFailureLog(e.Module, e.Message))
             Interlocked.Exchange(ref _decoderFailureReported, 1);
@@ -329,16 +304,6 @@ public sealed class PlayerService : IDisposable
         return message.Contains("playback too late", StringComparison.OrdinalIgnoreCase) ||
                message.Contains("playback too early", StringComparison.OrdinalIgnoreCase) ||
                message.Contains("timing screwed", StringComparison.OrdinalIgnoreCase);
-    }
-
-    private void ResetAudioDriftTracking()
-    {
-        lock (_audioDriftSync)
-        {
-            _audioDriftWindowStartMs = 0;
-            _audioDriftBurstCount = 0;
-        }
-        Interlocked.Exchange(ref _audioDriftResyncPending, 0);
     }
 
     internal static bool IsHardwareDecodeFailureLog(string? module, string? message)
@@ -506,9 +471,6 @@ public sealed class PlayerService : IDisposable
         _pendingSoftAudioRestoreTrack = -1;
         _pendingSoftAudioRestoreDueMs = 0;
         _softAudioRestoreRetries = 0;
-        _audioClockResyncs = 0;
-        _nextAudioClockResyncMs = 0;
-        ResetAudioDriftTracking();
         _playStartedTickMs = Environment.TickCount64;
         _firstReadyTickMs = 0;
         _playbackGeneration++;
@@ -554,6 +516,13 @@ public sealed class PlayerService : IDisposable
             var media = _currentMedia = _currentInput is null
                 ? new Media(libVLC, request.Url, FromType.FromLocation)
                 : new Media(libVLC, _currentInput);
+            // Seek before the first audio clock is established when resuming a known VOD.
+            // A live set_time here would flush the output that just started playing at zero.
+            _startTimeOptionSet = request.Kind == PlaybackKind.Vod && request.StartPositionMs > 0 &&
+                request.StartPositionMs <= request.KnownDurationMs - 1500 && tracks?.Paused != true &&
+                _currentInput is null && !isIso && request.AudioTracks.Count == 0;
+            if (_startTimeOptionSet)
+                media.AddOption(FormattableString.Invariant($":start-time={request.StartPositionMs / 1000d:F3}"));
             if (tracks?.Paused == true) media.AddOption(":start-paused");
             if (request.IsMusic) media.AddOption(":no-video");
             player.EnableHardwareDecoding = HardwareDecoding;
@@ -570,25 +539,18 @@ public sealed class PlayerService : IDisposable
             {
                 media.AddOption(isIso ? ":file-caching=600" : ":file-caching=300");
             }
-            else if (isLoopbackProxy)
-            {
-                // Local loopback proxy already buffers 8-34s in RAM via CloudBlockCache / HLS prefetcher;
-                // keep default VLC clock-jitter (5000ms) instead of 0 so HLS discontinuities, MPEG-TS PCR drift,
-                // and dual-stream video+audio slaves never starve/drop audio output.
-                var proxyNetworkCache = request.AudioTracks.Count > 0
-                    ? Math.Clamp(NetworkCachingMs, 1200, 2500)
-                    : Math.Clamp(NetworkCachingMs / 2, 900, 1600);
-                media.AddOption(request.Kind == PlaybackKind.Live ? $":live-caching={Math.Min(LiveCachingMs, 1000)}" : $":network-caching={proxyNetworkCache}");
-                media.AddOption(":file-caching=400");
-                media.AddOption(":http-reconnect=true");
-                media.AddOption(":adaptive-use-access=true");
-            }
             else
             {
-                media.AddOption(request.Kind == PlaybackKind.Live ? $":live-caching={LiveCachingMs}" : $":network-caching={NetworkCachingMs}");
+                // The proxy caches bytes, while VLC buffers timestamped packets. After a
+                // seek the proxy can be cold even though the HTTP endpoint is loopback.
+                var networkCache = request.AudioTracks.Count > 0 && isLoopbackProxy ? Math.Max(1200, NetworkCachingMs) : NetworkCachingMs;
+                var effectiveCache = request.Kind == PlaybackKind.Live ? LiveCachingMs : networkCache;
+                media.AddOption($":network-caching={effectiveCache}");
+                Diagnostics.Log($"播放输入缓冲: generation={_playbackGeneration}, kind={request.Kind}, loopback={isLoopbackProxy}, network={effectiveCache}ms");
+                if (request.Kind == PlaybackKind.Live) media.AddOption($":live-caching={LiveCachingMs}");
                 media.AddOption(":file-caching=400");
                 media.AddOption(":http-reconnect=true");
-                media.AddOption(":http-forward-cookies=true");
+                if (!isLoopbackProxy) media.AddOption(":http-forward-cookies=true");
                 media.AddOption(":adaptive-use-access=true");
             }
             if (request.UseAvformatDemuxer && !isIso) media.AddOption(":demux=avformat");
@@ -721,7 +683,6 @@ public sealed class PlayerService : IDisposable
             {
                 _audioRecoveryAttempts = 0;
                 _softAudioResets = 0;
-                _audioClockResyncs = 0;
                 _lastHealthyAudioMs = nowTick;
             }
             var deadAoutTriggered = ShouldTriggerDeadAudioRecovery(_audioDisabledByUser, hasAudio, effectiveAudioTrack, volume, _deadAudioOutputReads);
@@ -746,23 +707,6 @@ public sealed class PlayerService : IDisposable
                 else if (!_useDirectSoundFallback)
                 {
                     RequestAudioOutputFallbackCore("selected-track");
-                }
-            }
-            else if (canRecoverAudio && _pendingTracks is null && _pendingSoftAudioRestoreTrack < 0 &&
-                effectiveAudioTrack >= 0 && volume >= 0 && (CurrentRequest?.AudioTracks.Count ?? 0) == 0 &&
-                Interlocked.Exchange(ref _audioDriftResyncPending, 0) != 0 &&
-                nowTick >= _nextAudioClockResyncMs && _audioClockResyncs < 3)
-            {
-                _audioClockResyncs++;
-                _nextAudioClockResyncMs = nowTick + 15_000;
-                _lastHealthyAudioMs = 0;
-                if (_mediaPlayer.SetAudioTrack(-1))
-                {
-                    _pendingSoftAudioRestoreTrack = effectiveAudioTrack;
-                    _pendingSoftAudioRestoreDueMs = nowTick + 120;
-                    _softAudioRestoreRetries = 0;
-                    audioTrack = _mediaPlayer.AudioTrack;
-                    Diagnostics.Log($"检测到跳转后音频时钟持续漂移，执行原地音频时钟重同步: generation={_playbackGeneration}, target={effectiveAudioTrack}, attempt={_audioClockResyncs}");
                 }
             }
         }
@@ -1020,7 +964,7 @@ public sealed class PlayerService : IDisposable
                     }
 
                     // Establish the new playback rate before requesting the clock discontinuity.
-                    if (rate > 0f) _mediaPlayer.SetRate(rate);
+                    if (rate > 0f && rate != _mediaPlayer.Rate) _mediaPlayer.SetRate(rate);
 
                     // Keep target and generation together until the seek can be issued.
                     if (pendingSeek is { } seek && _currentMedia is not null)
@@ -1097,9 +1041,6 @@ public sealed class PlayerService : IDisposable
             _pendingTracks = null;
             _pendingSoftAudioRestoreTrack = -1;
             _softAudioRestoreRetries = 0;
-            _audioClockResyncs = 0;
-            _nextAudioClockResyncMs = 0;
-            ResetAudioDriftTracking();
             _deadAudioOutputReads = 0;
             _videoFormat = null;
             _mediaInfo = string.Empty;
@@ -1152,6 +1093,19 @@ public sealed class PlayerService : IDisposable
             var length = _mediaPlayer.Length;
             var safeMax = length > 0 ? Math.Max(0, length - Math.Min(1500, length / 4)) : 0;
             var target = length > 0 ? Math.Min(_pendingStartPosition, safeMax) : _pendingStartPosition;
+            if (_startTimeOptionSet && target == _pendingStartPosition)
+            {
+                var current = _mediaPlayer.Time;
+                if (current > 0 && current >= Math.Max(target / 2, target - 1000) &&
+                    current <= target + readyElapsed * Math.Max(1f, _mediaPlayer.Rate) + 2000)
+                {
+                    _positionApplied = true;
+                    return;
+                }
+                // Some demuxers ignore start-time. Give a slow input its usual settle
+                // window, then use the same bounded seek as other resume paths.
+                if (readyElapsed < PlaybackPositionSync.RemoteResumeSettleTimeoutMs) return;
+            }
             _positionApplied = TryApplySeekCore(new(target, 0)) || readyElapsed >= 5000;
         }
     }
@@ -1161,7 +1115,6 @@ public sealed class PlayerService : IDisposable
         if (_mediaPlayer is not { Length: > 0 and var length, IsSeekable: true } player) return false;
         var target = Math.Clamp(seek.TargetMs, 0, length);
         var beforeMs = player.Time;
-        ResetAudioDriftTracking();
         _hlsClock.Reset();
         player.Time = target;
         var afterSeekNow = Environment.TickCount64;
@@ -1201,7 +1154,7 @@ public sealed class PlayerService : IDisposable
         if (_mediaPlayer is null || _pendingTracks is not { } tracks || _mediaPlayer.State is not (VLCState.Playing or VLCState.Paused)) return;
         if (_trackAttempts == 0)
         {
-            if (tracks.Rate > 0) _mediaPlayer.SetRate(tracks.Rate);
+            if (tracks.Rate > 0 && tracks.Rate != _mediaPlayer.Rate) _mediaPlayer.SetRate(tracks.Rate);
             if (tracks.Paused && _mediaPlayer.State != VLCState.Paused) _mediaPlayer.SetPause(true);
         }
         var allowFallback = _trackAttempts >= 3;

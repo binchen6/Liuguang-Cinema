@@ -46,6 +46,9 @@ public sealed class DanmakuOverlay : Canvas
         public TextBlock Shadow { get; }
         public TextBlock Label { get; }
         public Visual? Visual { get; set; }
+        public Vector3KeyFrameAnimation? Animation { get; set; }
+        public DanmakuMotion ScrollMotion;
+        public bool ScrollRunning;
         public DanmakuEntry Entry = null!;
         public int Row;
         public double Started;
@@ -72,13 +75,7 @@ public sealed class DanmakuOverlay : Canvas
     private readonly RectangleGeometry _clip = new();
     private readonly DanmakuClock _clock = new();
     private readonly DispatcherQueueTimer _scheduler;
-    private CompositionPropertySet? _positionClock;
-    private ScalarKeyFrameAnimation? _positionAnimation;
-    private ExpressionAnimation? _scrollAnimation;
     private LinearEasingFunction? _linearEasing;
-    private DanmakuMotion _lastComposedMotion;
-    private double _clockBase;
-    private int _scrollingCount;
 
     private DanmakuEntry[] _comments = [];
     private DanmakuPreferences _prefs = new();
@@ -89,6 +86,7 @@ public sealed class DanmakuOverlay : Canvas
     private double _rowStride;
     private double _rowTop;
     private bool _seeking;
+    private bool _motionStalled;
 
     public DanmakuOverlay()
     {
@@ -116,6 +114,7 @@ public sealed class DanmakuOverlay : Canvas
         var changedMetrics = _prefs.Size != previous.Size || _prefs.Bold != previous.Bold ||
             _prefs.TextOutline != previous.TextOutline;
         if (changedMetrics) _textWidths.Clear();
+        if (_prefs.Speed != previous.Speed) FreezeScrolling(Stopwatch.GetTimestamp());
         if (changedMetrics || _prefs.DisplayArea != previous.DisplayArea) UpdateRows(ActualHeight);
         if (changedMetrics || _prefs.DisplayArea != previous.DisplayArea ||
             _prefs.TimeOffsetSeconds != previous.TimeOffsetSeconds || !_prefs.Enabled)
@@ -161,15 +160,18 @@ public sealed class DanmakuOverlay : Canvas
     public void SetPlayingImmediate(bool isPlaying)
     {
         if (isPlaying) return; // Resume on the first confirmed native clock sample.
-        _clock.Step(Stopwatch.GetTimestamp());
+        var now = Stopwatch.GetTimestamp();
+        _clock.Step(now);
         _clock.Hold();
-        SyncCompositionClock();
+        _motionStalled = false;
+        FreezeScrolling(now);
         _scheduler.Stop();
     }
 
     public void NotifySeek()
     {
         _seeking = true;
+        _motionStalled = false;
         _clock.Hold();
         ClearActive();
         _scheduler.Stop();
@@ -189,15 +191,39 @@ public sealed class DanmakuOverlay : Canvas
         }
 
         var now = Stopwatch.GetTimestamp();
+        var wasRunning = _clock.Running;
+        var previousRate = _clock.Rate;
+        var previousMotion = _clock.Motion;
         var running = snapshot.IsPlaying && snapshot.State == LibVLCSharp.Shared.VLCState.Playing && !buffering;
         if (_clock.Sync(snapshot.TimeMs / 1000d, snapshot.CapturedAtTimestamp, snapshot.Rate, running, now))
         {
+            _motionStalled = false;
             ClearActive();
-            _clockBase = _clock.Time;
             Reposition();
         }
+        else if (wasRunning != _clock.Running)
+        {
+            _motionStalled = false;
+            if (_clock.Running)
+            {
+                foreach (var node in _active) Place(node);
+            }
+            else
+            {
+                FreezeScrolling(now);
+            }
+        }
+        else if (Math.Abs(previousRate - _clock.Rate) > 0.001)
+        {
+            _motionStalled = false;
+            foreach (var node in _active) Place(node);
+        }
+        else if (_motionStalled && _clock.Running && _clock.Motion.Timestamp != previousMotion.Timestamp)
+        {
+            _motionStalled = false;
+            foreach (var node in _active) Place(node);
+        }
 
-        SyncCompositionClock();
         UpdateRendering();
     }
 
@@ -208,31 +234,26 @@ public sealed class DanmakuOverlay : Canvas
         _comments = [];
         _next = 0;
         _clock.Reset();
-        _clockBase = 0;
         _seeking = false;
+        _motionStalled = false;
     }
 
     public void ReleasePool()
     {
         Clear();
+        foreach (var node in _pool) node.Animation?.Dispose();
         _pool.Clear();
         _textWidths.Clear();
         _brushes.Clear();
-        _scrollAnimation?.Dispose();
-        _positionAnimation?.Dispose();
         _linearEasing?.Dispose();
-        _positionClock?.Dispose();
-        _scrollAnimation = null;
-        _positionAnimation = null;
         _linearEasing = null;
-        _positionClock = null;
     }
 
     private void UpdateRendering()
     {
         var nearby = _next < _comments.Length && _comments[_next].Seconds <=
             _clock.Time + _prefs.TimeOffsetSeconds + 0.40 * _clock.Rate;
-        var shouldRun = IsLoaded && _prefs.Enabled && _clock.Running && _width > 0 && _rowCount > 0 &&
+        var shouldRun = IsLoaded && _prefs.Enabled && _clock.Running && !_motionStalled && _width > 0 && _rowCount > 0 &&
             (_active.Count > 0 || nearby && (_prefs.ShowScroll || _prefs.ShowTop || _prefs.ShowBottom));
         if (shouldRun && !_scheduler.IsRunning) _scheduler.Start();
         else if (!shouldRun && _scheduler.IsRunning) _scheduler.Stop();
@@ -270,11 +291,22 @@ public sealed class DanmakuOverlay : Canvas
 
     private void OnSchedule(DispatcherQueueTimer sender, object args)
     {
-        _clock.Step(Stopwatch.GetTimestamp());
+        var now = Stopwatch.GetTimestamp();
+        _clock.Step(now);
+        if (_clock.Motion.Elapsed(now) >= _clock.Motion.DurationSeconds)
+        {
+            _motionStalled = true;
+            FreezeScrolling(now);
+            _scheduler.Stop();
+            return;
+        }
         for (var i = _active.Count - 1; i >= 0; i--)
         {
             var node = _active[i];
-            if (_clock.Time - node.Started >= node.Duration) Recycle(i);
+            var completed = node.Entry.Mode == DanmakuMode.Scroll && node.ScrollRunning
+                ? node.ScrollMotion.Elapsed(now) >= node.ScrollMotion.DurationSeconds
+                : _clock.Time - node.Started >= node.Duration;
+            if (completed) Recycle(i);
         }
 
         var due = _clock.Time + _prefs.TimeOffsetSeconds;
@@ -317,11 +349,6 @@ public sealed class DanmakuOverlay : Canvas
             lane.Count++;
             _active.Add(node);
             Children.Add(node.Root);
-            if (scroll && _scrollingCount++ == 0)
-            {
-                EnsureCompositionClock();
-                SyncCompositionClock(force: true);
-            }
             Place(node);
             return true;
         }
@@ -333,6 +360,7 @@ public sealed class DanmakuOverlay : Canvas
     {
         var node = _pool.TryPop(out var pooled) ? pooled : new DanmakuNode();
         node.Entry = entry;
+        node.ScrollRunning = false;
         node.Label.Text = entry.Text;
         node.Shadow.Text = _prefs.TextOutline ? entry.Text : "";
         node.Shadow.Visibility = _prefs.TextOutline ? Visibility.Visible : Visibility.Collapsed;
@@ -365,38 +393,11 @@ public sealed class DanmakuOverlay : Canvas
 
     private double TravelSpeed(DanmakuNode node) => (_width + node.Width + OffscreenPadding) / node.Duration;
 
-    private double PositionX(DanmakuNode node) => node.Entry.Mode == DanmakuMode.Scroll
-        ? _width - (_clock.Time - node.Started) * TravelSpeed(node)
-        : Math.Max(8, (_width - node.Width) * 0.5);
-
-    private void EnsureCompositionClock()
+    private double PositionX(DanmakuNode node)
     {
-        if (_positionClock is not null) return;
-        var compositor = ElementCompositionPreview.GetElementVisual(this).Compositor;
-        _positionClock = compositor.CreatePropertySet();
-        _positionClock.InsertScalar("Position", (float)(_clock.Time - _clockBase));
-        _positionAnimation = compositor.CreateScalarKeyFrameAnimation();
-        _linearEasing = compositor.CreateLinearEasingFunction();
-        _scrollAnimation = compositor.CreateExpressionAnimation(
-            "Vector3(edge - (timeline.Position - begin) * velocity, row, 0.0)");
-        _scrollAnimation.SetReferenceParameter("timeline", _positionClock);
-    }
-
-    private void SyncCompositionClock(bool force = false)
-    {
-        var motion = _clock.Motion;
-        if (_scrollingCount == 0 || _positionClock is null || !force && motion == _lastComposedMotion) return;
-        _lastComposedMotion = motion;
-        var now = Stopwatch.GetTimestamp();
-        var current = (float)(motion.At(now) - _clockBase);
-        var remaining = motion.DurationSeconds - motion.Elapsed(now);
-        _positionClock.StopAnimation("Position");
-        _positionClock.InsertScalar("Position", current);
-        if (!_clock.Running || remaining < 0.003 || _positionAnimation is not { } animation) return;
-        animation.Duration = TimeSpan.FromSeconds(remaining);
-        animation.InsertKeyFrame(0, current, _linearEasing);
-        animation.InsertKeyFrame(1, (float)(motion.To - _clockBase), _linearEasing);
-        _positionClock.StartAnimation("Position", animation);
+        if (node.Entry.Mode != DanmakuMode.Scroll) return Math.Max(8, (_width - node.Width) * 0.5);
+        if (node.ScrollRunning) return node.ScrollMotion.At(Stopwatch.GetTimestamp());
+        return _width - (_clock.Time - node.Started) * TravelSpeed(node);
     }
 
     private void Place(DanmakuNode node)
@@ -406,18 +407,54 @@ public sealed class DanmakuOverlay : Canvas
             ElementCompositionPreview.SetIsTranslationEnabled(node.Root, true);
             node.Visual = ElementCompositionPreview.GetElementVisual(node.Root);
         }
+        var now = Stopwatch.GetTimestamp();
+        var x = PositionX(node);
         var y = (float)(_rowTop + node.Row * _rowStride);
-        if (node.Entry.Mode != DanmakuMode.Scroll || _scrollAnimation is not { } animation)
+        if (node.Entry.Mode != DanmakuMode.Scroll || !_clock.Running || _motionStalled)
         {
-            node.Visual.Properties.InsertVector3("Translation", new((float)PositionX(node), y, 0));
+            FreezeNode(node, x, y);
             return;
         }
 
-        animation.SetScalarParameter("edge", (float)_width);
-        animation.SetScalarParameter("begin", (float)(node.Started - _clockBase));
-        animation.SetScalarParameter("velocity", (float)TravelSpeed(node));
-        animation.SetScalarParameter("row", y);
+        var end = -node.Width - OffscreenPadding;
+        var remaining = Math.Max(0, node.Duration - Math.Max(0, _clock.Time - node.Started)) / _clock.Rate;
+        if (remaining < 0.003 || x <= end)
+        {
+            FreezeNode(node, end, y);
+            return;
+        }
+
+        var compositor = ElementCompositionPreview.GetElementVisual(this).Compositor;
+        _linearEasing ??= compositor.CreateLinearEasingFunction();
+        node.Animation ??= compositor.CreateVector3KeyFrameAnimation();
+        var animation = node.Animation;
+        node.Visual.StopAnimation("Translation");
+        animation.Duration = TimeSpan.FromSeconds(remaining);
+        animation.InsertKeyFrame(0, new((float)x, y, 0), _linearEasing);
+        animation.InsertKeyFrame(1, new((float)end, y, 0), _linearEasing);
+        node.ScrollMotion = new(now, x, end, remaining);
+        node.ScrollRunning = true;
         node.Visual.StartAnimation("Translation", animation);
+    }
+
+    private void FreezeScrolling(long now)
+    {
+        foreach (var node in _active)
+        {
+            if (node.Entry.Mode != DanmakuMode.Scroll || !node.ScrollRunning) continue;
+            var x = node.ScrollMotion.At(now);
+            var y = (float)(_rowTop + node.Row * _rowStride);
+            FreezeNode(node, x, y);
+            node.Started = _clock.Time - (_width - x) / TravelSpeed(node);
+        }
+    }
+
+    private static void FreezeNode(DanmakuNode node, double x, float y)
+    {
+        node.ScrollRunning = false;
+        if (node.Visual is not { } visual) return;
+        visual.StopAnimation("Translation");
+        visual.Properties.InsertVector3("Translation", new((float)x, y, 0));
     }
 
     private bool IsAllowed(DanmakuEntry entry) => (_prefs.ShowColor || entry.Rgb == 0xFFFFFF) && entry.Mode switch
@@ -476,16 +513,17 @@ public sealed class DanmakuOverlay : Canvas
         Array.Clear(_rows);
     }
 
-    private void StopNode(DanmakuNode node)
+    private static void StopNode(DanmakuNode node)
     {
         if (node.Entry.Mode != DanmakuMode.Scroll) return;
+        node.ScrollRunning = false;
         node.Visual?.StopAnimation("Translation");
-        if (--_scrollingCount == 0) _positionClock?.StopAnimation("Position");
     }
 
     private void ReturnToPool(DanmakuNode node)
     {
         node.Entry = null!;
+        node.ScrollRunning = false;
         node.Label.Text = "";
         node.Shadow.Text = "";
         if (_pool.Count < 180) _pool.Push(node);

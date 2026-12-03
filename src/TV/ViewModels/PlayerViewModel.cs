@@ -595,11 +595,17 @@ public sealed partial class PlayerViewModel : ObservableObject, IDisposable
             await _historyWriter.FlushAsync(token);
             var saved = await database.GetEpisodeProgressAsync(request, token);
             if (saved is not null)
+            {
                 request.StartPositionMs = HistoryEntry.ResumePosition(saved.PositionMs, saved.DurationMs);
+                request.KnownDurationMs = saved.DurationMs;
+            }
             else if (request.SiteKey == "local" && request.StartPositionMs == 0 && !request.IsMusic &&
                 await database.GetHistoryEntryAsync(DatabaseService.GetRequestId(request), token) is { PositionMs: > 5000 } local &&
                 (local.DurationMs <= 0 || local.PositionMs < local.DurationMs - 15_000))
+            {
                 request.StartPositionMs = local.PositionMs;
+                request.KnownDurationMs = local.DurationMs;
+            }
             else
                 return;
             if (request.StartPositionMs > 0 && string.IsNullOrWhiteSpace(request.Notice))
@@ -960,6 +966,7 @@ public sealed partial class PlayerViewModel : ObservableObject, IDisposable
         next.Notice = null;
         if (!string.Equals(next.Url, episode.Url, StringComparison.Ordinal))
         {
+            next.KnownDurationMs = 0;
             next.Subtitles.Clear();
             next.AudioTracks.Clear();
             next.Danmaku = null;
@@ -1058,6 +1065,7 @@ public sealed partial class PlayerViewModel : ObservableObject, IDisposable
             tracks = await _services.Player.CaptureTrackSelectionAsync(token);
             media.StartPositionMs = current.Kind == PlaybackKind.Vod
                 ? ResumeCurrentPositionMs() : 0;
+            media.KnownDurationMs = _lastConfirmedDurationMs;
             if (_resolvedMedia?.AvailableQualities?.FirstOrDefault(option => option.IsOriginal && option.Height > 0) is { } original &&
                 media.AvailableQualities is { } available && available.Any(option => option.RequestsOriginal && option.Height < 0))
                 media.AvailableQualities = available.Select(option => option.RequestsOriginal ? original : option).ToArray();
