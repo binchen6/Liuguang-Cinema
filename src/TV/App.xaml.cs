@@ -60,7 +60,7 @@ public sealed partial class App : Application
         {
             AppPaths.EnsureCreated();
             var path = Path.Combine(AppPaths.Root, "last-error.log");
-            File.AppendAllText(path, $"[{DateTimeOffset.Now:O}] {e.Exception}\n");
+            File.AppendAllText(path, $"[{DateTimeOffset.Now:O}] {Diagnostics.Redact(e.Exception.ToString())}\n");
         }
         catch { }
     }

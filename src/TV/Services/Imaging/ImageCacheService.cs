@@ -44,16 +44,17 @@ public sealed partial class ImageCacheService : IDisposable
     private readonly SemaphoreSlim _networkGate = new(16, 16);
     private readonly SemaphoreSlim _decodeGate = new(4, 4);
     private readonly SemaphoreSlim _diskGate = new(2, 2);
-    private readonly ConcurrentDictionary<string, Task<BitmapImage?>> _pending = new(StringComparer.OrdinalIgnoreCase);
-    private readonly ConcurrentDictionary<string, Task<byte[]?>> _pendingBytes = new(StringComparer.OrdinalIgnoreCase);
-    private readonly ConcurrentDictionary<string, DateTimeOffset> _failed = new(StringComparer.OrdinalIgnoreCase);
-    private readonly Dictionary<string, Entry> _memory = new(StringComparer.OrdinalIgnoreCase);
+    private readonly ConcurrentDictionary<string, Lazy<Task<BitmapImage?>>> _pending = new(StringComparer.Ordinal);
+    private readonly ConcurrentDictionary<string, Lazy<Task<byte[]?>>> _pendingBytes = new(StringComparer.Ordinal);
+    private readonly ConcurrentDictionary<string, DateTimeOffset> _failed = new(StringComparer.Ordinal);
+    private readonly Dictionary<string, Entry> _memory = new(StringComparer.Ordinal);
     private readonly LinkedList<string> _lru = new();
     private readonly Lock _memoryLock = new();
     private long _memoryPixels;
     private int _downloads;
     private volatile bool _dirEnsured;
-    private bool _disposed;
+    private volatile bool _disposed;
+    private long _generation;
 
     public ImageCacheService(DispatcherQueue? dispatcher = null, DnsResolverService? dns = null)
     {
@@ -110,8 +111,7 @@ public sealed partial class ImageCacheService : IDisposable
 
         var dispatcher = _dispatcher ?? TryGetCurrentDispatcher();
         var decodeWidth = highRes ? HighResDecodeWidth : DefaultCardDecodeWidth;
-        var task = _pending.GetOrAdd(cacheKey, _ => GetCoreAsync(cacheKey, url, decodeWidth, dispatcher));
-        return cancellationToken.CanBeCanceled ? task.WaitAsync(cancellationToken) : task;
+        return SharedRequests.ReadAsync(_pending, cacheKey, () => GetCoreAsync(cacheKey, url, decodeWidth, dispatcher), cancellationToken);
     }
 
     /// <summary>
@@ -146,6 +146,7 @@ public sealed partial class ImageCacheService : IDisposable
 
     private async Task<BitmapImage?> GetCoreAsync(string cacheKey, string url, int decodeWidth, DispatcherQueue? dispatcher)
     {
+        var generation = Interlocked.Read(ref _generation);
         try
         {
             var bytes = await GetBytesCachedAsync(url).ConfigureAwait(false);
@@ -179,6 +180,7 @@ public sealed partial class ImageCacheService : IDisposable
             var image = decoded.Image;
             lock (_memoryLock)
             {
+                if (_disposed || generation != _generation) return null;
                 if (_memory.TryGetValue(cacheKey, out var existing)) return existing.Image;
                 var node = _lru.AddFirst(cacheKey);
                 var pixels = decoded.Pixels;
@@ -205,17 +207,14 @@ public sealed partial class ImageCacheService : IDisposable
             Diagnostics.Log($"图片加载失败 {url}: {ex.GetType().Name} {ex.Message}");
             return null;
         }
-        finally
-        {
-            _pending.TryRemove(cacheKey, out _);
-        }
     }
 
     private Task<byte[]?> GetBytesCachedAsync(string url) =>
-        _pendingBytes.GetOrAdd(url, LoadOrFetchBytesCoreAsync);
+        SharedRequests.ReadAsync(_pendingBytes, url, () => LoadOrFetchBytesCoreAsync(url));
 
     private async Task<byte[]?> LoadOrFetchBytesCoreAsync(string url)
     {
+        var generation = Interlocked.Read(ref _generation);
         try
         {
             if (Uri.TryCreate(url, UriKind.Absolute, out var uri) && LocalArtworkPath(uri) is { } artwork)
@@ -232,7 +231,7 @@ public sealed partial class ImageCacheService : IDisposable
 
             var path = DiskCachePath(url);
             var info = new FileInfo(path);
-            if (info.Exists && info.Length > 12 && info.LastWriteTimeUtc > DateTime.UtcNow.AddDays(-14))
+            if (info.Exists && info.Length is > 12 and <= MaxBytesPerImage && info.LastWriteTimeUtc > DateTime.UtcNow.AddDays(-14))
             {
                 try
                 {
@@ -256,7 +255,7 @@ public sealed partial class ImageCacheService : IDisposable
                 throw new InvalidDataException("图片地址返回了非图片内容。");
 
             // Paint first, normalize + persist to disk asynchronously so UI doesn't wait for Skia encode or file I/O.
-            _ = Task.Run(() => PersistNormalizedToDiskAsync(path, raw));
+            _ = Task.Run(() => PersistNormalizedToDiskAsync(path, raw, generation));
             return raw;
         }
         catch (OperationCanceledException)
@@ -269,10 +268,6 @@ public sealed partial class ImageCacheService : IDisposable
             RecordFailure(url);
             Diagnostics.Log($"图片下载失败 {url}: {ex.GetType().Name} {ex.Message}");
             return null;
-        }
-        finally
-        {
-            _pendingBytes.TryRemove(url, out _);
         }
     }
 
@@ -307,15 +302,20 @@ public sealed partial class ImageCacheService : IDisposable
         return memory.ToArray();
     }
 
-    private async Task PersistNormalizedToDiskAsync(string path, byte[] raw)
+    private async Task PersistNormalizedToDiskAsync(string path, byte[] raw, long generation)
     {
         var temp = $"{path}.{Guid.NewGuid():N}.tmp";
         await _diskGate.WaitAsync().ConfigureAwait(false);
         try
         {
+            if (_disposed || generation != Interlocked.Read(ref _generation)) return;
             var normalized = NormalizeForDisk(raw);
             await File.WriteAllBytesAsync(temp, normalized).ConfigureAwait(false);
-            File.Move(temp, path, overwrite: true);
+            lock (_memoryLock)
+            {
+                if (_disposed || generation != _generation) return;
+                File.Move(temp, path, overwrite: true);
+            }
             if (Interlocked.Increment(ref _downloads) % 40 == 0) CleanupDisk();
         }
         catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or InvalidDataException) { }
@@ -415,7 +415,7 @@ public sealed partial class ImageCacheService : IDisposable
 
     public void ClearMemory()
     {
-        lock (_memoryLock) { _memory.Clear(); _lru.Clear(); _memoryPixels = 0; }
+        lock (_memoryLock) { _generation++; _memory.Clear(); _lru.Clear(); _memoryPixels = 0; }
         _failed.Clear();
     }
 
@@ -551,11 +551,9 @@ public sealed partial class ImageCacheService : IDisposable
     {
         if (_disposed) return;
         _disposed = true;
-        lock (_memoryLock) { _memory.Clear(); _lru.Clear(); _memoryPixels = 0; }
+        lock (_memoryLock) { _generation++; _memory.Clear(); _lru.Clear(); _memoryPixels = 0; }
         _client.Dispose();
-        _networkGate.Dispose();
-        _decodeGate.Dispose();
-        _diskGate.Dispose();
+        // In-flight loaders still release these managed gates after HttpClient cancellation.
     }
 
     [GeneratedRegex(@"[?&]src=([^&]+)", RegexOptions.CultureInvariant)]

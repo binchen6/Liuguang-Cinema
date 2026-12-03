@@ -14,18 +14,33 @@ public sealed class EpgService : IDisposable
 {
     private sealed record Cache(DateTimeOffset LoadedAt, List<EpgProgram> Programs);
     private readonly SourceHttpClient _http;
-    private readonly Dictionary<string, Cache> _cache = new(StringComparer.OrdinalIgnoreCase);
-    private readonly ConcurrentDictionary<string, Lazy<Task<Cache>>> _pending = new(StringComparer.OrdinalIgnoreCase);
+    private readonly Dictionary<string, Cache> _cache = new(StringComparer.Ordinal);
+    private readonly ConcurrentDictionary<string, Lazy<Task<Cache>>> _pending = new(StringComparer.Ordinal);
     private readonly SemaphoreSlim _lock = new(1, 1);
+    private readonly CancellationTokenSource _lifetime = new();
+    private readonly CancellationToken _lifetimeToken;
+    private int _disposed;
 
-    public EpgService(SourceHttpClient http) => _http = http;
+    public EpgService(SourceHttpClient http)
+    {
+        _http = http;
+        _lifetimeToken = _lifetime.Token;
+    }
 
-    public void Dispose() => _lock.Dispose();
+    public void Dispose()
+    {
+        if (Interlocked.Exchange(ref _disposed, 1) == 0)
+        {
+            _lifetime.Cancel();
+            _lifetime.Dispose();
+        }
+        // Active readers still need the managed lock and lifetime token to unwind.
+    }
 
     public async Task<string?> GetCurrentProgramAsync(LiveChannel channel, CancellationToken cancellationToken = default)
     {
-        var now = DateTimeOffset.UtcNow;
         var schedule = await GetScheduleAsync(channel, cancellationToken).ConfigureAwait(false);
+        var now = DateTimeOffset.UtcNow;
         var current = schedule.FirstOrDefault(program => program.Start <= now && program.End > now);
         return current is null ? null :
             $"{current.Title}  {current.Start.ToLocalTime():HH:mm}–{current.End.ToLocalTime():HH:mm}" +
@@ -34,6 +49,7 @@ public sealed class EpgService : IDisposable
 
     internal async Task<EpgProgram[]> GetScheduleAsync(LiveChannel channel, CancellationToken cancellationToken)
     {
+        ObjectDisposedException.ThrowIf(Volatile.Read(ref _disposed) != 0, this);
         if (string.IsNullOrWhiteSpace(channel.EpgUrl)) return [];
         var name = string.IsNullOrWhiteSpace(channel.EpgName) ? channel.Name : channel.EpgName;
         var url = channel.EpgUrl.Replace("{name}", Uri.EscapeDataString(name), StringComparison.OrdinalIgnoreCase);
@@ -46,8 +62,7 @@ public sealed class EpgService : IDisposable
         finally { _lock.Release(); }
         if (cache is null)
         {
-            var pending = _pending.GetOrAdd(url, _ => new Lazy<Task<Cache>>(() => LoadCacheAsync(url), LazyThreadSafetyMode.ExecutionAndPublication));
-            cache = await pending.Value.WaitAsync(cancellationToken).ConfigureAwait(false);
+            cache = await SharedRequests.ReadAsync(_pending, url, () => LoadCacheAsync(url), cancellationToken).ConfigureAwait(false);
         }
         var now = DateTimeOffset.UtcNow;
         var earliest = now.AddDays(-(channel.Archive?.Days ?? 1));
@@ -62,22 +77,18 @@ public sealed class EpgService : IDisposable
 
     private async Task<Cache> LoadCacheAsync(string url)
     {
+        var payload = await _http.GetBytesAsync(url, cancellationToken: _lifetimeToken, scopeRedirectHeaders: true).ConfigureAwait(false);
+        var loadedAt = DateTimeOffset.UtcNow;
+        var cache = new Cache(loadedAt, Parse(payload.Content, loadedAt));
+        await _lock.WaitAsync(_lifetimeToken).ConfigureAwait(false);
         try
         {
-            var payload = await _http.GetBytesAsync(url, cancellationToken: CancellationToken.None, scopeRedirectHeaders: true).ConfigureAwait(false);
-            var loadedAt = DateTimeOffset.UtcNow;
-            var cache = new Cache(loadedAt, Parse(payload.Content, loadedAt));
-            await _lock.WaitAsync().ConfigureAwait(false);
-            try
-            {
-                if (_cache.Count >= 8 && !_cache.ContainsKey(url))
-                    _cache.Remove(_cache.MinBy(pair => pair.Value.LoadedAt).Key);
-                _cache[url] = cache;
-            }
-            finally { _lock.Release(); }
-            return cache;
+            if (_cache.Count >= 8 && !_cache.ContainsKey(url))
+                _cache.Remove(_cache.MinBy(pair => pair.Value.LoadedAt).Key);
+            _cache[url] = cache;
         }
-        finally { _pending.TryRemove(url, out _); }
+        finally { _lock.Release(); }
+        return cache;
     }
 
     private static List<EpgProgram> Parse(byte[] xml, DateTimeOffset loadedAt)
@@ -104,7 +115,7 @@ public sealed class EpgService : IDisposable
             subtree.MoveToContent();
             var element = XElement.Load(subtree);
             result.Add(new EpgProgram(channel, element.Element("title")?.Value.Trim() ?? string.Empty,
-                start <= loadedAt && end > loadedAt ? element.Element("desc")?.Value.Trim() ?? string.Empty : string.Empty, start, end));
+                element.Element("desc")?.Value.Trim() ?? string.Empty, start, end));
         }
         return result;
     }

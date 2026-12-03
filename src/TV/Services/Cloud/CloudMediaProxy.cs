@@ -549,12 +549,14 @@ public sealed partial class CloudMediaProxy : IDisposable
                     return;
                 }
                 session.ExpiresAt = DateTimeOffset.UtcNow.AddHours(4);
+                var agent = incoming.GetValueOrDefault("User-Agent");
+                var isPreviewRequest = string.Equals(agent, SeekThumbnailService.PreviewUserAgent, StringComparison.Ordinal);
                 if (session.Manifest is { } master)
                 {
                     var dash = DashManifest.IsPlaylist(session.Result.Url, session.Result.ContentType);
                     HlsCleanupReport? cleanup = null;
                     var bytes = Encoding.UTF8.GetBytes(dash ? master : RewritePlaylist(master, new Uri(session.Result.Url),
-                        session, out cleanup, skipColdStart: requestParts[0] == "HEAD"));
+                        session, out cleanup, skipColdStart: requestParts[0] == "HEAD" || isPreviewRequest));
                     await WriteResponseHeadAsync(stream, 200, "OK", dash ? DashManifest.ContentType : "application/vnd.apple.mpegurl", bytes.Length).ConfigureAwait(false);
                     if (requestParts[0] != "HEAD")
                     {
@@ -568,8 +570,11 @@ public sealed partial class CloudMediaProxy : IDisposable
                 var isPngWrappedSegment = session.Result.UnwrapPngHlsSegments && session.Result.FileExtension == ".ts";
                 var range = isPngWrappedSegment || HlsManifest.IsPlaylist(session.Result.Url, session.Result.ContentType)
                     ? null : incoming.GetValueOrDefault("Range");
-                var agent = incoming.GetValueOrDefault("User-Agent");
-                var isPreviewRequest = string.Equals(agent, SeekThumbnailService.PreviewUserAgent, StringComparison.Ordinal);
+                // Native HTTP access can express a full segment request as bytes=0-.
+                // It must share the existing segment download rather than bypass prefetch.
+                if (session.PlaylistOwnerId is not null && session.SegmentIndex >= 0 &&
+                    RangeHeaderValue.TryParse(range, out var segmentRange) && segmentRange.Unit == "bytes" &&
+                    segmentRange.Ranges.Count == 1 && segmentRange.Ranges.Single() is { From: 0, To: null }) range = null;
 
                 if (!isPreviewRequest && !head && range is null && session.PlaylistOwnerId is { } ownerId &&
                     _sessions.TryGetValue(ownerId, out var playlistSession) && session.SegmentIndex >= 0)
@@ -739,7 +744,8 @@ public sealed partial class CloudMediaProxy : IDisposable
                             await WriteResponseHeadAsync(stream, 502, "Bad Gateway", "text/plain", 0).ConfigureAwait(false);
                             return;
                         }
-                        var bytes = Encoding.UTF8.GetBytes(RewritePlaylist(text, upstream.FinalUri, session, out var cleanup));
+                        var bytes = Encoding.UTF8.GetBytes(RewritePlaylist(text, upstream.FinalUri, session, out var cleanup,
+                            skipColdStart: isPreviewRequest));
                         await WriteResponseHeadAsync(stream, 200, "OK", "application/vnd.apple.mpegurl", bytes.Length).ConfigureAwait(false);
                         await stream.WriteAsync(bytes, _cts.Token).ConfigureAwait(false);
                         if (cleanup is not null) Interlocked.CompareExchange(ref session.Cleanup.Report, cleanup, null);

@@ -57,6 +57,7 @@ public static partial class Diagnostics
         text = BearerPattern().Replace(text, "Bearer ***");
         text = CredentialHeaderPattern().Replace(text, "$1=***");
         text = LoopbackMediaPattern().Replace(text, "[local media]");
+        text = UrlUserInfoPattern().Replace(text, "$1***@");
         text = UrlQueryPattern().Replace(text, "$1?***");
         text = SecretHeaderPattern().Replace(text, "$1=***");
         return text;
@@ -107,6 +108,9 @@ public static partial class Diagnostics
 
     [GeneratedRegex(@"(?i)((?:https?|cloud)://[^\s?""'<>]+)\?[^\s""'<>]+")]
     private static partial Regex UrlQueryPattern();
+
+    [GeneratedRegex(@"(?i)(https?://)[^\s/@\""'<>]+@")]
+    private static partial Regex UrlUserInfoPattern();
 
     [GeneratedRegex(@"(?i)\b(X-Signature|AppSecret|api[_-]?key|refresh_token|access_token|stoken|share_token|share_fid_token|bdstoken|__puus|BDUSS)\b[""']?\s*[:=]\s*[""']?[^\s;,&""']+")]
     private static partial Regex SecretHeaderPattern();

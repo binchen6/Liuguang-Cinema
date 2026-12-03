@@ -21,8 +21,10 @@ public sealed class LocalMediaService : IDisposable
     private readonly SemaphoreSlim _refreshGate = new(1, 1);
     private readonly SemaphoreSlim _initializeGate = new(1, 1);
     private readonly CancellationTokenSource _lifetime = new();
+    private readonly CancellationToken _lifetimeToken;
     private readonly Timer _timer;
     private bool _started;
+    private int _disposed;
 
     public event EventHandler? Changed;
     public static IReadOnlySet<string> Extensions => SupportedExtensions;
@@ -30,7 +32,8 @@ public sealed class LocalMediaService : IDisposable
     public LocalMediaService(DatabaseService database)
     {
         this.database = database;
-        _timer = new Timer(_ => { if (_started && !_lifetime.IsCancellationRequested) _ = RefreshAsync(_lifetime.Token); },
+        _lifetimeToken = _lifetime.Token;
+        _timer = new Timer(_ => { if (_started && !_lifetimeToken.IsCancellationRequested) _ = RefreshInBackgroundAsync(); },
             null, Timeout.InfiniteTimeSpan, Timeout.InfiniteTimeSpan);
         _refreshTimer = new Timer(_ => _ = DrainPendingAsync(), null, Timeout.InfiniteTimeSpan, Timeout.InfiniteTimeSpan);
     }
@@ -42,7 +45,12 @@ public sealed class LocalMediaService : IDisposable
         try
         {
             if (_started) return;
-            foreach (var folder in await ReadFoldersAsync(token).ConfigureAwait(false)) Watch(folder);
+            await _refreshGate.WaitAsync(token).ConfigureAwait(false);
+            try
+            {
+                foreach (var folder in await ReadFoldersAsync(token).ConfigureAwait(false)) Watch(folder);
+            }
+            finally { _refreshGate.Release(); }
             _started = true;
             _timer.Change(TimeSpan.FromMinutes(5), TimeSpan.FromMinutes(5));
         }
@@ -64,9 +72,14 @@ public sealed class LocalMediaService : IDisposable
     public async Task<int> AddFolderAsync(string path, CancellationToken token = default)
     {
         var folder = ValidateFolder(path);
-        var folders = (await ReadFoldersAsync(token).ConfigureAwait(false)).Append(folder).Distinct(StringComparer.OrdinalIgnoreCase).ToArray();
-        await database.SetSettingAsync("local.folders", JsonSerializer.Serialize(folders), token).ConfigureAwait(false);
-        Watch(folder);
+        await _refreshGate.WaitAsync(token).ConfigureAwait(false);
+        try
+        {
+            var folders = (await ReadFoldersAsync(token).ConfigureAwait(false)).Append(folder).Distinct(StringComparer.OrdinalIgnoreCase).ToArray();
+            await database.SetSettingAsync("local.folders", JsonSerializer.Serialize(folders), token).ConfigureAwait(false);
+            Watch(folder);
+        }
+        finally { _refreshGate.Release(); }
         var count = await RefreshFolderAsync(folder, token).ConfigureAwait(false);
         Changed?.Invoke(this, EventArgs.Empty);
         return count;
@@ -120,7 +133,6 @@ public sealed class LocalMediaService : IDisposable
         foreach (var folder in await ReadFoldersAsync(token).ConfigureAwait(false))
         {
             if (Directory.Exists(folder)) await RefreshFolderAsync(folder, token).ConfigureAwait(false);
-            Watch(folder);
         }
         Changed?.Invoke(this, EventArgs.Empty);
     }
@@ -130,28 +142,54 @@ public sealed class LocalMediaService : IDisposable
         await _refreshGate.WaitAsync(token).ConfigureAwait(false);
         try
         {
-            var files = await Task.Run(() =>
-            {
-                var result = new List<LocalMediaEntry>();
-                try
-                {
-                    var options = new EnumerationOptions { RecurseSubdirectories = true, IgnoreInaccessible = true,
-                        AttributesToSkip = FileAttributes.ReparsePoint | FileAttributes.System, ReturnSpecialDirectories = false };
-                    foreach (var path in Directory.EnumerateFiles(folder, "*", options).Where(IsSupportedMedia).Take(5000))
-                        if (Read(path, folder) is { } file) result.Add(file);
-                }
-                catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
-                {
-                    Diagnostics.Log($"本地媒体目录读取失败: {ex.GetType().Name}");
-                }
-                return result;
-            }, token).ConfigureAwait(false);
+            var scan = await Task.Run(() => ScanFolder(folder, token), token).ConfigureAwait(false);
             var registered = await ReadFoldersAsync(token).ConfigureAwait(false);
             if (!registered.Contains(folder, StringComparer.OrdinalIgnoreCase)) return 0;
-            await database.SaveLocalFilesAsync(files, folder, token).ConfigureAwait(false);
-            return files.Count;
+            token.ThrowIfCancellationRequested();
+            await database.SaveLocalFilesAsync(scan.Files, scan.Complete ? folder : null, token).ConfigureAwait(false);
+            Watch(folder);
+            return scan.Files.Count;
         }
         finally { _refreshGate.Release(); }
+    }
+
+    internal static (List<LocalMediaEntry> Files, bool Complete) ScanFolder(string folder, CancellationToken token, int maximumFiles = 5000)
+    {
+        var files = new List<LocalMediaEntry>();
+        var directories = new Stack<string>();
+        directories.Push(folder);
+        var complete = true;
+        var options = new EnumerationOptions { IgnoreInaccessible = false,
+            AttributesToSkip = FileAttributes.ReparsePoint | FileAttributes.System, ReturnSpecialDirectories = false };
+        while (directories.TryPop(out var directory))
+        {
+            token.ThrowIfCancellationRequested();
+            try
+            {
+                foreach (var path in Directory.EnumerateFiles(directory, "*", options))
+                {
+                    token.ThrowIfCancellationRequested();
+                    if (!IsSupportedMedia(path)) continue;
+                    if (files.Count >= maximumFiles) return (files, false);
+                    if (Read(path, folder) is { } file) files.Add(file);
+                    else complete = false;
+                }
+                foreach (var child in Directory.EnumerateDirectories(directory, "*", options)) directories.Push(child);
+            }
+            catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+            {
+                complete = false;
+                Diagnostics.Log($"本地媒体目录读取失败: {ex.GetType().Name}");
+            }
+        }
+        return (files, complete);
+    }
+
+    private async Task RefreshInBackgroundAsync()
+    {
+        try { await RefreshAsync(_lifetimeToken).ConfigureAwait(false); }
+        catch (OperationCanceledException) when (_lifetimeToken.IsCancellationRequested) { }
+        catch (Exception ex) { Diagnostics.Log($"本地媒体定时刷新失败: {ex.GetType().Name}"); }
     }
 
     private async Task<string[]> ReadFoldersAsync(CancellationToken token)
@@ -172,7 +210,7 @@ public sealed class LocalMediaService : IDisposable
 
     private void Watch(string folder)
     {
-        if (!Directory.Exists(folder) || _watchers.ContainsKey(folder)) return;
+        if (_lifetimeToken.IsCancellationRequested || !Directory.Exists(folder) || _watchers.ContainsKey(folder)) return;
         try
         {
             var watcher = new FileSystemWatcher(folder) { IncludeSubdirectories = true, NotifyFilter = NotifyFilters.FileName | NotifyFilters.DirectoryName | NotifyFilters.LastWrite | NotifyFilters.Size };
@@ -182,8 +220,11 @@ public sealed class LocalMediaService : IDisposable
             watcher.Changed += changed;
             watcher.Deleted += changed;
             watcher.Renamed += renamed;
+            watcher.Error += (_, _) => Schedule(folder, null, folder);
             watcher.EnableRaisingEvents = true;
             if (!_watchers.TryAdd(folder, watcher)) watcher.Dispose();
+            else if (_lifetimeToken.IsCancellationRequested && _watchers.TryRemove(new KeyValuePair<string, FileSystemWatcher>(folder, watcher)))
+                watcher.Dispose();
         }
         catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
         {
@@ -200,7 +241,7 @@ public sealed class LocalMediaService : IDisposable
         if (!isRelevant) return;
         try
         {
-            if (_lifetime.IsCancellationRequested) return;
+            if (_lifetimeToken.IsCancellationRequested) return;
             _pending.TryAdd(folder, 0);
             _refreshTimer.Change(TimeSpan.FromMilliseconds(900), Timeout.InfiniteTimeSpan);
         }
@@ -212,7 +253,8 @@ public sealed class LocalMediaService : IDisposable
         foreach (var folder in _pending.Keys)
         {
             _pending.TryRemove(folder, out _);
-            try { await RefreshFolderAsync(folder, _lifetime.Token).ConfigureAwait(false); }
+            try { await RefreshFolderAsync(folder, _lifetimeToken).ConfigureAwait(false); }
+            catch (OperationCanceledException) when (_lifetimeToken.IsCancellationRequested) { return; }
             catch (Exception ex) when (ex is not OperationCanceledException) { Diagnostics.Log($"本地媒体刷新失败: {ex.GetType().Name}"); }
         }
         if (_pending.IsEmpty) Changed?.Invoke(this, EventArgs.Empty);
@@ -403,6 +445,7 @@ public sealed class LocalMediaService : IDisposable
 
     public void Dispose()
     {
+        if (Interlocked.Exchange(ref _disposed, 1) != 0) return;
         _lifetime.Cancel();
         foreach (var watcher in _watchers.Values) watcher.Dispose();
         _watchers.Clear();

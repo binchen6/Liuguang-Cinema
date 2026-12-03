@@ -110,7 +110,7 @@ internal sealed class SeekThumbnailService : IDisposable
     private const int Pitch = Width * 4;
     private const int FrameBytes = Pitch * Height;
     private const int MaxCacheEntries = 32; // <= ~5.9 MB ceiling
-    private static readonly TimeSpan IdleReleaseDelay = TimeSpan.FromSeconds(20);
+    private static readonly TimeSpan IdleReleaseDelay = TimeSpan.FromMinutes(2);
     internal const string PreviewUserAgent = "LiuguangSeekPreview/1.0";
     internal volatile bool SuspendRemoteCapture;
 
@@ -170,6 +170,38 @@ internal sealed class SeekThumbnailService : IDisposable
         if (_disposed || !IsSupported(request) || positionMs < 0) return false;
         var bucketMs = QuantizeBucketMs(positionMs, durationMs);
         return TryGetCached(BuildKey(request.Url, bucketMs), out frame);
+    }
+
+    // Warm only one nearby frame, after main playback is healthy. Never queue
+    // background work ahead of a hover already waiting for the decoder.
+    internal async Task PrepareAsync(PlaybackRequest request, long positionMs, long durationMs, CancellationToken token)
+    {
+        if (_disposed || SuspendRemoteCapture || !IsSupported(request) || durationMs <= 0) return;
+        await Task.CompletedTask.ConfigureAwait(ConfigureAwaitOptions.ForceYielding);
+        using var cancellation = CancellationTokenSource.CreateLinkedTokenSource(token, _lifetimeToken);
+        if (!await _gate.WaitAsync(0, cancellation.Token).ConfigureAwait(false)) return;
+        try
+        {
+            if (_disposed || SuspendRemoteCapture) return;
+            if (string.Equals(_activeUrl, request.Url, StringComparison.Ordinal) &&
+                _player?.State is VLCState.Playing or VLCState.Paused) return;
+            _idleTimer.Change(Timeout.InfiniteTimeSpan, Timeout.InfiniteTimeSpan);
+            var version = Volatile.Read(ref _cacheVersion);
+            var bucket = QuantizeBucketMs(positionMs, durationMs);
+            var tolerance = Math.Clamp(SeekPreviewPlacement.ComputeBucketSeconds(durationMs) * 350L, 600, 1500);
+            var frame = await CaptureCoreAsync(request, bucket, tolerance, cancellation.Token).ConfigureAwait(false);
+            if (frame is not null && !cancellation.IsCancellationRequested)
+                Cache(BuildKey(request.Url, bucket), request.Url, frame, version);
+        }
+        finally
+        {
+            if (!_disposed)
+            {
+                _releaseAfterMs = Environment.TickCount64 + (long)IdleReleaseDelay.TotalMilliseconds;
+                _idleTimer.Change(IdleReleaseDelay, Timeout.InfiniteTimeSpan);
+            }
+            _gate.Release();
+        }
     }
 
     internal async Task<SeekThumbnail?> CaptureAsync(PlaybackRequest request, long positionMs, long durationMs, CancellationToken token)
@@ -321,7 +353,10 @@ internal sealed class SeekThumbnailService : IDisposable
             {
                 player.Time = targetMs;
                 capture.SeekIssued = true;
-                if (player.State == VLCState.Paused) player.SetPause(false);
+                // A prior SetPause(true) can still be queued while State says
+                // Playing. Always enqueue resume after seek, so that pending
+                // pause cannot strand the first hover waiting for a frame.
+                player.SetPause(false);
                 return await capture.Result.Task.WaitAsync(TimeSpan.FromMilliseconds(warmTimeoutMs), token).ConfigureAwait(false);
             }
 
@@ -369,7 +404,9 @@ internal sealed class SeekThumbnailService : IDisposable
         finally
         {
             _capture = null;
-            try { if (player.IsPlaying) player.SetPause(true); } catch { }
+            // Display callbacks can precede IsPlaying becoming true. Pausing
+            // unconditionally also prevents the warm decoder running unseen.
+            try { player.SetPause(true); } catch { }
         }
     }
 

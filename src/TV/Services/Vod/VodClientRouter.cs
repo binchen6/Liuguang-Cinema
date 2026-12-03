@@ -2,6 +2,7 @@ using System.Collections.Concurrent;
 using System.Runtime.CompilerServices;
 using System.Text.Json;
 using TV.Models;
+using TV.Services.Http;
 using TV.Services.Packs;
 using TV.Services.Spider;
 using TV.Services.Vod.Native;
@@ -144,10 +145,7 @@ public sealed class VodClientRouter
         var now = DateTimeOffset.UtcNow;
         if (entries.TryGetValue(key, out var cached) && cached.Expires > now) return cached.Result;
         var pendingReads = _catalogReads.GetOrCreateValue(site);
-        var pending = pendingReads.GetOrAdd(key, _ => new Lazy<Task<CmsResponse>>(() => ReadSharedAsync(read), LazyThreadSafetyMode.ExecutionAndPublication));
-        CmsResponse result;
-        try { result = await pending.Value.WaitAsync(token).ConfigureAwait(false); }
-        finally { pendingReads.TryRemove(new KeyValuePair<string, Lazy<Task<CmsResponse>>>(key, pending)); }
+        var result = await SharedRequests.ReadAsync(pendingReads, key, () => ReadSharedAsync(read), token).ConfigureAwait(false);
         token.ThrowIfCancellationRequested();
         if (result.List.Count is > 0 and <= 240)
         {
@@ -182,10 +180,7 @@ public sealed class VodClientRouter
         var entries = _searches.GetOrCreateValue(site);
         if (entries.TryGetValue(key, out var cached) && cached.Expires > DateTimeOffset.UtcNow) return cached.Result;
         var pendingReads = _searchReads.GetOrCreateValue(site);
-        var pending = pendingReads.GetOrAdd(key, _ => new Lazy<Task<CmsResponse>>(() => ReadSharedAsync(read), LazyThreadSafetyMode.ExecutionAndPublication));
-        CmsResponse result;
-        try { result = await pending.Value.WaitAsync(token).ConfigureAwait(false); }
-        finally { pendingReads.TryRemove(new KeyValuePair<string, Lazy<Task<CmsResponse>>>(key, pending)); }
+        var result = await SharedRequests.ReadAsync(pendingReads, key, () => ReadSharedAsync(read), token).ConfigureAwait(false);
         token.ThrowIfCancellationRequested();
         if (result.List.Count > 0)
         {

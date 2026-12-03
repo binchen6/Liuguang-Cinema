@@ -4,7 +4,9 @@ param(
     [string]$OutputDirectory = 'artifacts/qa-release',
     [switch]$VerifyDefaultService,
     [switch]$VerifyPython,
-    [switch]$VerifyBundledRuntimes
+    [switch]$VerifyBundledRuntimes,
+    [string]$PlaybackStressMedia,
+    [ValidateRange(20, 600)][int]$PlaybackStressSeconds = 90
 )
 
 $ErrorActionPreference = 'Stop'
@@ -28,7 +30,8 @@ $assembly = Join-Path $app 'TV.ReleaseRegression.dll'
 $responseFile = Join-Path $profile 'compile.rsp'
 @('/nologo', '/target:exe', '/nullable:enable', '/langversion:latest',
     ('/out:"{0}"' -f $testBuild), ('/reference:"{0}/TV.dll"' -f $app), ('/reference:"{0}/LibVLCSharp.dll"' -f $app)) +
-    $references + $torrentReferences + ('"{0}/release-regressions.cs"' -f $PSScriptRoot) |
+    $references + $torrentReferences + ('"{0}/release-regressions.cs"' -f $PSScriptRoot) +
+    ('"{0}/playback-stability-regressions.cs"' -f $PSScriptRoot) |
     Set-Content -LiteralPath $responseFile -Encoding utf8
 & $dotnet (Join-Path $dotnetHome "sdk/$sdk/Roslyn/bincore/csc.dll") /noconfig "@$responseFile"
 if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
@@ -39,6 +42,13 @@ try {
     if ($VerifyDefaultService) { $launchArgs += '--verify-default-service' }
     if ($VerifyPython) { $launchArgs += '--verify-python' }
     if ($VerifyBundledRuntimes) { $launchArgs += '--verify-bundled-runtimes' }
+    if ($PlaybackStressMedia) {
+        $stressUri = $null
+        $stressAddress = if ([Uri]::TryCreate($PlaybackStressMedia, [UriKind]::Absolute, [ref]$stressUri) -and $stressUri.Scheme -in @('http','https')) {
+            $stressUri.AbsoluteUri
+        } else { (Get-Item -LiteralPath $PlaybackStressMedia).FullName }
+        $launchArgs += @('--playback-stress', $stressAddress, [string]$PlaybackStressSeconds)
+    }
     & $dotnet @launchArgs
     $regressionExitCode = $LASTEXITCODE
 }

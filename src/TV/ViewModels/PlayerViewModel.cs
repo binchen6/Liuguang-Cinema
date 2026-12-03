@@ -315,7 +315,7 @@ public sealed partial class PlayerViewModel : ObservableObject, IDisposable
     internal SeekThumbnail? TryPeekSeekThumbnail(long positionMs, long durationMs)
     {
         var available = _request is { Kind: PlaybackKind.Vod, IsIncomingCast: false } && _resolvedMedia is { IsMusic: false } &&
-            !IsLivePlayback && !IsCasting && _services.Player.LastSnapshot.CanSeek;
+            !IsLivePlayback && !IsCasting && _services.Player.LastSnapshot.CanControlTimeline;
         if (!available || _resolvedMedia is not { } media) return null;
         return _services.Thumbnails.TryPeekCached(media, positionMs, durationMs, out var frame) ? frame : null;
     }
@@ -323,9 +323,18 @@ public sealed partial class PlayerViewModel : ObservableObject, IDisposable
     internal Task<SeekThumbnail?> GetSeekThumbnailAsync(long positionMs, long durationMs, CancellationToken token)
     {
         var available = _request is { Kind: PlaybackKind.Vod, IsIncomingCast: false } && _resolvedMedia is { IsMusic: false } &&
-            !IsLivePlayback && !IsCasting && _services.Player.LastSnapshot.CanSeek;
+            !IsLivePlayback && !IsCasting && _services.Player.LastSnapshot.CanControlTimeline;
         if (!available || _resolvedMedia is not { } media) return Task.FromResult<SeekThumbnail?>(null);
         return _services.Thumbnails.CaptureAsync(media, positionMs, durationMs, token);
+    }
+
+    private long _nextThumbnailPreparationMs;
+
+    private async Task PrepareSeekThumbnailsAsync(PlaybackRequest media, long position, long duration, CancellationToken token)
+    {
+        try { await _services.Thumbnails.PrepareAsync(media, position, duration, token); }
+        catch (OperationCanceledException) when (token.IsCancellationRequested) { }
+        catch (Exception ex) { Diagnostics.Log("缩略图预热失败: " + ex.GetType().Name); }
     }
 
     internal PlaybackRequest? GetResumeRequest()
@@ -646,6 +655,7 @@ public sealed partial class PlayerViewModel : ObservableObject, IDisposable
     private void TogglePause()
     {
         if (_request is null) return;
+        if (TryReplayCompletedMedia()) return;
         var desiredPlaying = _seek.TogglePause(IsPlaying, PlaybackSeekCoordinator.NowMs());
 
         // Optimistic 0ms UI + Danmaku sync before LibVLC native lock finishes
@@ -655,6 +665,19 @@ public sealed partial class PlayerViewModel : ObservableObject, IDisposable
 
         SetTransportPause(!desiredPlaying);
         SaveHistory();
+    }
+
+    private bool TryReplayCompletedMedia()
+    {
+        if (_request is not { Kind: PlaybackKind.Vod, IsIncomingCast: false } request ||
+            IsCasting || !_endHandled || _services.Player.LastSnapshot.State != VLCState.Ended) return false;
+        // LibVLC's Play() on an ended input can leave the old clock and error panel in place.
+        // Re-enter the normal serialized load path, including timeline, subtitle and danmaku reset.
+        var replay = request.Copy();
+        replay.StartPositionMs = 0;
+        replay.PreserveRequestedPosition = true;
+        _ = LoadAsync(replay);
+        return true;
     }
 
     /// <summary>离开播放器页面前调用：停播并等解码线程退出，避免交换链被销毁后 VLC 写帧导致进程崩溃。</summary>
@@ -691,6 +714,7 @@ public sealed partial class PlayerViewModel : ObservableObject, IDisposable
                 _resolvedMedia = null;
             }
             _services.Thumbnails.ReleaseSession();
+            _nextThumbnailPreparationMs = 0;
             _seek.Reset(PlaybackSeekCoordinator.NowMs());
             CanSeekTimeline = false;
             _subtitleSpeedDebounceCts?.Cancel();
@@ -1170,6 +1194,7 @@ public sealed partial class PlayerViewModel : ObservableObject, IDisposable
         if (media.Url != retained?.Url)
         {
             _services.Thumbnails.ReleaseSession(media.Url);
+            _nextThumbnailPreparationMs = 0;
             SeekPreviewResetRequested?.Invoke(this, EventArgs.Empty);
         }
         if (media.Magnet is { } magnet && !ReferenceEquals(magnet, retained?.Magnet)) _ = DisposeMagnetInBackgroundAsync(magnet);
@@ -1932,6 +1957,14 @@ public sealed partial class PlayerViewModel : ObservableObject, IDisposable
             if (!string.IsNullOrEmpty(snapshot.MediaInfo) && MediaInfoText != snapshot.MediaInfo)
                 MediaInfoText = snapshot.MediaInfo;
             if (IsBuffering != decision.ShowBuffering) IsBuffering = decision.ShowBuffering;
+            if (!decision.ShowBuffering && !positionPending && snapshot.CanControlTimeline &&
+                snapshot.State == VLCState.Playing && snapshot.TimeMs > 1000 && snapshot.LengthMs > 0 &&
+                nowMs >= _nextThumbnailPreparationMs && !IsMusicMode && !IsCasting && !IsLivePlayback &&
+                !request.IsIncomingCast && _resolvedMedia is { } previewMedia)
+            {
+                _nextThumbnailPreparationMs = nowMs + 60_000;
+                _ = PrepareSeekThumbnailsAsync(previewMedia, snapshot.TimeMs, snapshot.LengthMs, _loadCts.Token);
+            }
             if (decision.ShowBuffering)
             {
                 var nextBufText = snapshot.State == VLCState.Buffering
@@ -1946,7 +1979,8 @@ public sealed partial class PlayerViewModel : ObservableObject, IDisposable
 
             if (request.Kind == PlaybackKind.Vod)
             {
-                CanSeekTimeline = snapshot.CanSeek || positionPending && CanSeekTimeline;
+                CanSeekTimeline = snapshot.CanControlTimeline || positionPending && CanSeekTimeline &&
+                    snapshot.State is not (VLCState.Ended or VLCState.Stopped or VLCState.Error);
                 if (snapshot.LengthMs > 0 && Math.Abs(DurationMs - snapshot.LengthMs) > 1)
                 {
                     DurationMs = snapshot.LengthMs;

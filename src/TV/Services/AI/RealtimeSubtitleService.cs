@@ -20,6 +20,8 @@ public sealed class RealtimeSubtitleService : IDisposable
     private Task? _runner;
     private Func<long>? _getMediaTimeMs;
     private long _currentTurnStartMs;
+    private long _captionVersion;
+    private readonly SemaphoreSlim _lifecycle = new(1, 1);
 
     public RealtimeSubtitleService(BailianSubtitleService bailian)
     {
@@ -37,7 +39,22 @@ public sealed class RealtimeSubtitleService : IDisposable
 
     public async Task StartAsync(Func<long> getMediaTimeMs, bool? translate = null, CancellationToken externalToken = default)
     {
-        await StopAsync().ConfigureAwait(false);
+        await _lifecycle.WaitAsync(externalToken).ConfigureAwait(false);
+        try
+        {
+            await StopCoreAsync().ConfigureAwait(false);
+            try { await StartCoreAsync(getMediaTimeMs, translate, externalToken).ConfigureAwait(false); }
+            catch
+            {
+                await StopCoreAsync().ConfigureAwait(false);
+                throw;
+            }
+        }
+        finally { _lifecycle.Release(); }
+    }
+
+    private async Task StartCoreAsync(Func<long> getMediaTimeMs, bool? translate, CancellationToken externalToken)
+    {
         var config = await _bailian.GetConfigAsync(externalToken).ConfigureAwait(false);
         if (translate is { } enabled) config = config with { RealtimeTranslate = enabled };
         if (!config.HasApiKey)
@@ -57,7 +74,9 @@ public sealed class RealtimeSubtitleService : IDisposable
         var endpoint = new Uri($"{config.WsBaseUrl}/api-ws/v1/realtime?model={AiSubtitleModels.Qwen3AsrFlashRealtime}");
 
         StatusChanged?.Invoke(this, "正在连接百炼实时字幕服务…");
-        await ws.ConnectAsync(endpoint, token).ConfigureAwait(false);
+        using var connectTimeout = CancellationTokenSource.CreateLinkedTokenSource(token);
+        connectTimeout.CancelAfter(TimeSpan.FromSeconds(20));
+        await ws.ConnectAsync(endpoint, connectTimeout.Token).ConfigureAwait(false);
 
         // Configure Server VAD & PCM16 input format
         var sessionUpdate = new Dictionary<string, object>
@@ -65,7 +84,7 @@ public sealed class RealtimeSubtitleService : IDisposable
             ["type"] = "session.update",
             ["session"] = BuildSessionPayload(config)
         };
-        await SendJsonAsync(ws, JsonSerializer.Serialize(sessionUpdate), token).ConfigureAwait(false);
+        await SendJsonAsync(ws, JsonSerializer.Serialize(sessionUpdate), connectTimeout.Token).ConfigureAwait(false);
 
         var audioChannel = Channel.CreateBounded<byte[]>(new BoundedChannelOptions(32)
         {
@@ -78,11 +97,33 @@ public sealed class RealtimeSubtitleService : IDisposable
         _capture.Start();
 
         StatusChanged?.Invoke(this, config.RealtimeTranslate ? "实时字幕 + 实时翻译已开启" : "实时字幕已开启（qwen3-asr-flash-realtime）");
-        _runner = Task.WhenAll(SendAudioLoopAsync(ws, audioChannel.Reader, token), ReceiveLoopAsync(ws, config, token));
+        _runner = RunSessionAsync(ws, audioChannel.Reader, config, _cts, _capture);
+    }
+
+    private async Task RunSessionAsync(ClientWebSocket socket, ChannelReader<byte[]> audio, AiSubtitleConfig config,
+        CancellationTokenSource lifetime, ProcessAudioLoopbackCapture capture)
+    {
+        var sender = SendAudioLoopAsync(socket, audio, lifetime.Token);
+        var receiver = ReceiveLoopAsync(socket, config, lifetime.Token);
+        try { await Task.WhenAny(sender, receiver, capture.Completion).ConfigureAwait(false); }
+        finally
+        {
+            await lifetime.CancelAsync().ConfigureAwait(false);
+            try { await Task.WhenAll(sender, receiver).ConfigureAwait(false); }
+            finally { capture.Dispose(); }
+        }
     }
 
     public async Task StopAsync()
     {
+        await _lifecycle.WaitAsync().ConfigureAwait(false);
+        try { await StopCoreAsync().ConfigureAwait(false); }
+        finally { _lifecycle.Release(); }
+    }
+
+    private async Task StopCoreAsync()
+    {
+        Interlocked.Increment(ref _captionVersion);
         var cts = _cts;
         _cts = null;
         cts?.Cancel();
@@ -91,11 +132,12 @@ public sealed class RealtimeSubtitleService : IDisposable
         _capture = null;
         capture?.Dispose();
 
-        if (_runner is { } task)
+        var task = _runner;
+        _runner = null;
+        if (task is not null)
         {
             try { await task.WaitAsync(TimeSpan.FromSeconds(1.5)).ConfigureAwait(false); }
             catch { }
-            _runner = null;
         }
 
         var socket = _socket;
@@ -111,7 +153,9 @@ public sealed class RealtimeSubtitleService : IDisposable
             catch { }
             socket.Dispose();
         }
-        cts?.Dispose();
+        if (task is { IsCompleted: false } && cts is not null)
+            _ = task.ContinueWith(completed => { _ = completed.Exception; cts.Dispose(); }, TaskScheduler.Default);
+        else cts?.Dispose();
     }
 
     private static Dictionary<string, object> BuildSessionPayload(AiSubtitleConfig config)
@@ -171,6 +215,8 @@ public sealed class RealtimeSubtitleService : IDisposable
                 {
                     result = await ws.ReceiveAsync(buffer, token).ConfigureAwait(false);
                     if (result.MessageType == WebSocketMessageType.Close) return;
+                    if (message.Length + result.Count > 1024 * 1024)
+                        throw new InvalidDataException("实时字幕消息过大。");
                     message.Write(buffer, 0, result.Count);
                 }
                 while (!result.EndOfMessage);
@@ -199,6 +245,7 @@ public sealed class RealtimeSubtitleService : IDisposable
 
             if (type == "input_audio_buffer.speech_started")
             {
+                Interlocked.Increment(ref _captionVersion);
                 _currentTurnStartMs = Math.Max(0, _getMediaTimeMs?.Invoke() ?? 0);
                 return;
             }
@@ -207,7 +254,10 @@ public sealed class RealtimeSubtitleService : IDisposable
             {
                 var partial = ReadTextField(root, "text", "stash", "delta");
                 if (!string.IsNullOrWhiteSpace(partial))
+                {
+                    Interlocked.Increment(ref _captionVersion);
                     CaptionUpdated?.Invoke(this, new LiveCaptionUpdate(partial, null, IsFinal: false));
+                }
                 return;
             }
 
@@ -231,11 +281,12 @@ public sealed class RealtimeSubtitleService : IDisposable
                         null));
                 }
 
+                var version = Interlocked.Increment(ref _captionVersion);
                 CaptionUpdated?.Invoke(this, new LiveCaptionUpdate(final, null, IsFinal: true));
                 if (config.RealtimeTranslate)
                 {
                     // Offload HTTP translation so the WebSocket receive loop never stalls or shifts turn timestamps.
-                    _ = TranslateCompletedCueAsync(cueIndex, startMs, endMs, final, config, token);
+                    _ = TranslateCompletedCueAsync(cueIndex, startMs, endMs, final, config, version, token);
                 }
                 return;
             }
@@ -252,7 +303,7 @@ public sealed class RealtimeSubtitleService : IDisposable
     }
 
     private async Task TranslateCompletedCueAsync(int cueIndex, long startMs, long endMs, string final,
-        AiSubtitleConfig config, CancellationToken token)
+        AiSubtitleConfig config, long version, CancellationToken token)
     {
         try
         {
@@ -270,7 +321,8 @@ public sealed class RealtimeSubtitleService : IDisposable
                         translated);
                 }
             }
-            CaptionUpdated?.Invoke(this, new LiveCaptionUpdate(final, translated, IsFinal: true));
+            if (!token.IsCancellationRequested && version == Interlocked.Read(ref _captionVersion))
+                CaptionUpdated?.Invoke(this, new LiveCaptionUpdate(final, translated, IsFinal: true));
         }
         catch (OperationCanceledException) { }
         catch (Exception ex)
@@ -290,7 +342,7 @@ public sealed class RealtimeSubtitleService : IDisposable
                 if (!string.IsNullOrWhiteSpace(val))
                 {
                     if (name == "transcript") return val.Trim();
-                    sb.Append(val.Trim());
+                    sb.Append(val);
                 }
             }
         }

@@ -1,5 +1,6 @@
 using System;
 using System.Collections.Generic;
+using System.Collections.Concurrent;
 using System.Diagnostics;
 using System.Globalization;
 using System.IO;
@@ -56,7 +57,189 @@ async Task CheckThrows<T>(Func<Task> action, string label) where T : Exception
     throw new InvalidOperationException(label);
 }
 
+var stressIndex = Array.IndexOf(args, "--playback-stress");
+if (stressIndex >= 0)
+{
+    await PlaybackStabilityRegressions.RunAsync(args[stressIndex + 1], args[0], int.Parse(args[stressIndex + 2], CultureInfo.InvariantCulture), Check);
+    Console.WriteLine($"{checks} playback stress checks passed");
+    return;
+}
 var database = new DatabaseService();
+{
+    using var origin = new SegmentFixture();
+    using var proxy = new CloudMediaProxy();
+    using var client = new HttpClient();
+    var playlist = "#EXTM3U\n#EXT-X-TARGETDURATION:4\n#EXTINF:4,\n0.ts\n#EXTINF:4,\n1.ts\n#EXT-X-ENDLIST";
+    var url = proxy.Register(new CloudPlayResult(origin.BaseUrl + "movie.m3u8", new Dictionary<string, string>(),
+        "application/vnd.apple.mpegurl"), null, 2, 2, playlist);
+    var text = await client.GetStringAsync(url);
+    var firstSegment = text.Split('\n').First(line => line.StartsWith("http", StringComparison.Ordinal));
+    for (var i = 0; i < 50 && origin.Count(0) == 0; i++) await Task.Delay(10);
+    using var request = new HttpRequestMessage(HttpMethod.Get, firstSegment);
+    request.Headers.Range = new RangeHeaderValue(0, null);
+    using var response = await client.SendAsync(request);
+    var bytes = await response.Content.ReadAsByteArrayAsync();
+    Check(bytes.Length == 32 * 1024 && bytes.All(value => value == 0) && origin.Count(0) == 1,
+        "An HLS bytes=0- request reuses its prefetched segment without a duplicate upstream download");
+}
+foreach (var inlineManifest in new[] { true, false })
+{
+    var playlist = "#EXTM3U\n#EXT-X-TARGETDURATION:4\n#EXTINF:4,\n0.ts\n#EXTINF:4,\n1.ts\n#EXT-X-ENDLIST";
+    using var origin = new SegmentFixture(playlist);
+    using var proxy = new CloudMediaProxy();
+    using var client = new HttpClient();
+    var url = proxy.Register(new CloudPlayResult(origin.BaseUrl + "child.m3u8", new Dictionary<string, string>(),
+        "application/vnd.apple.mpegurl"), null, 2, 2, inlineManifest ? playlist : null);
+    using var request = new HttpRequestMessage(HttpMethod.Get, url);
+    request.Headers.UserAgent.ParseAdd(SeekThumbnailService.PreviewUserAgent);
+    using var response = await client.SendAsync(request);
+    await response.Content.ReadAsStringAsync();
+    await Task.Delay(100);
+    Check(origin.Count(0) == 0 && origin.Count(1) == 0,
+        "Preview playlist reads cannot start playback segment prefetch (inline=" + inlineManifest + ")");
+}
+{
+    var timeline = new PlayerSnapshot(VLCState.Playing, true, 1000, 5000, true, 100, [], [], -1, -1, null, 1);
+    Check(timeline.CanControlTimeline && (timeline with { State = VLCState.Paused }).CanControlTimeline &&
+          !(timeline with { State = VLCState.Ended }).CanControlTimeline &&
+          !(timeline with { State = VLCState.Error }).CanControlTimeline &&
+          !(timeline with { State = VLCState.Stopped }).CanControlTimeline,
+        "Completed, stopped and failed media cannot advertise a controllable native timeline");
+}
+// Audit cases deliberately exercise cancellation and synchronous completion boundaries.
+{
+    var pending = new ConcurrentDictionary<string, Lazy<Task<int>>>(StringComparer.Ordinal);
+    var calls = 0;
+    var source = new TaskCompletionSource<int>(TaskCreationOptions.RunContinuationsAsynchronously);
+    Task<int> Fetch() { Interlocked.Increment(ref calls); return source.Task; }
+    using var cancel = new CancellationTokenSource();
+    var first = SharedRequests.ReadAsync(pending, "same", Fetch, cancel.Token);
+    var second = SharedRequests.ReadAsync(pending, "same", Fetch);
+    cancel.Cancel();
+    await CheckThrows<OperationCanceledException>(() => first, "Cancelling one shared reader cancels only its wait");
+    var third = SharedRequests.ReadAsync(pending, "same", Fetch);
+    Check(calls == 1 && pending.Count == 1, "A cancelled reader retains the in-flight request for other readers");
+    source.SetResult(7);
+    Check(await second == 7 && await third == 7, "Remaining shared readers receive the same completed result");
+    await CheckThrows<IOException>(() => SharedRequests.ReadAsync<int>(pending, "sync", () => throw new IOException()),
+        "A synchronous shared factory failure is returned as a failed task");
+    Check(await SharedRequests.ReadAsync(pending, "sync", () => Task.FromResult(9)) == 9 && !pending.ContainsKey("sync"),
+        "Synchronous failure and success both remove their pending entry so retry remains possible");
+    var upper = new TaskCompletionSource<int>();
+    var lower = new TaskCompletionSource<int>();
+    var a = SharedRequests.ReadAsync(pending, "/Guide", () => upper.Task);
+    var b = SharedRequests.ReadAsync(pending, "/guide", () => lower.Task);
+    upper.SetResult(1); lower.SetResult(2);
+    Check(await a == 1 && await b == 2, "Shared URL requests preserve case-sensitive paths");
+}
+{
+    var folder = Path.Combine(args[0], "scan");
+    Directory.CreateDirectory(folder);
+    await File.WriteAllBytesAsync(Path.Combine(folder, "one.mp4"), [1]);
+    await File.WriteAllBytesAsync(Path.Combine(folder, "two.mp4"), [2]);
+    var capped = LocalMediaService.ScanFolder(folder, default, maximumFiles: 1);
+    var missing = LocalMediaService.ScanFolder(Path.Combine(folder, "missing"), default);
+    var full = LocalMediaService.ScanFolder(folder, default);
+    Check(!capped.Complete && capped.Files.Count == 1 && !missing.Complete && full.Complete && full.Files.Count == 2,
+        "Directory scans distinguish capped and inaccessible results from a complete snapshot");
+    using var cancelled = new CancellationTokenSource();
+    cancelled.Cancel();
+    await CheckThrows<OperationCanceledException>(() => Task.Run(() => LocalMediaService.ScanFolder(folder, cancelled.Token)),
+        "Cancellation is checked during directory enumeration");
+    using var local = new LocalMediaService(database);
+    var otherFolder = Path.Combine(args[0], "scan-other");
+    Directory.CreateDirectory(otherFolder);
+    await Task.WhenAll(local.AddFolderAsync(folder), local.AddFolderAsync(otherFolder));
+    Check((await local.GetFoldersAsync()).Contains(folder) && (await local.GetFoldersAsync()).Contains(otherFolder),
+        "Concurrent folder registrations preserve both entries");
+    await local.ClearIndexAsync();
+    var largeFolder = Path.Combine(args[0], "scan-capped");
+    Directory.CreateDirectory(largeFolder);
+    for (var i = 0; i < 5001; i++) File.WriteAllBytes(Path.Combine(largeFolder, $"{i:D5}.mp4"), [1]);
+    await database.SaveLocalFilesAsync([new LocalMediaEntry(Path.Combine(largeFolder, "previous.mp4"), "previous", largeFolder, 1, DateTimeOffset.UtcNow)], null);
+    await local.AddFolderAsync(largeFolder);
+    Check(await database.CountRowsAsync("local_files") == 5001,
+        "A truncated 5000-file refresh merges its partial snapshot without deleting prior indexed entries");
+    await local.ClearIndexAsync();
+    local.Dispose(); local.Dispose();
+    Check((await local.GetFilesAsync()).Count == 0, "Local index cleanup and repeated disposal finish safely");
+}
+Check(DatabaseService.StripUrlCredentials("https://name:password@example.invalid/poster?%61pi_key=secret&size=1") ==
+      "https://example.invalid/poster?size=1" &&
+      DatabaseService.StripUrlCredentials("https://name:password@example.invalid/poster") == "https://example.invalid/poster",
+    "Backup URL sanitization removes userinfo and percent-encoded secret parameter names");
+Check(DatabaseService.StripUrlCredentials("live:https://user:password@example.invalid/live?token=secret&channel=1") ==
+      "live:https://example.invalid/live?channel=1" &&
+      DatabaseService.StripUrlCredentials("vod:server:https://user:password@example.invalid/movie?api_key=secret") ==
+      "vod:server:https://example.invalid/movie",
+    "Media history identifiers cannot bypass backup URL credential sanitization");
+Check(Diagnostics.Redact("Request https://name:PRIVATE-PASSWORD@example.invalid/path?token=PRIVATE-TOKEN") is var redactedUrl &&
+      !redactedUrl.Contains("PRIVATE-PASSWORD", StringComparison.Ordinal) && !redactedUrl.Contains("PRIVATE-TOKEN", StringComparison.Ordinal),
+    "Diagnostic and crash log redaction removes URL passwords as well as query credentials");
+{
+    using var buffer = new ProgressiveSegmentBuffer();
+    buffer.Start(-1, "video/mp2t");
+    for (var i = 0; i < 20; i++)
+    {
+        using var cancellation = new CancellationTokenSource();
+        var read = buffer.ReadAsync(0, new byte[1], cancellation.Token).AsTask();
+        cancellation.Cancel();
+        try { await read; } catch (OperationCanceledException) { }
+    }
+    var waiting = (System.Collections.ICollection)typeof(ProgressiveSegmentBuffer)
+        .GetField("_waiters", BindingFlags.NonPublic | BindingFlags.Instance)!.GetValue(buffer)!;
+    Check(waiting.Count == 0, "Cancelled stalled segment reads release every pending waiter");
+    buffer.Append([42]); buffer.Complete();
+    var value = new byte[1];
+    Check(await buffer.ReadAsync(0, value, default) == 1 && value[0] == 42,
+        "Cancelling preview readers does not prevent subsequent segment playback");
+}
+{
+    var block = new CloudBlockCache.ProgressiveBlock(0, 4);
+    Check(await block.ReadAsync(0, Memory<byte>.Empty, default) == 0,
+        "An empty cloud block read completes immediately before any bytes arrive");
+    using var cancellation = new CancellationTokenSource();
+    var pending = block.ReadAsync(0, new byte[1], cancellation.Token).AsTask();
+    cancellation.Cancel();
+    try { await pending; } catch (OperationCanceledException) { }
+    var waiting = (System.Collections.ICollection)typeof(CloudBlockCache.ProgressiveBlock)
+        .GetField("_waiters", BindingFlags.NonPublic | BindingFlags.Instance)!.GetValue(block)!;
+    Check(waiting.Count == 0, "Cancelled cloud block reads release their stalled waiter");
+}
+using (var bailian = new BailianSubtitleService(database, new AuditTranslationFixture()))
+using (var realtime = new RealtimeSubtitleService(bailian))
+{
+    var events = new List<LiveCaptionUpdate>();
+    realtime.CaptionUpdated += (_, value) => events.Add(value);
+    var handle = typeof(RealtimeSubtitleService).GetMethod("HandleServerEventAsync", BindingFlags.NonPublic | BindingFlags.Instance)!;
+    var config = new AiSubtitleConfig("fixture-key");
+    await (Task)handle.Invoke(realtime, ["""{"type":"conversation.item.input_audio_transcription.completed","transcript":"older"}""", config, CancellationToken.None])!;
+    var version = (long)typeof(RealtimeSubtitleService).GetField("_captionVersion", BindingFlags.NonPublic | BindingFlags.Instance)!.GetValue(realtime)!;
+    await (Task)handle.Invoke(realtime, ["""{"type":"conversation.item.input_audio_transcription.text","text":"hello ","stash":"world"}""", config, CancellationToken.None])!;
+    var translate = typeof(RealtimeSubtitleService).GetMethod("TranslateCompletedCueAsync", BindingFlags.NonPublic | BindingFlags.Instance)!;
+    await (Task)translate.Invoke(realtime, [0, 0L, 600L, "older", config, version, CancellationToken.None])!;
+    Check(events.Last().OriginalText == "hello world" && realtime.GetRecordedCues()[0].TranslatedText == "translated",
+        "Late translation updates its saved cue while preserving the newest visible caption and English word spacing");
+}
+{
+    using var http = new HttpClient(new CloudBlockFixture(1024 * 1024));
+    using var gate = new SemaphoreSlim(1, 1);
+    var started = new TaskCompletionSource();
+    var refreshed = new TaskCompletionSource<CloudPlayResult>();
+    var callback = false;
+    var origin = new Uri("https://example.invalid/old.mp4");
+    using var cache = new CloudBlockCache(http, origin, origin, new Dictionary<string, string>(), 1024 * 1024,
+        "video/mp4", null, 512 * 1024, 1, gate,
+        _ => { started.SetResult(); return refreshed.Task; }, (_, _, _) => callback = true, default);
+    var refresh = (Task)typeof(CloudBlockCache).GetMethod("RefreshUpstreamAsync", BindingFlags.NonPublic | BindingFlags.Instance)!
+        .Invoke(cache, [origin, CancellationToken.None])!;
+    await started.Task;
+    cache.Dispose();
+    refreshed.SetResult(new CloudPlayResult("https://example.invalid/new.mp4", new Dictionary<string, string>(), "video/mp4"));
+    await CheckThrows<ObjectDisposedException>(() => refresh,
+        "A late cloud URL refresh exits safely when its playback cache has already been disposed");
+    Check(!callback, "A disposed cloud playback session cannot be revived by a late credential refresh");
+}
 var castPeer = IPAddress.Parse("192.168.50.20");
 var castNetwork = new CastInterface(IPAddress.Parse("192.168.50.10"), 2, 24, "fixture");
 Check(castNetwork.Contains(castPeer) && !castNetwork.Contains(IPAddress.Parse("192.168.51.20")) &&
@@ -151,16 +334,27 @@ Check(replay?.Query.Contains("channel=1&start=" + archiveStart.ToUnixTimeSeconds
       replay.Query.EndsWith("&duration=1800", StringComparison.Ordinal) &&
       liveArchive!.Resolve(archivedChannel, archiveNow.AddDays(-3), archiveNow, archiveNow) is null,
     "IPTV replay fills archive timestamps and preserves channel query parameters within its published window");
-using (var epgHttp = new SourceHttpClient(new GuideFixture(archiveNow)))
+var guideFixture = new GuideFixture(archiveNow);
+using (var epgHttp = new SourceHttpClient(guideFixture))
 {
     archivedChannel.EpgId = "fixture";
     archivedChannel.EpgUrl = "https://iptv.example.invalid/guide.xml";
-    var epg = new EpgService(epgHttp);
+    using var epg = new EpgService(epgHttp);
     var schedule = await epg.GetScheduleAsync(archivedChannel, default);
     Check(schedule.Select(program => program.Title).SequenceEqual(new[] { "回看", "直播", "稍后" }) &&
           schedule[0].Start < archiveNow && schedule[2].Start > archiveNow &&
           (await epg.GetCurrentProgramAsync(archivedChannel))?.StartsWith("直播", StringComparison.Ordinal) == true,
         "XMLTV guide retains chronological past, current and future entries with numeric time zones");
+    Check(schedule.All(program => program.Description.Length > 0),
+        "Cached guide retains descriptions for upcoming programs when they become current");
+    archivedChannel.EpgUrl = "https://iptv.example.invalid/Guide.xml";
+    await epg.GetScheduleAsync(archivedChannel, default);
+    Check(guideFixture.Requests == 2, "Guide cache keeps differently cased playlist paths separate");
+    guideFixture.FailNext = true;
+    archivedChannel.EpgUrl = "https://iptv.example.invalid/retry.xml";
+    await CheckThrows<HttpRequestException>(() => epg.GetScheduleAsync(archivedChannel, default), "A synchronous guide request failure is reported");
+    Check((await epg.GetScheduleAsync(archivedChannel, default)).Length == 3,
+        "Guide retry recovers after a synchronous request failure");
 }
 using (var saveDns = new DnsResolverService(database))
 using (var saveMedia = new VideoDownloadService(saveDns))
@@ -353,19 +547,38 @@ var commentClock = new DanmakuClock();
 Check(commentClock.Sync(8, ClockStamp(1), 1, true, ClockStamp(1)), "Danmaku initializes from the media clock");
 for (var frame = 1; frame <= 120; frame++) commentClock.Step(ClockStamp(1 + frame / 60d));
 var heldClock = commentClock.Time;
-Check(heldClock is > 8.4 and < 8.601, "Danmaku bounds extrapolation when the media silently stops");
+Check(heldClock is > 9.4 and < 9.601, "Danmaku bounds extrapolation when the media silently stops");
 Check(!commentClock.Sync(8, ClockStamp(3), 1, true, ClockStamp(3)), "Repeated native PTS does not reset the lane cursor");
 commentClock.Hold();
 commentClock.Step(ClockStamp(4));
 Check(commentClock.Time == heldClock, "Danmaku motion freezes while paused or settling after a seek");
-Check(!commentClock.Sync(8.5, ClockStamp(4), 2, true, ClockStamp(4)), "A rate change keeps live comments");
+Check(!commentClock.Sync(9.5, ClockStamp(4), 2, true, ClockStamp(4)), "A rate change keeps live comments");
 var motion = commentClock.Motion;
 Check(motion.At(ClockStamp(4.0083)) > motion.From && motion.At(ClockStamp(4.0166)) > motion.At(ClockStamp(4.0083)) &&
-      motion.At(ClockStamp(5)) == motion.To, "Composed danmaku has continuous sub-frame movement and a bounded end timestamp");
+      motion.At(ClockStamp(6)) == motion.To, "Composed danmaku has continuous sub-frame movement and a bounded end timestamp");
 commentClock.Step(ClockStamp(4.1));
-Check(commentClock.Time > heldClock && commentClock.Time < 8.85 &&
+Check(commentClock.Time > heldClock && commentClock.Time < 9.85 &&
     commentClock.Sync(3, ClockStamp(4.2), 2, true, ClockStamp(4.2)) && commentClock.Time == 3,
     "Danmaku slews forward through rate changes and resets on a confirmed backward jump");
+foreach (var refresh in new[] { 60, 120, 240 })
+{
+    var coarseClock = new DanmakuClock();
+    var stops = 0;
+    var rebuilds = 0;
+    var prior = 0d;
+    for (var frame = 0; frame < refresh * 30; frame++)
+    {
+        var seconds = frame / (double)refresh;
+        var stamp = ClockStamp(100 + seconds);
+        // UI polls every 150ms, but this adaptive demuxer returns the same PTS for a second.
+        if (frame % (refresh * 3 / 20) == 0)
+            if (coarseClock.Sync(Math.Floor(seconds), stamp, 1, true, stamp)) rebuilds++;
+        coarseClock.Step(stamp);
+        if (frame > 0 && (coarseClock.Time <= prior || coarseClock.Motion.Elapsed(stamp) >= coarseClock.Motion.DurationSeconds)) stops++;
+        prior = coarseClock.Time;
+    }
+    Check(stops == 0 && rebuilds == 1, $"{refresh}Hz danmaku never freezes between one-second native PTS reports");
+}
 var denseComments = Enumerable.Range(0, 30000).Select(index => new DanmakuEntry(index / 100d, "测试", 0xffffff)).ToArray();
 Check(DanmakuTimeline.LowerBound(denseComments, 40, 198.5) == 19850 &&
     !DanmakuTimeline.CanEnterLane(1000, 700, 100, 180, 24) &&
@@ -1329,6 +1542,9 @@ Check(compatibleHls is { Range: HlsVideoRange.Sdr, VariantCount: 2 } && compatib
     await dataDb.SaveHistoryAsync(new PlaybackRequest
     {
         Kind = PlaybackKind.Vod, SiteKey = "s1", VodId = "v9", Title = "备份测试剧", Subtitle = "第03集",
+        Picture = "https://user:TEST-URL-PASSWORD@example.invalid/poster?%61pi_key=TEST-URL-TOKEN",
+        Lines = [new PlaybackLine { Episodes = [new Episode { Name = "第03集", Url = "https://example.invalid/video?access_token=TEST-NESTED-TOKEN&quality=1" }] }],
+        Subtitles = [new Uri("https://example.invalid/subtitle?token=TEST-SUBTITLE-TOKEN")],
         Headers = new() { ["cOoKiE"] = "TEST-ARTICLE-COOKIE", ["Authorization"] = "TEST-ARTICLE-SIGNER", ["User-Agent"] = "LG-BACKUP-QA" }
     }, 55_000, 120_000);
     await dataDb.SetFavoriteAsync("vod:s1:v9", "备份测试剧", "", "Vod", "第03集", "{}", true);
@@ -1345,6 +1561,9 @@ Check(compatibleHls is { Range: HlsVideoRange.Sdr, VariantCount: 2 } && compatib
               !backupRaw.Contains("TEST-ARTICLE-COOKIE", StringComparison.Ordinal) &&
               !backupRaw.Contains("TEST-ARTICLE-SIGNER", StringComparison.Ordinal) && backupRaw.Contains("LG-BACKUP-QA", StringComparison.Ordinal),
             "User data backup exports settings/history/favorites while strictly excluding all encrypted credentials and media server secrets");
+        Check(!backupRaw.Contains("TEST-URL-PASSWORD", StringComparison.Ordinal) && !backupRaw.Contains("TEST-URL-TOKEN", StringComparison.Ordinal) &&
+              !backupRaw.Contains("TEST-NESTED-TOKEN", StringComparison.Ordinal) && !backupRaw.Contains("TEST-SUBTITLE-TOKEN", StringComparison.Ordinal),
+            "Backups sanitize credentials in nested episode, subtitle and poster URLs");
 
         await dataDb.ResetCustomSettingsAsync();
         Check(await dataDb.GetSettingAsync("source.autoRefresh") is null &&
@@ -2022,6 +2241,12 @@ using (var deadline = new CancellationTokenSource(TimeSpan.FromSeconds(25)))
     Check(resumed.TimeMs <= 3_500 && nativePlayer.MediaPlayer.AudioDelay == 80_000,
         "A paused media transfer keeps the requested position and the user's audio offset");
     await nativePlayer.StopAsync();
+    media.StartPositionMs = 0;
+    await nativePlayer.PlayAsync(media, deadline.Token);
+    await WaitForPlaybackAsync(sample => sample.State == VLCState.Playing && sample.AudioTrack >= 0);
+    Check(nativePlayer.MediaPlayer.AudioDelay == 0,
+        "Opening unrelated media clears the previous media's audio correction, including an explicit zero offset");
+    await nativePlayer.StopAsync();
 }
 
 var thumbnailVideo = Path.Combine(args[0], "seek-frames.avi");
@@ -2110,6 +2335,12 @@ using (var thumbnailDeadline = new CancellationTokenSource(TimeSpan.FromSeconds(
     Check(VerifiesColor(cold, true, 8000) && VerifiesColor(warm, false, 2000) &&
           thumbnails.TryPeekCached(media, 2400, 12000, out var cached) && ReferenceEquals(cached, warm),
         "Cold and warm native thumbnail seeks return opaque pixels from the requested timeline position");
+    using var prepared = new SeekThumbnailService();
+    await prepared.PrepareAsync(media, 2000, 12000, thumbnailDeadline.Token);
+    Check(prepared.TryPeekCached(media, 2000, 12000, out var preparedFrame) && VerifiesColor(preparedFrame, false, 2000),
+        "Background preview preparation decodes and caches a real nearby frame before hover");
+    Check(VerifiesColor(await prepared.CaptureAsync(media, 8000, 12000, thumbnailDeadline.Token), true, 8000),
+        "First hover reuses the prepared decoder and returns a different requested scene");
 }
 {
     var requests = new List<long>();
@@ -2152,6 +2383,15 @@ using (var thumbnailDeadline = new CancellationTokenSource(TimeSpan.FromSeconds(
     retryQueue.Request(8000, 12000);
     Check(retryRequests == 2 && shown.Last() == 8000,
         "A transient fast thumbnail failure retries immediately once without a fixed backoff delay");
+    var durations = new List<long>();
+    var durationQueue = new SeekThumbnailQueue(_ => { })
+    {
+        Provider = (target, duration, _) => { durations.Add(duration); return Task.FromResult<SeekThumbnail?>(first with { TimestampMs = target }); }
+    };
+    durationQueue.Request(1000, 12000);
+    durationQueue.Request(1000, 14000);
+    Check(durations.SequenceEqual(new long[] { 12000, 14000 }),
+        "A duration change refreshes a visible thumbnail even when the time bucket stays identical");
 }
 using (var bailian = new BailianSubtitleService(database, new BailianMusicFixture()))
 {
@@ -3465,11 +3705,15 @@ sealed class SegmentFixture : IDisposable
 
 sealed class GuideFixture(DateTimeOffset now) : HttpMessageHandler
 {
+    internal int Requests { get; private set; }
+    internal bool FailNext { get; set; }
     protected override Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, CancellationToken cancellationToken)
     {
+        Requests++;
+        if (FailNext) { FailNext = false; throw new HttpRequestException("Fixture guide unavailable"); }
         string Stamp(DateTimeOffset time) => time.ToOffset(TimeSpan.FromHours(8)).ToString("yyyyMMddHHmmss", CultureInfo.InvariantCulture) + " +0800";
         string Program(string title, int start, int end) =>
-            $"<programme channel=\"fixture\" start=\"{Stamp(now.AddMinutes(start))}\" stop=\"{Stamp(now.AddMinutes(end))}\"><title>{title}</title></programme>";
+            $"<programme channel=\"fixture\" start=\"{Stamp(now.AddMinutes(start))}\" stop=\"{Stamp(now.AddMinutes(end))}\"><title>{title}</title><desc>说明</desc></programme>";
         var xml = "<tv>" + Program("稍后", 15, 60) + Program("回看", -60, -15) + Program("直播", -15, 15) + "</tv>";
         return Task.FromResult(new HttpResponseMessage(HttpStatusCode.OK) { Content = new StringContent(xml, Encoding.UTF8, "text/xml") });
     }
@@ -3509,6 +3753,13 @@ sealed class OnlineMusicFixture : HttpMessageHandler
         else throw new InvalidOperationException("Unexpected online music route.");
         return Task.FromResult(response);
     }
+}
+
+sealed class AuditTranslationFixture : HttpMessageHandler
+{
+    protected override Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, CancellationToken token) =>
+        Task.FromResult(new HttpResponseMessage(HttpStatusCode.OK)
+        { Content = new StringContent("""{"choices":[{"message":{"content":"translated"}}]}""") });
 }
 
 sealed class BailianMusicFixture : HttpMessageHandler

@@ -119,7 +119,12 @@ internal sealed class ProgressiveSegmentBuffer : IDisposable
                 waiter = new(TaskCreationOptions.RunContinuationsAsynchronously);
                 _waiters.Add(waiter);
             }
-            await waiter.Task.WaitAsync(token).ConfigureAwait(false);
+            try { await waiter.Task.WaitAsync(token).ConfigureAwait(false); }
+            finally
+            {
+                // A cancelled reader must not accumulate waiters while the upstream is stalled.
+                lock (_sync) _waiters.Remove(waiter);
+            }
         }
     }
 

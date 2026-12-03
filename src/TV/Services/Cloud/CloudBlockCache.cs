@@ -21,7 +21,7 @@ internal sealed class CloudBlockCache : IDisposable
     private static readonly TimeSpan HeaderTimeout = TimeSpan.FromSeconds(15);
     private static readonly TimeSpan ReadIdleTimeout = TimeSpan.FromSeconds(15);
 
-    private sealed class ProgressiveBlock
+    internal sealed class ProgressiveBlock
     {
         private readonly object _sync = new();
         private readonly List<TaskCompletionSource<bool>> _waiters = [];
@@ -132,6 +132,7 @@ internal sealed class CloudBlockCache : IDisposable
 
         public async ValueTask<int> ReadAsync(int offsetInBlock, Memory<byte> destination, CancellationToken token)
         {
+            if (destination.Length == 0) return 0;
             Volatile.Write(ref LastAccessTick, Environment.TickCount64);
             while (true)
             {
@@ -157,7 +158,8 @@ internal sealed class CloudBlockCache : IDisposable
                     _waiters.Add(waiter);
                 }
 
-                await waiter.Task.WaitAsync(token).ConfigureAwait(false);
+                try { await waiter.Task.WaitAsync(token).ConfigureAwait(false); }
+                finally { lock (_sync) _waiters.Remove(waiter); }
             }
         }
     }
@@ -167,6 +169,7 @@ internal sealed class CloudBlockCache : IDisposable
     private readonly Func<CancellationToken, Task<CloudPlayResult>>? _refresh;
     private readonly Action<Uri, IReadOnlyDictionary<string, string>, CloudPlayResult?>? _onUpstreamUpdated;
     private readonly CancellationTokenSource _lifetime;
+    private readonly CancellationToken _lifetimeToken;
     private readonly ConcurrentDictionary<long, ProgressiveBlock> _blocks = new();
     private readonly SemaphoreSlim _refreshLock = new(1, 1);
     private readonly object _adaptSync = new();
@@ -232,7 +235,8 @@ internal sealed class CloudBlockCache : IDisposable
         _preferredConcurrency = _maxThreads;
         _providerGate = providerGate;
         _lifetime = CancellationTokenSource.CreateLinkedTokenSource(parentToken);
-        _prefetchCts = CancellationTokenSource.CreateLinkedTokenSource(_lifetime.Token);
+        _lifetimeToken = _lifetime.Token;
+        _prefetchCts = CancellationTokenSource.CreateLinkedTokenSource(_lifetimeToken);
         _refresh = refresh;
         _onUpstreamUpdated = onUpstreamUpdated;
     }
@@ -386,7 +390,7 @@ internal sealed class CloudBlockCache : IDisposable
             {
                 try
                 {
-                    await PumpStreamIntoBlockAsync(initialStream, block, _throughput, _lifetime.Token).ConfigureAwait(false);
+                    await PumpStreamIntoBlockAsync(initialStream, block, _throughput, _lifetimeToken).ConfigureAwait(false);
                     block.Complete();
                 }
                 catch (Exception ex)
@@ -472,7 +476,7 @@ internal sealed class CloudBlockCache : IDisposable
         {
             if (Volatile.Read(ref _disposed) != 0) return;
             oldCts = _prefetchCts;
-            _prefetchCts = CancellationTokenSource.CreateLinkedTokenSource(_lifetime.Token);
+            _prefetchCts = CancellationTokenSource.CreateLinkedTokenSource(_lifetimeToken);
         }
         Interlocked.Increment(ref _prefetchCancellations);
         try { oldCts.Cancel(); }
@@ -483,7 +487,7 @@ internal sealed class CloudBlockCache : IDisposable
     private CancellationToken CurrentPrefetchToken()
     {
         lock (_prefetchSync)
-            return _prefetchCts.Token;
+            return IsDisposed ? new CancellationToken(canceled: true) : _prefetchCts.Token;
     }
 
     private ProgressiveBlock GetOrStartBlock(long blockIndex, bool isDemand, int offsetInBlock = 0)
@@ -507,7 +511,7 @@ internal sealed class CloudBlockCache : IDisposable
         if (ReferenceEquals(actual, created))
         {
             EvictIfNeeded(blockIndex);
-            var fetchToken = isDemand ? _lifetime.Token : CurrentPrefetchToken();
+            var fetchToken = isDemand ? _lifetimeToken : CurrentPrefetchToken();
             _ = FetchBlockAsync(blockIndex, created, isDemand, fetchToken);
         }
         else
@@ -726,6 +730,8 @@ internal sealed class CloudBlockCache : IDisposable
         {
             if (_resolvedUri != failedUri) return;
             var refreshed = await _refresh!(token).ConfigureAwait(false);
+            token.ThrowIfCancellationRequested();
+            ObjectDisposedException.ThrowIf(IsDisposed, this);
             var nextUri = new Uri(refreshed.Url);
             _originUri = nextUri;
             _resolvedUri = nextUri;
@@ -788,7 +794,7 @@ internal sealed class CloudBlockCache : IDisposable
         _lifetime.Dispose();
         _blocks.Clear();
         lock (_poolSync) _bufferPool.Clear();
-        _refreshLock.Dispose();
+        // An in-flight URL refresh may still release this managed gate after cancellation.
     }
 
     private sealed class RangeReaderStream(CloudBlockCache cache, long start, long endInclusive) : Stream

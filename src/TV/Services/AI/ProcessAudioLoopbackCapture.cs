@@ -23,7 +23,8 @@ internal sealed class ProcessAudioLoopbackCapture : IDisposable
     private readonly bool _processOnly;
     private CancellationTokenSource? _cts;
     private Task? _captureTask;
-    private bool _disposed;
+    private int _disposed;
+    internal Task Completion => _captureTask ?? Task.CompletedTask;
 
     public ProcessAudioLoopbackCapture(Action<byte[]> onPcmChunk, bool processOnly = false)
     {
@@ -33,7 +34,7 @@ internal sealed class ProcessAudioLoopbackCapture : IDisposable
 
     public void Start()
     {
-        ObjectDisposedException.ThrowIf(_disposed, this);
+        ObjectDisposedException.ThrowIf(Volatile.Read(ref _disposed) != 0, this);
         if (_captureTask is not null) return;
         _cts = new CancellationTokenSource();
         var token = _cts.Token;
@@ -364,8 +365,7 @@ internal sealed class ProcessAudioLoopbackCapture : IDisposable
 
     public void Dispose()
     {
-        if (_disposed) return;
-        _disposed = true;
+        if (Interlocked.Exchange(ref _disposed, 1) != 0) return;
         _cts?.Cancel();
         try { _captureTask?.Wait(TimeSpan.FromSeconds(1.5)); } catch { }
         _cts?.Dispose();

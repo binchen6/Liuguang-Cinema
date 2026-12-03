@@ -1,0 +1,308 @@
+using System;
+using System.Collections.Concurrent;
+using System.Collections.Generic;
+using System.Diagnostics;
+using System.Globalization;
+using System.IO;
+using System.Linq;
+using System.Net;
+using System.Net.Sockets;
+using System.Reflection;
+using System.Text;
+using System.Text.Json;
+using System.Threading;
+using System.Threading.Tasks;
+using LibVLCSharp.Shared;
+using TV.Models;
+using TV.Services;
+using TV.Services.Cloud;
+using TV.Services.Http;
+using TV.Services.Persistence;
+using TV.Services.Playback;
+
+internal static class PlaybackStabilityRegressions
+{
+    internal static async Task RunAsync(string file, string output, int seconds, Action<bool, string> check)
+    {
+        using var deadline = new CancellationTokenSource(TimeSpan.FromSeconds(seconds * 2 + 180));
+        var token = deadline.Token;
+        var metrics = new List<object>();
+        var failedChecks = new List<string>();
+        var finalCheck = check;
+        check = (passed, label) =>
+        {
+            if (passed) finalCheck(true, label);
+            else { failedChecks.Add(label); Console.WriteLine("FAIL " + label); }
+        };
+        var online = Uri.TryCreate(file, UriKind.Absolute, out var sourceUri) && sourceUri.Scheme is "http" or "https";
+        using var services = online ? new AppServices(playerOnly: true) : null;
+        using var origin = online ? null : new PacedMediaOrigin(file);
+        using var dns = new DnsResolverService(new DatabaseService());
+        using var proxy = new CloudMediaProxy(dns);
+        var proxyUrl = proxy.Register(new CloudPlayResult(online ? file : origin!.Url, new Dictionary<string, string>(),
+            online && file.EndsWith(".m3u8", StringComparison.OrdinalIgnoreCase) ? "application/vnd.apple.mpegurl" : "video/mp4")
+            { UseBoundedRanges = true }, null, 3, 2);
+        foreach (var mode in online ? new[] { "online-direct", "online-resolved" } : new[] { "local", "paced-proxy" })
+        {
+            Console.WriteLine("## Playback and audio/video stability: " + mode);
+            using var player = new PlayerService { HardwareDecoding = false };
+            // Use the production core options without constructing a WinUI swapchain in this console test.
+            var core = ((LibVLC Vlc, MediaPlayer Player))typeof(PlayerService)
+                .GetMethod("CreateCore", BindingFlags.Instance | BindingFlags.NonPublic)!
+                .Invoke(player, new object[] { new[] { "--vout=dummy", "--stats" } })!;
+            typeof(PlayerService).GetField("_libVLC", BindingFlags.Instance | BindingFlags.NonPublic)!.SetValue(player, core.Vlc);
+            typeof(PlayerService).GetField("_mediaPlayer", BindingFlags.Instance | BindingFlags.NonPublic)!.SetValue(player, core.Player);
+            player.SetVolume(0);
+            var faults = new ConcurrentQueue<string>();
+            var monitoring = false;
+            player.LibVLC.Log += (_, log) =>
+            {
+                if (monitoring && PlayerService.IsFatalAudioOutputFailureLog(log.Module, log.Message)) faults.Enqueue(log.Message);
+            };
+            var request = new PlaybackRequest { Kind = PlaybackKind.Vod, Title = "Playback stress fixture", SiteKey = "qa-public-stream", VodId = file,
+                Url = online ? file : mode == "local" ? new Uri(file).AbsoluteUri : proxyUrl };
+            if (mode == "online-resolved")
+            {
+                var original = request.Copy();
+                request = await services!.Playback.ResolveAsync(request, new QualityOption("自动", 0), _ => Task.FromResult(false), token);
+                var quality = request.AvailableQualities?.Where(q => q.Height is > 0 and <= 1080).OrderByDescending(q => q.Height).FirstOrDefault();
+                if (quality is not null)
+                    request = await services.Playback.ResolveAsync(original, quality, _ => Task.FromResult(false), token);
+                else if (!HlsManifest.IsPlaylist(file, null) && !DashManifest.IsPlaylist(file, null)) request.Url = proxyUrl;
+                Console.WriteLine("Resolved quality: " + (quality?.Name ?? "automatic") + "; proxy=" + (new Uri(request.Url).IsLoopback));
+            }
+            var opened = Stopwatch.StartNew();
+            await player.PlayAsync(request, token);
+            async Task<PlayerSnapshot> WaitAsync(Func<PlayerSnapshot, bool> ready)
+            {
+                var wait = Stopwatch.StartNew();
+                while (wait.Elapsed < TimeSpan.FromSeconds(35))
+                {
+                    var value = await player.ReadSnapshotAsync(token);
+                    if (value.State == VLCState.Error) throw new IOException("Native playback entered Error.");
+                    if (ready(value)) return value;
+                    await Task.Delay(60, token);
+                }
+                throw new TimeoutException("Native player did not reach the requested state.");
+            }
+            var initial = await WaitAsync(s => s.State == VLCState.Playing && s.AudioTrack >= 0 && s.LengthMs > 10000 && s.TimeMs > 100);
+            var startupMs = opened.ElapsedMilliseconds;
+            monitoring = true;
+            using var observed = player.MediaPlayer.Media!;
+            var initialStats = observed.Statistics;
+            check(initial.VideoFormat is not null && initial.AudioInfo.Length > 0, mode + " decodes both video and audio");
+            using var thumbnails = new SeekThumbnailService();
+            Console.WriteLine("## Seek thumbnail latency during playback: " + mode);
+            var timings = new List<double>();
+            var thumbnailWork = Task.Run(async () =>
+            {
+                var preparation = Stopwatch.StartNew();
+                await thumbnails.PrepareAsync(request, initial.TimeMs, initial.LengthMs, token);
+                Console.WriteLine("Preview preparation ms: " + preparation.ElapsedMilliseconds);
+                foreach (var fraction in new[] { 0.55, 0.15, 0.75, 0.35 })
+                {
+                    var at = (long)(initial.LengthMs * fraction);
+                    var timer = Stopwatch.StartNew();
+                    var frame = await thumbnails.CaptureAsync(request, at, initial.LengthMs, token);
+                    timings.Add(timer.Elapsed.TotalMilliseconds);
+                    check(frame is not null, mode + " thumbnail decodes at " + at.ToString(CultureInfo.InvariantCulture) + "ms");
+                    timer.Restart();
+                    var cached = await thumbnails.CaptureAsync(request, at, initial.LengthMs, token);
+                    check(ReferenceEquals(frame, cached) && timer.ElapsedMilliseconds < 50, mode + " cached thumbnail returns within 50ms");
+                }
+            }, token);
+            var watch = Stopwatch.StartNew();
+            var clockAt = watch.ElapsedMilliseconds;
+            var previous = initial.TimeMs;
+            long maximumGap = 0;
+            var baselineMode = mode is "local" or "online-direct";
+            var total = baselineMode ? Math.Min(25, seconds / 3) : seconds;
+            var nextSeek = baselineMode ? long.MaxValue : 15000L;
+            var seeks = 0;
+            var audioMissing = 0;
+            var freezeReported = false;
+            long maximumSeekSettleMs = 0;
+            while (watch.Elapsed.TotalSeconds < total)
+            {
+                var sample = await player.ReadSnapshotAsync(token);
+                if (sample.State == VLCState.Error || sample.MediaGeneration != initial.MediaGeneration)
+                    throw new IOException(mode + " entered Error or unexpectedly reopened its media.");
+                if (sample.State == VLCState.Ended || sample.TimeMs > initial.LengthMs - 2000 || watch.ElapsedMilliseconds >= nextSeek)
+                {
+                    // Revisit the same session so short reproducible fixtures can soak beyond their duration.
+                    var target = Math.Min(6000, initial.LengthMs / 4);
+                    var seekTimer = Stopwatch.StartNew();
+                    long generation = 0;
+                    for (var i = 0; i < 8; i++) generation = player.Seek(i % 2 == 0 ? target + 3000 : target);
+                    var landed = await WaitAsync(s => !s.PositionPending && s.SeekGeneration == generation && s.State == VLCState.Playing && Math.Abs(s.TimeMs - target) < 3000);
+                    await WaitAsync(s => !s.PositionPending && s.SeekGeneration == generation && s.State == VLCState.Playing && s.TimeMs > landed.TimeMs + 150);
+                    maximumSeekSettleMs = Math.Max(maximumSeekSettleMs, seekTimer.ElapsedMilliseconds);
+                    seeks += 8;
+                    nextSeek = watch.ElapsedMilliseconds + 15000;
+                    previous = -1;
+                    clockAt = watch.ElapsedMilliseconds;
+                }
+                else if (!sample.PositionPending && sample.State == VLCState.Playing)
+                {
+                    if (sample.AudioTrack < 0) audioMissing++;
+                    if (sample.TimeMs > previous + 40) { previous = sample.TimeMs; clockAt = watch.ElapsedMilliseconds; freezeReported = false; }
+                    maximumGap = Math.Max(maximumGap, watch.ElapsedMilliseconds - clockAt);
+                    if (!freezeReported && watch.ElapsedMilliseconds - clockAt >= 1500)
+                    {
+                        freezeReported = true;
+                        Console.WriteLine(JsonSerializer.Serialize(new { stalledAtSeconds = watch.Elapsed.TotalSeconds, sample.TimeMs,
+                            nativeTimeMs = player.MediaPlayer.Time, sample.BufferingPercent, sample.AudioTrack,
+                            telemetry = mode == "online-resolved" ? services!.Cloud.GetPlaybackTelemetry() : proxy.GetPlaybackTelemetry() }));
+                    }
+                }
+                await Task.Delay(150, token);
+            }
+            await thumbnailWork;
+            check(timings.Count > 0 && timings[0] < 2500, mode + " prepared first hover finishes within 2.5 seconds on the public test source");
+            check(player.LastSnapshot.MediaGeneration == initial.MediaGeneration, mode + " keeps its media session throughout the stress run");
+            Console.WriteLine($"{mode} audioMissing={audioMissing}, faults={faults.Count}, maxGap={maximumGap}, thumbnails={JsonSerializer.Serialize(timings)}");
+            check(audioMissing == 0 && faults.IsEmpty, mode + " has no missing audio track or fatal audio endpoint fault");
+            check(maximumGap < 3000, mode + " playback clock never freezes for 3 seconds");
+            check(maximumSeekSettleMs < 10000, mode + " seeks regain an advancing clock within 10 seconds");
+            var beforeControls = observed.Statistics;
+            player.SetPause(true);
+            await WaitAsync(s => s.State == VLCState.Paused);
+            var paused = player.MediaPlayer.Time;
+            await Task.Delay(350, token);
+            check(Math.Abs(player.MediaPlayer.Time - paused) < 150, mode + " pause holds its clock");
+            player.SetRate(1.25f);
+            player.SetPause(false);
+            await WaitAsync(s => s.State == VLCState.Playing && Math.Abs(s.Rate - 1.25f) < 0.01f);
+            player.SetRate(1);
+            await WaitAsync(s => Math.Abs(s.Rate - 1) < 0.01f);
+            var stats = observed.Statistics;
+            uint liveWidth = 0, liveHeight = 0;
+            player.MediaPlayer.Size(0, ref liveWidth, ref liveHeight);
+            metrics.Add(new { mode, startupMs, seconds = watch.Elapsed.TotalSeconds, seeks, maximumClockGapMs = maximumGap,
+                missingAudioSamples = audioMissing, fatalAudioFaults = faults.Count, stats.DecodedAudio, stats.DecodedVideo,
+                stats.PlayedAudioBuffers, stats.LostAudioBuffers, stats.DisplayedPictures, stats.LostPictures,
+                beforeControlsLostAudio = beforeControls.LostAudioBuffers, beforeControlsLostPictures = beforeControls.LostPictures,
+                initialLostAudio = initialStats.LostAudioBuffers, initialLostPictures = initialStats.LostPictures,
+                thumbnailMs = timings, maximumSeekSettleMs, liveWidth, liveHeight, snapshotHeight = player.LastSnapshot.VideoFormat?.Height });
+            Console.WriteLine(JsonSerializer.Serialize(metrics.Last()));
+            check(stats.DecodedAudio > 0 && stats.DecodedVideo > 0, mode + " native statistics confirm decoded audio and video frames");
+            Console.WriteLine("## Resume and audio/video continuity: " + mode);
+            var selection = await player.CaptureTrackSelectionAsync(token);
+            await player.StopAsync();
+            request.StartPositionMs = initial.LengthMs / 3;
+            request.KnownDurationMs = initial.LengthMs;
+            var resumeTimer = Stopwatch.StartNew();
+            await player.PlayAsync(request, selection with { Paused = false }, token);
+            var resumed = await WaitAsync(s => s.State == VLCState.Playing && !s.PositionPending &&
+                s.AudioTrack >= 0 && Math.Abs(s.TimeMs - request.StartPositionMs) < 8000);
+            check(resumed.AudioTrack >= 0 && resumed.TimeMs > request.StartPositionMs - 8000,
+                mode + " resumes the requested timeline with its audio track available");
+            metrics.Add(new { mode, resumeMs = resumeTimer.ElapsedMilliseconds, targetMs = request.StartPositionMs, actualMs = resumed.TimeMs });
+            await player.StopAsync();
+        }
+        Console.WriteLine("## Danmaku clock continuity at 240 Hz");
+        var clock = new DanmakuClock();
+        var epoch = Stopwatch.GetTimestamp();
+        var rate = 1d;
+        var media = 0d;
+        var nextSample = 0d;
+        var previousClock = 0d;
+        var worstError = 0d;
+        var resets = 0;
+        for (var frame = 0; frame < 240 * 120; frame++)
+        {
+            var elapsed = frame / 240d;
+            var stamp = epoch + (long)(elapsed * Stopwatch.Frequency);
+            rate = elapsed < 40 ? 1 : elapsed < 80 ? 1.5 : 0.75;
+            media += rate / 240;
+            if (elapsed >= nextSample)
+            {
+                if (clock.Sync(media, stamp, rate, true, stamp)) resets++;
+                nextSample = elapsed + (frame % 7 == 0 ? 0.40 : 0.15);
+            }
+            clock.Step(stamp);
+            if (clock.Time < previousClock) throw new InvalidOperationException("Danmaku clock regressed.");
+            worstError = Math.Max(worstError, Math.Abs(clock.Time - media));
+            previousClock = clock.Time;
+        }
+        check(worstError < 0.6 && resets == 1, "240 Hz danmaku clock survives sparse observations and rate changes without resets or backward motion");
+        metrics.Add(new { danmakuHz = 240, simulatedSeconds = 120, worstErrorSeconds = worstError, resets });
+        await File.WriteAllTextAsync(Path.Combine(output, "playback-stress.json"), JsonSerializer.Serialize(metrics, new JsonSerializerOptions { WriteIndented = true }), token);
+        finalCheck(failedChecks.Count == 0, failedChecks.Count == 0 ? "All playback stress gates passed" : string.Join("; ", failedChecks));
+    }
+
+    private sealed class PacedMediaOrigin : IDisposable
+    {
+        private readonly string _file;
+        private readonly TcpListener _listener = new(IPAddress.Loopback, 0);
+        private readonly CancellationTokenSource _lifetime = new();
+        private readonly Task _loop;
+        internal string Url { get; }
+        internal PacedMediaOrigin(string file)
+        {
+            _file = file;
+            _listener.Start();
+            Url = $"http://127.0.0.1:{((IPEndPoint)_listener.LocalEndpoint).Port}/sample.mp4";
+            _loop = AcceptAsync();
+        }
+        private async Task AcceptAsync()
+        {
+            try
+            {
+                while (!_lifetime.IsCancellationRequested)
+                {
+                    var connection = await _listener.AcceptTcpClientAsync(_lifetime.Token);
+                    _ = ServeAsync(connection);
+                }
+            }
+            catch (Exception ex) when (ex is OperationCanceledException or SocketException or ObjectDisposedException) { }
+        }
+        private async Task ServeAsync(TcpClient connection)
+        {
+            try
+            {
+                using (connection)
+                {
+                    var token = _lifetime.Token;
+                    var stream = connection.GetStream();
+                    using var reader = new StreamReader(stream, Encoding.ASCII, false, 4096, true);
+                    var request = await reader.ReadLineAsync(token) ?? "";
+                    var size = new FileInfo(_file).Length;
+                    long from = 0, end = size - 1;
+                    var partial = false;
+                    while (await reader.ReadLineAsync(token) is { Length: > 0 } header)
+                    {
+                        if (!header.StartsWith("Range: bytes=", StringComparison.OrdinalIgnoreCase)) continue;
+                        var pair = header[13..].Split('-');
+                        from = long.Parse(pair[0], CultureInfo.InvariantCulture);
+                        if (pair.Length > 1 && pair[1].Length > 0) end = Math.Min(end, long.Parse(pair[1], CultureInfo.InvariantCulture));
+                        partial = true;
+                    }
+                    if (from >= size || end < from) return;
+                    var range = partial ? $"Content-Range: bytes {from}-{end}/{size}\r\n" : "";
+                    var head = $"HTTP/1.1 {(partial ? "206 Partial Content" : "200 OK")}\r\nContent-Type: video/mp4\r\nAccept-Ranges: bytes\r\n{range}Content-Length: {end - from + 1}\r\nConnection: close\r\n\r\n";
+                    await stream.WriteAsync(Encoding.ASCII.GetBytes(head), token);
+                    if (request.StartsWith("HEAD ", StringComparison.Ordinal)) return;
+                    await using var file = File.OpenRead(_file);
+                    file.Position = from;
+                    var buffer = new byte[128 * 1024];
+                    var chunks = 0;
+                    while (file.Position <= end)
+                    {
+                        var read = await file.ReadAsync(buffer.AsMemory(0, (int)Math.Min(buffer.Length, end - file.Position + 1)), token);
+                        if (read == 0) break;
+                        await stream.WriteAsync(buffer.AsMemory(0, read), token);
+                        await Task.Delay(++chunks % 64 == 0 ? 600 : 25, token);
+                    }
+                }
+            }
+            catch (Exception ex) when (ex is IOException or OperationCanceledException or SocketException or ObjectDisposedException) { }
+        }
+        public void Dispose()
+        {
+            _lifetime.Cancel();
+            _listener.Stop();
+            try { _loop.GetAwaiter().GetResult(); } catch (OperationCanceledException) { }
+        }
+    }
+}

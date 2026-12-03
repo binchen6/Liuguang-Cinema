@@ -703,11 +703,16 @@ public sealed partial class DatabaseService : IDisposable
         }
         foreach (var entry in doc.History)
         {
+            var originalId = entry.Id;
+            entry.Id = StripUrlCredentials(entry.Id);
+            if (entry.Id != originalId && doc.EpisodeHistory.Remove(originalId, out var episodes))
+                doc.EpisodeHistory[entry.Id] = episodes;
             entry.Picture = StripUrlCredentials(entry.Picture);
             entry.RequestJson = BackupMediaJson(entry.RequestJson);
         }
         foreach (var entry in doc.Favorites)
         {
+            entry.Id = StripUrlCredentials(entry.Id);
             entry.Picture = StripUrlCredentials(entry.Picture);
             entry.DataJson = BackupMediaJson(entry.DataJson);
         }
@@ -790,11 +795,14 @@ public sealed partial class DatabaseService : IDisposable
                 foreach (var entry in doc.History.Take(200))
                 {
                     if (string.IsNullOrWhiteSpace(entry.Id) || string.IsNullOrWhiteSpace(entry.Title)) continue;
+                    var originalId = entry.Id;
+                    entry.Id = StripUrlCredentials(entry.Id);
+                    entry.RequestJson = BackupMediaJson(entry.RequestJson);
                     if (await ReadLegacyEpisodeAsync(connection, entry.Id, transaction, cancellationToken).ConfigureAwait(false) is { } legacy)
                         await WriteEpisodeAsync(connection, transaction, entry.Id, legacy, recording: false, cancellationToken).ConfigureAwait(false);
                     pId.Value = entry.Id;
                     pTitle.Value = entry.Title;
-                    pPic.Value = entry.Picture ?? string.Empty;
+                    pPic.Value = StripUrlCredentials(entry.Picture);
                     pKind.Value = string.IsNullOrWhiteSpace(entry.Kind) ? "Vod" : entry.Kind;
                     pSub.Value = entry.Subtitle ?? string.Empty;
                     pPos.Value = Math.Max(0, entry.PositionMs);
@@ -805,7 +813,7 @@ public sealed partial class DatabaseService : IDisposable
                     historyCount++;
                     if (CaptureLegacyEpisode(entry) is { } imported)
                         await WriteEpisodeAsync(connection, transaction, entry.Id, imported, recording: false, cancellationToken).ConfigureAwait(false);
-                    if (doc.EpisodeHistory is { } allEpisodes && allEpisodes.TryGetValue(entry.Id, out var episodes) && episodes is not null)
+                    if (doc.EpisodeHistory is { } allEpisodes && allEpisodes.TryGetValue(originalId, out var episodes) && episodes is not null)
                     {
                         foreach (var episode in episodes.Where(episode => episode is { Key.Length: > 0, Name: not null })
                             .OrderByDescending(episode => episode.UpdatedAt).Take(WatchedEpisode.RetentionLimit))
@@ -835,9 +843,10 @@ public sealed partial class DatabaseService : IDisposable
                 foreach (var entry in doc.Favorites.Take(200))
                 {
                     if (string.IsNullOrWhiteSpace(entry.Id) || string.IsNullOrWhiteSpace(entry.Title)) continue;
+                    entry.Id = StripUrlCredentials(entry.Id);
                     pId.Value = entry.Id;
                     pTitle.Value = entry.Title;
-                    pPic.Value = entry.Picture ?? string.Empty;
+                    pPic.Value = StripUrlCredentials(entry.Picture);
                     pKind.Value = string.IsNullOrWhiteSpace(entry.Kind) ? "Vod" : entry.Kind;
                     pSub.Value = entry.Subtitle ?? string.Empty;
                     pAdd.Value = entry.AddedAt.ToUnixTimeMilliseconds();
@@ -859,17 +868,22 @@ public sealed partial class DatabaseService : IDisposable
     internal static string StripUrlCredentials(string? url)
     {
         if (string.IsNullOrWhiteSpace(url)) return string.Empty;
-        if (!Uri.TryCreate(url, UriKind.Absolute, out var uri) || string.IsNullOrEmpty(uri.Query))
+        if (url.StartsWith("live:", StringComparison.Ordinal) || url.StartsWith("vod:", StringComparison.Ordinal))
+        {
+            var address = url.IndexOf("https://", StringComparison.OrdinalIgnoreCase);
+            if (address < 0) address = url.IndexOf("http://", StringComparison.OrdinalIgnoreCase);
+            if (address > 0) return url[..address] + StripUrlCredentials(url[address..]);
+        }
+        if (!Uri.TryCreate(url, UriKind.Absolute, out var uri) || uri.Scheme is not ("http" or "https"))
             return url;
         var rawQuery = uri.Query.TrimStart('?');
-        if (rawQuery.Length == 0) return url;
         var parts = rawQuery.Split('&', StringSplitOptions.RemoveEmptyEntries);
         var kept = new List<string>(parts.Length);
-        var removed = false;
+        var removed = uri.UserInfo.Length > 0;
         foreach (var part in parts)
         {
             var eq = part.IndexOf('=');
-            var key = eq >= 0 ? part[..eq] : part;
+            var key = Uri.UnescapeDataString(eq >= 0 ? part[..eq] : part);
             if (key.Equals("api_key", StringComparison.OrdinalIgnoreCase) ||
                 key.Equals("x-emby-token", StringComparison.OrdinalIgnoreCase) ||
                 key.Equals("x-mediabrowser-token", StringComparison.OrdinalIgnoreCase) ||
@@ -884,7 +898,9 @@ public sealed partial class DatabaseService : IDisposable
         if (!removed) return url;
         var builder = new UriBuilder(uri)
         {
-            Query = kept.Count > 0 ? string.Join("&", kept) : string.Empty
+            Query = kept.Count > 0 ? string.Join("&", kept) : string.Empty,
+            UserName = string.Empty,
+            Password = string.Empty
         };
         if (builder.Uri.IsDefaultPort) builder.Port = -1;
         return builder.Uri.AbsoluteUri;
@@ -905,7 +921,7 @@ public sealed partial class DatabaseService : IDisposable
         static bool SanitizeObject(JsonObject obj)
         {
             var changed = RemovePrivateHeaders(obj);
-            foreach (var key in new[] { "picture", "pic", "vodPic", "vod_pic", "logo" })
+            foreach (var key in obj.Select(pair => pair.Key).ToArray())
             {
                 if (obj[key] is JsonValue val && val.TryGetValue<string>(out var raw) && !string.IsNullOrWhiteSpace(raw))
                 {
@@ -916,9 +932,25 @@ public sealed partial class DatabaseService : IDisposable
                         changed = true;
                     }
                 }
+                else if (obj[key] is JsonObject nested) changed |= SanitizeObject(nested);
+                else if (obj[key] is JsonArray array) changed |= SanitizeArray(array);
             }
-            if (obj["item"] is JsonObject nestedItem) changed |= SanitizeObject(nestedItem);
-            if (obj["channel"] is JsonObject channel) changed |= SanitizeObject(channel);
+            return changed;
+        }
+
+        static bool SanitizeArray(JsonArray array)
+        {
+            var changed = false;
+            for (var i = 0; i < array.Count; i++)
+            {
+                if (array[i] is JsonObject obj) changed |= SanitizeObject(obj);
+                else if (array[i] is JsonArray nested) changed |= SanitizeArray(nested);
+                else if (array[i] is JsonValue value && value.TryGetValue<string>(out var raw))
+                {
+                    var cleaned = StripUrlCredentials(raw);
+                    if (cleaned != raw) { array[i] = cleaned; changed = true; }
+                }
+            }
             return changed;
         }
 

@@ -20,6 +20,7 @@ public sealed record PlayerSnapshot(VLCState State, bool IsPlaying, long TimeMs,
     internal string AudioInfo { get; init; } = string.Empty;
     public int Volume { get; init; }
     public long MediaGeneration { get; init; }
+    internal bool CanControlTimeline => CanSeek && State is VLCState.Playing or VLCState.Paused or VLCState.Buffering;
 }
 
 public sealed class PlayerService : IDisposable
@@ -56,6 +57,8 @@ public sealed class PlayerService : IDisposable
     private VideoFormat? _videoFormat;
     private int _videoWidth;
     private int _videoHeight;
+    private long _nextVideoInfoCheckMs;
+    private int _videoInfoTrackId = -1;
     private bool _audioOnly;
     private int _audioOnlyReads;
     private PlaybackTrack? _lastStableAudioTrack;
@@ -454,6 +457,8 @@ public sealed class PlayerService : IDisposable
         _videoFormat = null;
         _videoWidth = 0;
         _videoHeight = 0;
+        _nextVideoInfoCheckMs = 0;
+        _videoInfoTrackId = -1;
         _audioOnly = request.IsMusic;
         _audioOnlyReads = 0;
         _audioDisabledByUser = tracks?.Audio?.Id < 0;
@@ -551,7 +556,9 @@ public sealed class PlayerService : IDisposable
                 media.AddOption(":file-caching=400");
                 media.AddOption(":http-reconnect=true");
                 if (!isLoopbackProxy) media.AddOption(":http-forward-cookies=true");
-                media.AddOption(":adaptive-use-access=true");
+                // The loopback proxy already handles authentication, redirects and byte buffering.
+                // Let adaptive own its HTTP connection instead of stacking the generic access/prefetch stream.
+                if (!isLoopbackProxy) media.AddOption(":adaptive-use-access=true");
             }
             if (request.UseAvformatDemuxer && !isIso) media.AddOption(":demux=avformat");
             foreach (var subtitle in request.Subtitles) media.AddSlave(MediaSlaveType.Subtitle, 3, subtitle);
@@ -619,7 +626,8 @@ public sealed class PlayerService : IDisposable
         var captured = Stopwatch.GetTimestamp();
         var rate = _mediaPlayer.Rate;
         var nowTick = Environment.TickCount64;
-        var settling = _positionSync.AwaitingPosition(timeMs, state is VLCState.Playing or VLCState.Paused, rate, nowTick);
+        var clockReady = state == VLCState.Paused || state == VLCState.Playing && BufferingPercent >= 99.5f;
+        var settling = _positionSync.AwaitingPosition(timeMs, clockReady, rate, nowTick);
         var positionPending = settling || queuedSeek || !_positionApplied || _pendingSeek.HasValue;
         if (_hlsTimeline is null && CurrentRequest?.HlsVodTimelineProvider is { } readTimeline && nowTick >= _nextHlsTimelineCheckMs)
         {
@@ -781,9 +789,18 @@ public sealed class PlayerService : IDisposable
 
     private VideoFormat? ReadVideoFormatCore(VLCState state)
     {
-        if (_audioOnly || _videoFormat is not null || _currentMedia is null || _mediaPlayer is null ||
+        if (_audioOnly || _currentMedia is null || _mediaPlayer is null ||
             state is not (VLCState.Playing or VLCState.Paused)) return _videoFormat;
         uint width = 0, height = 0;
+        if (_videoFormat is not null)
+        {
+            var now = Environment.TickCount64;
+            if (now < _nextVideoInfoCheckMs) return _videoFormat;
+            _nextVideoInfoCheckMs = now + 1000;
+            if (!_mediaPlayer.Size(0, ref width, ref height) || height == 0 ||
+                width == _videoWidth && height == _videoHeight && _videoInfoTrackId == _mediaPlayer.VideoTrack) return _videoFormat;
+        }
+        _videoInfoTrackId = _mediaPlayer.VideoTrack;
         var allTracks = _currentMedia.Tracks;
         var videoTracks = allTracks.Where(track => track.TrackType == TrackType.Video && track.Data.Video.Height > 0).ToArray();
         if (videoTracks.Length == 0)
@@ -816,15 +833,16 @@ public sealed class PlayerService : IDisposable
         var track = videoTracks.FirstOrDefault(track => track.Id == _mediaPlayer.VideoTrack);
         if (track.Data.Video.Height == 0) track = videoTracks[0];
         var video = track.Data.Video;
-        _videoWidth = (int)video.Width;
-        _videoHeight = (int)video.Height;
+        if (height == 0) { width = video.Width; height = video.Height; }
+        _videoWidth = (int)width;
+        _videoHeight = (int)height;
         var fps = video.FrameRateDen == 0 ? 0d : (double)video.FrameRateNum / video.FrameRateDen;
         var frameRate = VideoFormat.HighFrameRate(fps);
-        _videoFormat = new VideoFormat((int)video.Height, frameRate);
+        _videoFormat = new VideoFormat((int)height, frameRate);
         VideoSizeDetected?.Invoke(this, (_videoWidth, _videoHeight));
 
         var vCodec = FormatFourCc(track.Codec);
-        var parts = new List<string> { $"{video.Width}×{video.Height}" };
+        var parts = new List<string> { $"{width}×{height}" };
         if (fps is > 1 and < 240) parts.Add($"{fps:0.##} fps");
         if (vCodec.Length > 0) parts.Add(vCodec);
         parts.Add(HardwareDecoding ? "D3D11 硬解" : "软解");
@@ -877,7 +895,13 @@ public sealed class PlayerService : IDisposable
         lock (_controlSync)
         {
             gen = ++_seekGeneration;
-            _pendingImmediateSeek = new(Math.Max(0, positionMs), gen, Environment.TickCount64 + 4500);
+            var now = Environment.TickCount64;
+            _pendingImmediateSeek = new(Math.Max(0, positionMs), gen, now + 4500);
+            // Coalesce an input burst before the first HTTP demuxer flush, too.
+            // Otherwise the worker can issue the first and last target only 110ms apart,
+            // forcing HLS/DASH to tear down newly opened audio/video segments twice.
+            if (Uri.TryCreate(CurrentRequest?.Url, UriKind.Absolute, out var source) && source.Scheme is "http" or "https")
+                _nextImmediateSeekMs = Math.Max(_nextImmediateSeekMs, now + 45);
         }
         ScheduleControlPump();
         return gen;

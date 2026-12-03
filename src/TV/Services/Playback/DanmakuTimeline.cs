@@ -13,7 +13,10 @@ internal readonly record struct DanmakuMotion(long Timestamp, double From, doubl
 /// <summary>Interpolates sparse observations of the media clock, in media seconds.</summary>
 internal sealed class DanmakuClock
 {
-    private const double PredictionWindow = 0.55;
+    // Native adaptive demuxers can publish PTS only once per second. A shorter
+    // horizon stops compositor motion between valid samples during normal playback.
+    // Explicit pause/buffering/seek still calls Hold immediately.
+    private const double PredictionWindow = 1.5;
     private double _sample;
     private long _sampleStamp;
     private double _rate = 1;
