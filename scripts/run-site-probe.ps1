@@ -5,6 +5,10 @@ param(
     [string]$Config = '-',
     [string[]]$SiteKey,
     [string[]]$ImportUrl,
+    [string]$LocalRepository,
+    [switch]$AllowExternal,
+    [string]$SearchTerm,
+    [ValidateRange(2, 60)][int]$RequestTimeoutSeconds = 15,
     [string]$LiveChannel,
     [string]$VodId,
     [switch]$DecodeSample
@@ -42,6 +46,10 @@ try {
     $hostArguments = @('exec', '--runtimeconfig', "$app/TV.runtimeconfig.json", '--depsfile', "$app/TV.deps.json",
         $assembly, $Config, (Join-Path $report 'profile')) + $SiteKey
     foreach ($url in $ImportUrl) { $hostArguments += "--import=$url" }
+    if ($LocalRepository) { $hostArguments += "--local=$((Get-Item -LiteralPath $LocalRepository).FullName)" }
+    if ($AllowExternal) { $hostArguments += '--allow-external' }
+    if ($SearchTerm) { $hostArguments += "--search-term=$SearchTerm" }
+    $hostArguments += "--request-timeout=$RequestTimeoutSeconds"
     if ($LiveChannel) { $hostArguments += "--live-channel=$LiveChannel" }
     if ($VodId) { $hostArguments += "--vod-id=$VodId" }
     if ($DecodeSample) { $hostArguments += '--decode-sample' }

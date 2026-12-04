@@ -3,6 +3,7 @@ param(
     [string]$AppDirectory = 'src/TV/bin/x64/Release/net10.0-windows10.0.19041.0/win-x64',
     [string]$OutputDirectory = 'artifacts/qa-release',
     [switch]$VerifyDefaultService,
+    [switch]$RepositoryAdaptationOnly,
     [switch]$VerifyPython,
     [switch]$VerifyBundledRuntimes,
     [string]$PlaybackStressMedia,
@@ -32,7 +33,8 @@ $responseFile = Join-Path $profile 'compile.rsp'
 @('/nologo', '/target:exe', '/nullable:enable', '/langversion:latest',
     ('/out:"{0}"' -f $testBuild), ('/reference:"{0}/TV.dll"' -f $app), ('/reference:"{0}/LibVLCSharp.dll"' -f $app)) +
     $references + $torrentReferences + ('"{0}/release-regressions.cs"' -f $PSScriptRoot) +
-    ('"{0}/playback-stability-regressions.cs"' -f $PSScriptRoot) |
+    ('"{0}/playback-stability-regressions.cs"' -f $PSScriptRoot) +
+    ('"{0}/repository-adaptation-regressions.cs"' -f $PSScriptRoot) |
     Set-Content -LiteralPath $responseFile -Encoding utf8
 & $dotnet (Join-Path $dotnetHome "sdk/$sdk/Roslyn/bincore/csc.dll") /noconfig "@$responseFile"
 if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
@@ -41,6 +43,7 @@ try {
     $launchArgs = @('exec', '--runtimeconfig', (Join-Path $app 'TV.runtimeconfig.json'),
         '--depsfile', (Join-Path $app 'TV.deps.json'), $assembly, $profile)
     if ($VerifyDefaultService) { $launchArgs += '--verify-default-service' }
+    if ($RepositoryAdaptationOnly) { $launchArgs += '--repository-adaptation-only' }
     if ($VerifyPython) { $launchArgs += '--verify-python' }
     if ($VerifyBundledRuntimes) { $launchArgs += '--verify-bundled-runtimes' }
     if ($PlaybackStressMedia) {

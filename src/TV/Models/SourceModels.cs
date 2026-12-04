@@ -5,6 +5,7 @@ namespace TV.Models;
 
 public sealed record ImportedRepository(string Url, string Name, ConfigDocument Document, string? GroupUrl = null, string? BackupUrl = null)
 {
+    public string AdapterIdentity { get; init; } = string.Empty;
     public string Summary => $"{Document.Sites.Count} 个点播站点 · {Document.Lives.Count} 个直播源";
     /// <summary>备用地址展示文案；未设置时为空，便于 XAML 用 StringToVisibility 控制显隐。</summary>
     public string BackupDisplay => string.IsNullOrWhiteSpace(BackupUrl) ? string.Empty : "备用：" + BackupUrl;
@@ -31,7 +32,7 @@ public sealed class ConfigDocument
     [JsonPropertyName("urls")] public List<ConfigDepot> Urls { get; set; } = [];
     [JsonPropertyName("storeHouse")] public List<StoreHouseEntry> StoreHouse { get; set; } = [];
     [JsonPropertyName("sites")] public List<SourceSite> Sites { get; set; } = [];
-    [JsonPropertyName("lives")] public List<LiveSource> Lives { get; set; } = [];
+    [JsonPropertyName("lives"), JsonConverter(typeof(LiveSourceListConverter))] public List<LiveSource> Lives { get; set; } = [];
     [JsonPropertyName("parses")] public List<ParseSource> Parses { get; set; } = [];
     [JsonPropertyName("flags")] public List<string> Flags { get; set; } = [];
     [JsonPropertyName("ads")] public List<string> Ads { get; set; } = [];
@@ -77,6 +78,8 @@ public sealed class SourceSite
     [JsonIgnore] public string RepositorySpider { get; set; } = string.Empty;
     [JsonIgnore] internal string RepositoryUrl { get; set; } = string.Empty;
     [JsonIgnore] internal string? RepositoryGroupUrl { get; set; }
+    [JsonIgnore] internal string RepositoryFingerprint { get; set; } = string.Empty;
+    [JsonIgnore] internal IReadOnlyList<string> RepositorySignature { get; set; } = [];
 
     [JsonIgnore] public string EffectiveJar => !string.IsNullOrWhiteSpace(Jar) ? Jar.Trim() : RepositorySpider.Trim();
 
@@ -86,6 +89,7 @@ public sealed class SourceSite
         || Services.Vod.Native.WoggNativeProvider.Supports(this)
         || Services.Vod.Native.BilibiliVodProvider.Supports(this)
         || Services.Vod.Native.UniversalProtocolVodProvider.Supports(this)
+        || Services.Vod.Native.AndroidAppVodProvider.Supports(this)
         || Services.Vod.Native.UniversalAutoHtmlVodProvider.Supports(this)
         || Services.Vod.Native.NativeVodProviderRouter.IsSearchOnly(this)
         || Services.Vod.Native.MyDriveVodProvider.Supports(this)
@@ -119,6 +123,7 @@ internal enum SourceTool { None, Settings, Files, Market, Push }
 
 public sealed class LiveSource
 {
+    [JsonPropertyName("channels"), JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingDefault)] public JsonElement Channels { get; set; }
     [JsonPropertyName("name")] public string Name { get; set; } = string.Empty;
     [JsonPropertyName("type")] public int Type { get; set; }
     [JsonPropertyName("url")] public string Url { get; set; } = string.Empty;
@@ -129,6 +134,30 @@ public sealed class LiveSource
     [JsonIgnore] public bool IsBuiltIn { get; set; } = true;
 
     public IReadOnlyDictionary<string, string> GetHeaders() => HeaderValueParser.Parse(Header);
+}
+
+public sealed class LiveSourceListConverter : JsonConverter<List<LiveSource>>
+{
+    public override List<LiveSource> Read(ref Utf8JsonReader reader, Type typeToConvert, JsonSerializerOptions options)
+    {
+        using var document = JsonDocument.ParseValue(ref reader);
+        var result = new List<LiveSource>();
+        void Add(JsonElement value, int depth)
+        {
+            if (depth > 8) throw new JsonException("直播配置嵌套过深。");
+            if (value.ValueKind == JsonValueKind.Array) foreach (var item in value.EnumerateArray()) Add(item, depth + 1);
+            else if (value.ValueKind == JsonValueKind.Object && value.Deserialize<LiveSource>(options) is { } source) result.Add(source);
+            else if (value.ValueKind != JsonValueKind.Null) throw new JsonException("直播配置格式无效。");
+        }
+        Add(document.RootElement, 0);
+        return result;
+    }
+    public override void Write(Utf8JsonWriter writer, List<LiveSource> value, JsonSerializerOptions options)
+    {
+        writer.WriteStartArray();
+        foreach (var source in value) JsonSerializer.Serialize(writer, source, options);
+        writer.WriteEndArray();
+    }
 }
 
 public sealed class ParseSource

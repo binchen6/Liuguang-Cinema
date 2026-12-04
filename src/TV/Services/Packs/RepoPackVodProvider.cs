@@ -25,22 +25,26 @@ public sealed class RepoPackVodProvider : ICategoryFilterVodProvider, INativePla
     private readonly BilibiliVodProvider _bilibili;
     private readonly JsSpiderClient _js;
     private readonly CmsClient _cms;
+    private readonly RepoPackProtocolProvider? _protocol;
 
     public RepoPackVodProvider(
         RepoPackService packs,
         NativeVodProviderRouter native,
         BilibiliVodProvider bilibili,
         JsSpiderClient js,
-        CmsClient cms)
+        CmsClient cms,
+        SourceHttpClient? http = null)
     {
         _packs = packs;
         _native = native;
         _bilibili = bilibili;
         _js = js;
         _cms = cms;
+        _protocol = http is null ? null : new RepoPackProtocolProvider(http);
     }
 
     public bool CanHandle(SourceSite site) => _packs.TryFindRule(site, overrideUniversalOnly: false, out _, out _);
+    public bool IsInfoOnly(SourceSite site) => _packs.TryFindRule(site, false, out _, out var rule) && rule.Kind.Equals("info", StringComparison.OrdinalIgnoreCase);
 
     public bool CanOverrideUniversal(SourceSite site) => _packs.TryFindRule(site, overrideUniversalOnly: true, out _, out _);
 
@@ -49,6 +53,7 @@ public sealed class RepoPackVodProvider : ICategoryFilterVodProvider, INativePla
         var (pack, rule) = RequireRule(site);
         return rule.Kind.ToLowerInvariant() switch
         {
+            "protocol" => await ProtocolResponseAsync(site, rule, "home", new Dictionary<string, string>(), cancellationToken).ConfigureAwait(false),
             "alias" => await DispatchAliasHomeAsync(site, rule, cancellationToken).ConfigureAwait(false),
             "js" => await _js.ExecuteInlineHomeAsync(site, ReadBundledScript(pack, rule), cancellationToken).ConfigureAwait(false),
             "cms" => await DispatchCmsHomeAsync(site, rule, cancellationToken).ConfigureAwait(false),
@@ -67,6 +72,8 @@ public sealed class RepoPackVodProvider : ICategoryFilterVodProvider, INativePla
         var (pack, rule) = RequireRule(site);
         return rule.Kind.ToLowerInvariant() switch
         {
+            "protocol" => await ProtocolResponseAsync(site, rule, "category", new Dictionary<string, string>(filters ?? new Dictionary<string, string>())
+                { ["category"] = categoryId, ["page"] = page.ToString(CultureInfo.InvariantCulture) }, cancellationToken).ConfigureAwait(false),
             "alias" => await DispatchAliasCategoryAsync(site, rule, categoryId, page, filters, cancellationToken).ConfigureAwait(false),
             "js" => await _js.ExecuteInlineCategoryAsync(site, ReadBundledScript(pack, rule), categoryId, page, filters, cancellationToken).ConfigureAwait(false),
             "cms" => await _cms.GetCategoryAsync(CreateCmsAlias(site, rule), string.IsNullOrWhiteSpace(categoryId) ? rule.TypeFilter : categoryId, page, cancellationToken).ConfigureAwait(false),
@@ -81,6 +88,8 @@ public sealed class RepoPackVodProvider : ICategoryFilterVodProvider, INativePla
         var (pack, rule) = RequireRule(site);
         return rule.Kind.ToLowerInvariant() switch
         {
+            "protocol" => await ProtocolResponseAsync(site, rule, "search", new Dictionary<string, string>
+                { ["query"] = keyword, ["page"] = page.ToString(CultureInfo.InvariantCulture) }, cancellationToken).ConfigureAwait(false),
             "alias" => await DispatchAliasSearchAsync(site, rule, keyword, page, cancellationToken).ConfigureAwait(false),
             "js" => await _js.ExecuteInlineSearchAsync(site, ReadBundledScript(pack, rule), keyword, page, cancellationToken).ConfigureAwait(false),
             "cms" => await _cms.SearchAsync(CreateCmsAlias(site, rule), keyword, page, cancellationToken).ConfigureAwait(false),
@@ -95,6 +104,8 @@ public sealed class RepoPackVodProvider : ICategoryFilterVodProvider, INativePla
         var (pack, rule) = RequireRule(site);
         return rule.Kind.ToLowerInvariant() switch
         {
+            "protocol" => (await ProtocolResponseAsync(site, rule, "detail", new Dictionary<string, string> { ["id"] = id }, cancellationToken).ConfigureAwait(false)).List.FirstOrDefault()
+                ?? throw new InvalidDataException("接口未返回详情。"),
             "alias" => await DispatchAliasDetailAsync(site, rule, id, cancellationToken).ConfigureAwait(false),
             "js" => await _js.ExecuteInlineDetailAsync(site, ReadBundledScript(pack, rule), id, cancellationToken).ConfigureAwait(false),
             "cms" => await _cms.GetDetailAsync(CreateCmsAlias(site, rule), id, cancellationToken).ConfigureAwait(false),
@@ -114,6 +125,9 @@ public sealed class RepoPackVodProvider : ICategoryFilterVodProvider, INativePla
         var (pack, rule) = RequireRule(site);
         switch (rule.Kind.ToLowerInvariant())
         {
+            case "protocol":
+                var response = await RequireProtocol().RequestAsync(site, rule, "play", new Dictionary<string, string> { ["id"] = id, ["flag"] = flag }, token).ConfigureAwait(false);
+                return SpiderVodClient.ReadPlayResult(response);
             case "alias":
                 var aliased = CreateAliasedSite(site, rule);
                 if (_native.TryGet(aliased, out var native) && native is INativePlaybackProvider playback)
@@ -135,6 +149,16 @@ public sealed class RepoPackVodProvider : ICategoryFilterVodProvider, INativePla
             ? (pack, rule)
             : throw new InvalidOperationException($"未找到站点 {site.Name} 的资源包规则。");
 
+    private RepoPackProtocolProvider RequireProtocol() => _protocol ?? throw new InvalidOperationException("声明式协议运行时未初始化。");
+
+    private async Task<CmsResponse> ProtocolResponseAsync(SourceSite site, RepoPackSiteRule rule, string action, Dictionary<string, string> values, CancellationToken token)
+    {
+        var root = await RequireProtocol().RequestAsync(site, rule, action, values, token).ConfigureAwait(false);
+        var result = root.Deserialize<CmsResponse>(JsonUtil.Options) ?? throw new InvalidDataException("接口返回空响应。");
+        foreach (var item in result.List) { item.SiteKey = site.Key; item.SiteName = site.Name; }
+        return result;
+    }
+
     private static string ReadBundledScript(InstalledRepoPack pack, RepoPackSiteRule rule)
     {
         if (string.IsNullOrWhiteSpace(rule.ScriptFile))
@@ -154,13 +178,28 @@ public sealed class RepoPackVodProvider : ICategoryFilterVodProvider, INativePla
         Type = 3,
         Api = rule.AliasApi,
         RepositoryUrl = original.RepositoryUrl,
-        Ext = rule.AliasExt.ValueKind != JsonValueKind.Undefined ? rule.AliasExt : original.Ext,
-        Header = original.Header,
+        RepositoryGroupUrl = original.RepositoryGroupUrl,
+        RepositoryFingerprint = original.RepositoryFingerprint,
+        RepositorySignature = original.RepositorySignature,
+        Ext = MergeObject(rule.AliasExt.ValueKind != JsonValueKind.Undefined ? rule.AliasExt : original.Ext, rule.MergeExt),
+        Header = MergeObject(original.Header, rule.Headers),
         Timeout = original.Timeout,
         Searchable = original.Searchable,
         QuickSearch = original.QuickSearch,
         Filterable = original.Filterable
     };
+
+    private static JsonElement MergeObject(JsonElement original, JsonElement patch)
+    {
+        if (patch.ValueKind != JsonValueKind.Object) return original;
+        var result = original.ValueKind == JsonValueKind.Object ? original.EnumerateObject().ToDictionary(p => p.Name, p => p.Value.Clone()) : [];
+        foreach (var property in patch.EnumerateObject())
+        {
+            if (property.Value.ValueKind == JsonValueKind.Null) result.Remove(property.Name);
+            else result[property.Name] = property.Value.Clone();
+        }
+        return JsonSerializer.SerializeToElement(result);
+    }
 
     private static SourceSite CreateCmsAlias(SourceSite original, RepoPackSiteRule rule) => new()
     {

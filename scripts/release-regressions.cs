@@ -66,6 +66,12 @@ if (stressIndex >= 0)
     return;
 }
 var database = new DatabaseService();
+if (args.Contains("--repository-adaptation-only", StringComparer.Ordinal))
+{
+    await RepositoryAdaptationRegressions.RunAsync(args[0], Check);
+    Console.WriteLine($"{checks} repository adaptation checks passed");
+    return;
+}
 {
     using var origin = new SegmentFixture();
     using var proxy = new CloudMediaProxy();
@@ -1840,6 +1846,8 @@ File.WriteAllText(Path.Combine(packStage, "pack.json"), """
     }
     """, Encoding.UTF8);
 var demoZip = Path.Combine(args[0], "demo-pack.zip");
+File.WriteAllText(Path.Combine(packStage, ".installation.json"),
+    """{"origin":"online","manifestUrl":"https://raw.githubusercontent.com/binchen6/Liuguang-RepoPacks/main/manifest.json"}""");
 if (File.Exists(demoZip)) File.Delete(demoZip);
 ZipFile.CreateFromDirectory(packStage, demoZip);
 var demoSha = await GitHubMirrorService.ComputeFileSha256Async(demoZip);
@@ -1882,6 +1890,37 @@ using var packSvc = new RepoPackService(
     packFixtureHandler);
 var autoRes = await packSvc.AutoInstallForRepositoryAsync("http://www.y456y.com", null);
 Check(autoRes.Matched && autoRes.Installed && packSvc.TryGetInstalled("demo", out _), "RepoPackService matches host, downloads via China mirror, verifies SHA-256, and auto-installs pack");
+packSvc.TryGetInstalled("demo", out var onlinePack);
+var newerPackCatalog = new RepoPackManifest { Packs = [new() { Id = "demo", Version = "2.0.0" }] };
+Check(onlinePack.Origin == RepoPackInstallOrigin.Online && packSvc.GetAvailableOnlineUpdates(newerPackCatalog).Count == 1 &&
+    TV.ViewModels.RepoPackItemViewModel.FromManifest(newerPackCatalog.Packs[0], onlinePack).ActionLabel == "更新",
+    "Online installation retains catalog provenance and offers a newer pack version");
+packSvc.ReloadInstalledPacks();
+Check(packSvc.GetAvailableOnlineUpdates(newerPackCatalog).Count == 1, "Online pack upgrade eligibility survives reload");
+var localCopyPath = Path.Combine(args[0], "local-copy.zip");
+File.WriteAllBytes(localCopyPath, demoZipBytes);
+using (var localCopy = new RepoPackService(packFixtureHttp, packDns, Path.Combine(args[0], "local-copy-packs"),
+    RepoPackService.DefaultManifestUrl, packFixtureHandler))
+{
+    await localCopy.ImportPackAsync(localCopyPath);
+    localCopy.ReloadInstalledPacks();
+    localCopy.TryGetInstalled("demo", out var localPack);
+    var localRow = TV.ViewModels.RepoPackItemViewModel.FromManifest(newerPackCatalog.Packs[0], localPack);
+    Check(localCopy.GetAvailableOnlineUpdates(newerPackCatalog).Count == 0 && localRow.Entry is null && !localRow.CanDownload &&
+        localRow.MetaSummary.Contains("不检查升级"), "Local import never compares catalog versions or offers an online update");
+    Check(localPack.Origin == RepoPackInstallOrigin.Local && localPack.ManifestUrl is null,
+        "A local ZIP cannot spoof online provenance using bundled installation metadata");
+    var replacementEntry = new RepoPackManifestEntry { Id = "replacement", Version = "3.0.0" };
+    Check(localCopy.IsLocalImport(replacementEntry, new RepoPackManifest { Packs = [replacementEntry], Aliases = new() { ["demo"] = "replacement" } }),
+        "A renamed catalog entry cannot auto-upgrade the locally imported legacy ID");
+    Check(!(await localCopy.AutoInstallForRepositoryAsync("http://www.y456y.com", null)).Installed &&
+        localCopy.TryGetInstalled("demo", out var preservedLocal) && preservedLocal.Origin == RepoPackInstallOrigin.Local,
+        "Repository auto-install cannot replace a locally imported pack");
+    File.WriteAllText(Path.Combine(localPack.DirectoryPath, ".installation.json"), "{");
+    localCopy.ReloadInstalledPacks();
+    Check(localCopy.TryGetInstalled("demo", out var recoveredLocal) && recoveredLocal.Origin == RepoPackInstallOrigin.Local,
+        "Damaged provenance metadata preserves the valid pack as a local import");
+}
 Check(packFixtureHandler.SawMirrorDownload && packFixtureHandler.SawOriginManifest,
     "RepoPackService reads the digest from the origin and uses mirrors for the verified ZIP");
 using (var alternatePack = new RepoPackService(packFixtureHttp, packDns, Path.Combine(args[0], "alternate-packs")))
@@ -1902,11 +1941,13 @@ using (var alternatePack = new RepoPackService(packFixtureHttp, packDns, Path.Co
         "A fresh profile can show the bundled catalog before connecting");
     var bundled = await offline.GetCatalogAsync(forceRefresh: true);
     Check(bundled.Source == RepoPackCatalogSource.Bundled &&
-          bundled.Manifest.Packs.Any(pack => pack.Id == "y456y") &&
+          bundled.Manifest.Packs.Any(pack => pack.Id == "moyu-desktop") &&
           bundled.Manifest.Packs.Any(pack => pack.Id == "fantaitang"),
         "Both official endpoints cancel without preventing a clean Windows profile from listing the default packs");
+    Check(bundled.Manifest.Packs.Count(p => p.Id is "y456y" or "moyu-desktop") == 1 &&
+        bundled.Manifest.Aliases.GetValueOrDefault("y456y") == "moyu-desktop", "Catalog contains one Moyu entry and a legacy identifier mapping");
     var offlineInstall = await offline.AutoInstallForRepositoryAsync("http://www.y456y.com", null);
-    Check(offlineInstall.Installed && offline.TryGetInstalled("y456y", out _) && offlineInstall.RouteLabel == "客户端自带资源包",
+    Check(offlineInstall.Installed && offline.TryGetInstalled("moyu-desktop", out _) && offlineInstall.RouteLabel == "客户端自带资源包",
         "A verified bundled ZIP can activate the matching repository without downloading");
     using var explicitCancellation = new CancellationTokenSource();
     explicitCancellation.Cancel();
@@ -1930,6 +1971,12 @@ Check(infoHome.List.Count == 1 && infoHome.List[0].Content == "资源包生效",
 using var fallbackRuntime = new SpiderRuntime(customDb);
 var routed = new VodClientRouter(new CmsClient(discoveryHttp), new SpiderVodClient(fallbackRuntime), packNative,
     autoHtml: autodetect, repoPack: packVod);
+if (args.Contains("--verify-bundled-runtimes", StringComparer.Ordinal))
+{
+    await CheckThrows<NotSupportedException>(() => routed.GetHomeAsync(new SourceSite
+        { Key = "jar-info", Api = "csp_DemoInfo", Type = 3, Jar = "https://example.invalid/reference.jar" }),
+        "An info-only pack does not shadow the external JAR path or bypass external-code policy");
+}
 var unsupportedWeb = new SourceSite
 {
     Key = "pack-fallback", Api = "csp_DemoInfo", Type = 3, Name = "通用不匹配",
@@ -3602,6 +3649,7 @@ Check(!opticsCs.Contains("玻璃光效初始化", StringComparison.Ordinal) &&
     previewProxy.ReleaseAddress(previewAddr);
 }
 
+await RepositoryAdaptationRegressions.RunAsync(args[0], Check);
 Console.WriteLine($"{checks} checks passed");
 
 static string EncryptTvBoxAesHex(string plainText, string key, string iv)

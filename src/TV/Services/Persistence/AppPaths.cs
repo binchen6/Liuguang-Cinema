@@ -11,6 +11,7 @@ public static class AppPaths
     public static string VideoCache { get; } = Path.Combine(Root, "cache", "video");
     public static string UpdateCache { get; } = Path.Combine(Root, "cache", "updates");
     public static string RepoPacks { get; } = Path.Combine(Root, "packs");
+    public static string LocalRepositories { get; } = Path.Combine(Root, "repositories");
     public static string DefaultDownloads { get; } = UserContentDirectory(Environment.SpecialFolder.MyVideos, "Videos", "流光影院");
     public static string DefaultScreenshots { get; } = UserContentDirectory(Environment.SpecialFolder.MyPictures, "Pictures", "流光影院");
 

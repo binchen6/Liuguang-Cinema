@@ -60,6 +60,7 @@ public sealed class NativeVodProviderRouter
             new PushVodProvider(cloud),
             new MyDriveVodProvider(cloud),
             new HttpSpiderProvider(http),
+            new AndroidAppVodProvider(http),
             new UniversalProtocolVodProvider(http, cloud)
         ]);
 

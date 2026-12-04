@@ -92,7 +92,8 @@ public sealed partial class SettingsPage : Page
         try
         {
             var version = typeof(SettingsPage).Assembly.GetName().Version;
-            AppVersionText.Text = version is null ? "版本未知" : $"版本 {version.Major}.{version.Minor}.{version.Build}";
+            var displayVersion = System.Reflection.CustomAttributeExtensions.GetCustomAttribute<System.Reflection.AssemblyInformationalVersionAttribute>(typeof(SettingsPage).Assembly)?.InformationalVersion?.Split('+')[0];
+            AppVersionText.Text = !string.IsNullOrWhiteSpace(displayVersion) ? "版本 " + displayVersion : version is null ? "版本未知" : $"版本 {version.Major}.{version.Minor}.{version.Build}";
             SettingsSections.SelectedItem ??= SourceSection;
             if (!_storageSegmentsWired)
             {
@@ -189,6 +190,17 @@ public sealed partial class SettingsPage : Page
     {
         if (sender is not Button { Tag: RepoPackItemViewModel item }) return;
         await ViewModel.InstallRepoPackAsync(item);
+    }
+
+    private async void OnImportLocalRepositoryClick(object sender, RoutedEventArgs e)
+    {
+        var picker = new Microsoft.Windows.Storage.Pickers.FileOpenPicker(App.Window.AppWindow.Id);
+        foreach (var extension in new[] { ".zip", ".json", ".txt", ".conf" }) picker.FileTypeFilter.Add(extension);
+        try
+        {
+            if (await picker.PickSingleFileAsync() is { } file) await ViewModel.ImportLocalRepositoryAsync(file.Path);
+        }
+        catch (Exception ex) { ViewModel.StatusMessage = "无法导入本地仓库。 " + ex.Message; }
     }
 
     private async void OnImportRepoPackClick(object sender, RoutedEventArgs e)

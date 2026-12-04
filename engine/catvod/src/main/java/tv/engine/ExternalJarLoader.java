@@ -264,42 +264,51 @@ final class ExternalJarLoader {
             throw new IOException("Spider archive contains neither classes.dex nor JVM .class files");
         }
 
-        File converted = new File(new File(cacheRoot, "jvm"), contentHash + ".jar");
+        File converted = new File(new File(cacheRoot, "jvm"), contentHash + "-portable-v3.jar");
         if (converted.isFile() && converted.length() > 128) {
             return converted;
         }
 
         File tmpOut = new File(converted.getParentFile(), converted.getName() + "." + System.nanoTime() + ".tmp");
-        List<Path> tempDirs = new ArrayList<>();
+        List<Path> tempZips = new ArrayList<>();
+        boolean complete = false;
         try (ZipFile sourceZip = new ZipFile(rawFile);
              ZipOutputStream outZip = new ZipOutputStream(new FileOutputStream(tmpOut))) {
             Set<String> written = new HashSet<>();
 
             // Translate every classes*.dex entry into JVM bytecode via Apache-2.0 dex2jar.
-            // Output to a temp directory rather than a pre-created .jar file to avoid JDK 17/21
-            // ZipFileSystem ReadOnlyFileSystemException inside Dex2jar.to(Path).
+            // ZIP paths are case sensitive even on Windows. A disk directory silently
+            // overwrites obfuscated classes such as merge/P0/e and merge/p0/e.
+            byte[] portableDex = PortableDexUnpacker.unpack(sourceZip);
             for (String dexName : dexEntries) {
                 ZipEntry dexEntry = sourceZip.getEntry(dexName);
                 if (dexEntry == null) continue;
                 byte[] dexBytes;
-                try (InputStream in = sourceZip.getInputStream(dexEntry)) {
-                    dexBytes = in.readNBytes((int)MAX_JAR_BYTES + 1);
-                }
+                if (portableDex != null) dexBytes = portableDex;
+                else try (InputStream in = sourceZip.getInputStream(dexEntry)) { dexBytes = in.readNBytes((int)MAX_JAR_BYTES + 1); }
                 if (dexBytes.length > MAX_JAR_BYTES) throw new IOException("Spider DEX exceeds size limit");
-                Path singleDir = Files.createTempDirectory(converted.getParentFile().toPath(), "d2j-");
-                tempDirs.add(singleDir);
-                Dex2jar.from(dexBytes).skipExceptions(true).to(singleDir);
-                copyDirectoryEntries(singleDir, outZip, written);
+                Path singleZip = Files.createTempFile(converted.getParentFile().toPath(), "d2j-", ".jar");
+                tempZips.add(singleZip);
+                Files.delete(singleZip);
+                try (var fs = java.nio.file.FileSystems.newFileSystem(
+                        URI.create("jar:" + singleZip.toUri()), java.util.Map.of("create", "true"))) {
+                    Dex2jar.from(dexBytes).skipExceptions(true).to(fs.getPath("/"));
+                }
+                try (ZipFile translated = new ZipFile(singleZip.toFile())) {
+                    copyZipEntries(translated, outZip, written, false);
+                }
+                if (portableDex != null) break;
             }
 
             // Copy original non-dex, non-signature resources (assets, properties, etc.)
             copyZipEntries(sourceZip, outZip, written, true);
+            complete = true;
         } finally {
-            for (Path dir : tempDirs) {
-                deleteDirectoryQuietly(dir);
-            }
+            for (Path zip : tempZips) Files.deleteIfExists(zip);
+            if (!complete) Files.deleteIfExists(tmpOut.toPath());
         }
-        Files.move(tmpOut.toPath(), converted.toPath(), StandardCopyOption.REPLACE_EXISTING);
+        try { Files.move(tmpOut.toPath(), converted.toPath()); }
+        catch (java.nio.file.FileAlreadyExistsException completedByAnotherProcess) { Files.deleteIfExists(tmpOut.toPath()); }
         return converted;
     }
 
@@ -418,6 +427,8 @@ final class ExternalJarLoader {
             String base = api.startsWith("csp_") ? api.substring(4) : api;
             List<String> candidates = new ArrayList<>();
             candidates.add("com.github.catvod.spider." + base);
+            if (base.endsWith("CAT") && base.length() > 3)
+                candidates.add("com.github.catvod.spider." + base.substring(0, base.length() - 3));
             if (base.endsWith("Guard") && base.length() > 5) {
                 candidates.add("com.github.catvod.spider." + base.substring(0, base.length() - 5));
             } else {

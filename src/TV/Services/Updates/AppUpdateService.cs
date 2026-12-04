@@ -73,6 +73,11 @@ public sealed partial class AppUpdateService : IDisposable
     }
 
     public Version CurrentVersion { get; }
+    internal static bool CurrentIsPrerelease => typeof(AppUpdateService).Assembly
+        .GetCustomAttributes(typeof(System.Reflection.AssemblyInformationalVersionAttribute), false)
+        .OfType<System.Reflection.AssemblyInformationalVersionAttribute>().Any(a => a.InformationalVersion.Split('+')[0].Contains('-'));
+    internal static bool ShouldOfferRelease(Version current, bool currentIsPrerelease, Version remote) =>
+        remote > current || currentIsPrerelease && remote == current;
 
     public async Task<bool> ShouldCheckAutomaticallyAsync(CancellationToken token = default)
     {
@@ -137,7 +142,7 @@ public sealed partial class AppUpdateService : IDisposable
             }
             await _database.SetSettingAsync("updates.lastCheck",
                 DateTimeOffset.UtcNow.ToString("O", CultureInfo.InvariantCulture), CancellationToken.None).ConfigureAwait(false);
-            return release.Version > CurrentVersion ? release : null;
+            return ShouldOfferRelease(CurrentVersion, CurrentIsPrerelease, release.Version) ? release : null;
         }
         finally { _checkGate.Release(); }
     }

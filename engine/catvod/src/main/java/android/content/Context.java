@@ -6,6 +6,7 @@ public class Context {
     public static final String CLIPBOARD_SERVICE = "clipboard";
     public static final String WIFI_SERVICE = "wifi";
     public static final String CONNECTIVITY_SERVICE = "connectivity";
+    public static final String WINDOW_SERVICE = "window";
     public static final int MODE_PRIVATE = 0;
 
     public Context getApplicationContext() { return this; }
@@ -37,7 +38,10 @@ public class Context {
         return new File(dir, name);
     }
     public SharedPreferences getSharedPreferences(String name, int mode) { return null; }
-    public Object getSystemService(String name) { return null; }
+    public Object getSystemService(String name) {
+        if (WINDOW_SERVICE.equals(name)) return (android.view.WindowManager) android.view.Display::new;
+        return null;
+    }
     public void startActivity(Intent intent) { }
     public android.content.res.Resources getResources() { return new android.content.res.Resources(); }
     public android.content.res.AssetManager getAssets() { return new android.content.res.AssetManager(); }

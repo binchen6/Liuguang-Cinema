@@ -109,7 +109,7 @@ public sealed class UniversalProtocolVodProvider(SourceHttpClient http, CloudDri
     {
         string? raw = null;
         if (site.Ext.ValueKind == JsonValueKind.String)
-            raw = site.Ext.GetString()?.Split("$$$", 2)[0].Trim();
+            raw = site.Ext.GetString()?.Split("$$$", 2)[0].Split('|', 2)[0].Trim();
         else if (site.Ext.ValueKind == JsonValueKind.Object)
             raw = NativeSiteToolkit.ReadJsonStringAny(site.Ext, "url", "api", "siteUrl", "host", "site");
 

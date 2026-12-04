@@ -176,6 +176,7 @@
                                                     </Flyout>
                                                 </Button.Flyout>
                                             </Button>
+                                            <Button Content="导入本地包" Click="OnImportLocalRepositoryClick" Style="{StaticResource SecondaryButtonStyle}" VerticalAlignment="Center" />
                                             <Button Content="刷新接口" Command="{Binding ReloadCommand}"
                                                     Height="{StaticResource PrimaryButtonHeight}" MinHeight="{StaticResource PrimaryButtonHeight}"
                                                     Style="{StaticResource SecondaryButtonStyle}" VerticalAlignment="Center" />
@@ -281,6 +282,8 @@
                                                  Visibility="{Binding IsDownloadingRepoPack, Converter={StaticResource BoolToVisibility}}" />
                                     <TextBlock Text="{Binding RepoPackStatus}" Style="{StaticResource MetaText}" TextWrapping="Wrap" />
                                     <Border Height="1" Background="{ThemeResource DividerBrush}" />
+                                    <TextBox Text="{Binding RepoPackSearch, Mode=TwoWay, UpdateSourceTrigger=PropertyChanged}"
+                                             PlaceholderText="搜索仓库或站点适配包（最多显示 60 项）" AutomationProperties.Name="搜索适配包" />
                                     <ItemsControl ItemsSource="{Binding VisibleRepoPacks}">
                                         <ItemsControl.ItemTemplate>
                                             <DataTemplate>

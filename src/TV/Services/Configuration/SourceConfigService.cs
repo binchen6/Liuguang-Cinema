@@ -12,7 +12,7 @@ public sealed partial class SourceConfigService : IDisposable
 {
     private static readonly HashSet<string> LinkExtensionFields = new(StringComparer.OrdinalIgnoreCase)
     {
-        "site", "sites", "siteUrl", "siteUrls", "host", "hosts", "url", "urls", "baseUrl", "homeUrl", "endpoint"
+        "site", "sites", "siteUrl", "siteUrls", "site_url", "site_urls", "apiDomain", "host", "hosts", "url", "urls", "baseUrl", "homeUrl", "endpoint"
     };
     private const string LegacyRepositoryId = "builtin";
     public const string EmptyRepositoryName = "尚未导入仓库";
@@ -113,8 +113,22 @@ public sealed partial class SourceConfigService : IDisposable
         ImportAsync(url, null, cancellationToken);
 
     public async Task ImportAsync(string url, string? customName, CancellationToken cancellationToken = default)
+        => await ImportCoreAsync(url, customName, false, cancellationToken).ConfigureAwait(false);
+
+    public async Task ImportLocalAsync(string path, string? customName = null, CancellationToken cancellationToken = default)
     {
-        if (!Uri.TryCreate(url.Trim(), UriKind.Absolute, out var uri) || uri.Scheme is not ("http" or "https") || uri.UserInfo.Length > 0)
+        var staged = await LocalRepositoryStorage.StageAsync(path, cancellationToken).ConfigureAwait(false);
+        try
+        {
+            await ImportCoreAsync(staged.Config.AbsoluteUri, customName ?? Path.GetFileNameWithoutExtension(path), true, cancellationToken).ConfigureAwait(false);
+        }
+        catch { Directory.Delete(staged.Directory, true); throw; }
+    }
+
+    private async Task ImportCoreAsync(string url, string? customName, bool allowLocal, CancellationToken cancellationToken)
+    {
+        if (!Uri.TryCreate(url.Trim(), UriKind.Absolute, out var uri) ||
+            !(uri.Scheme is "http" or "https" || allowLocal && LocalRepositoryStorage.IsManagedFile(uri)) || uri.UserInfo.Length > 0)
             throw new ArgumentException("请输入有效的 HTTP/HTTPS 配置地址。");
         var fetched = await FetchRepositoriesAsync(uri, cancellationToken).ConfigureAwait(false);
         var trimmedCustomName = customName?.Trim();
@@ -290,7 +304,7 @@ public sealed partial class SourceConfigService : IDisposable
             writes.Add((SettingActiveRepo, activeId == LegacyRepositoryId ? "" : activeId));
             await _database.SetSettingsAsync(writes, token).ConfigureAwait(false);
         }
-        foreach (var entry in imports) HydrateDocument(entry.Document, entry.Url, entry.GroupUrl);
+        foreach (var entry in imports) HydrateDocument(entry.Document, entry.Url, entry.GroupUrl, entry.AdapterIdentity);
         _activeRepositoryId = activeId == LegacyRepositoryId ? "" : activeId;
         _imports = imports;
     }
@@ -316,7 +330,8 @@ public sealed partial class SourceConfigService : IDisposable
     private static bool TryGetRepositoryUri(string? value, out Uri uri)
     {
         uri = null!;
-        if (!Uri.TryCreate(value, UriKind.Absolute, out var parsed) || !MediaRequestHeaders.IsHttpAddress(parsed) || parsed.UserInfo.Length != 0)
+        if (!Uri.TryCreate(value, UriKind.Absolute, out var parsed) ||
+            !(MediaRequestHeaders.IsHttpAddress(parsed) || LocalRepositoryStorage.IsManagedFile(parsed)) || parsed.UserInfo.Length != 0)
             return false;
         uri = parsed;
         return true;
@@ -357,11 +372,15 @@ public sealed partial class SourceConfigService : IDisposable
         Changed?.Invoke(this, EventArgs.Empty);
     }
 
-    private static void HydrateDocument(ConfigDocument doc, string repositoryUrl, string? groupUrl)
+    private static void HydrateDocument(ConfigDocument doc, string repositoryUrl, string? groupUrl, string? adapterIdentity = null)
     {
         var spider = doc.Spider?.Trim() ?? string.Empty;
+        var fingerprint = string.IsNullOrWhiteSpace(adapterIdentity) ? Packs.RepoPackService.ComputeRepositoryFingerprint(doc) : adapterIdentity;
+        var signature = Packs.RepoPackService.ComputeRepositorySignature(doc);
         foreach (var site in doc.Sites)
         {
+            site.RepositoryFingerprint = fingerprint;
+            site.RepositorySignature = signature;
             site.RepositoryUrl = repositoryUrl;
             site.RepositoryGroupUrl = groupUrl;
             if (string.IsNullOrWhiteSpace(site.RepositorySpider) && spider.Length > 0)
@@ -428,7 +447,8 @@ public sealed partial class SourceConfigService : IDisposable
                 }
             }
             if (document is null) throw new InvalidOperationException("仓库刷新失败。" + (error ?? "未获取到可用片源。"));
-            HydrateDocument(document, usedUrl, snapshot.GroupUrl);
+            HydrateDocument(document, usedUrl, snapshot.GroupUrl, string.IsNullOrWhiteSpace(snapshot.AdapterIdentity)
+                ? Packs.RepoPackService.ComputeRepositoryFingerprint(snapshot.Document) : snapshot.AdapterIdentity);
             LastRefreshNotice = notice;
             await _loadLock.WaitAsync(token).ConfigureAwait(false);
             try
@@ -436,7 +456,8 @@ public sealed partial class SourceConfigService : IDisposable
                 var index = _imports!.IndexOf(snapshot);
                 if (index < 0) return;
                 var updated = _imports.ToList();
-                updated[index] = snapshot with { Document = document };
+                updated[index] = snapshot with { Document = document, AdapterIdentity = string.IsNullOrWhiteSpace(snapshot.AdapterIdentity)
+                    ? Packs.RepoPackService.ComputeRepositoryFingerprint(snapshot.Document) : snapshot.AdapterIdentity };
                 await _database.SetSettingsAsync([(SettingImports, JsonSerializer.Serialize(updated, JsonUtil.Options)),
                     ("source.lastRefresh", DateTimeOffset.Now.ToString("O"))], token).ConfigureAwait(false);
                 _imports = updated;
@@ -563,7 +584,8 @@ public sealed partial class SourceConfigService : IDisposable
                     var displayName = string.IsNullOrWhiteSpace(entryName) ? baseUri.Host : entryName;
                     var groupUrl = isRoot && baseUri == root ? null : root.AbsoluteUri;
                     HydrateDocument(document, baseUri.AbsoluteUri, groupUrl);
-                    results.Add(new ImportedRepository(baseUri.AbsoluteUri, displayName, document, groupUrl));
+                    results.Add(new ImportedRepository(baseUri.AbsoluteUri, displayName, document, groupUrl)
+                        { AdapterIdentity = Packs.RepoPackService.ComputeRepositoryFingerprint(document) });
                 }
             }
         }
@@ -606,11 +628,13 @@ public sealed partial class SourceConfigService : IDisposable
     }
 
     private static Uri? TryHttpUri(Uri parent, string? link) =>
-        !string.IsNullOrWhiteSpace(link) && Uri.TryCreate(parent, link.Trim(), out var uri) && uri.Scheme is "http" or "https" && uri.UserInfo.Length == 0
+        !string.IsNullOrWhiteSpace(link) && Uri.TryCreate(parent, link.Trim(), out var uri) &&
+        (uri.Scheme is "http" or "https" || parent.IsFile && LocalRepositoryStorage.IsManagedFile(uri)) && uri.UserInfo.Length == 0
             ? uri : null;
 
     internal static void NormalizeLinks(ConfigDocument document, Uri parent)
     {
+        if (parent.IsFile) NormalizeLocalAliases(document, parent);
         if (!string.IsNullOrWhiteSpace(document.Spider))
             document.Spider = ResolveRelativeWithParams(parent, document.Spider);
 
@@ -645,6 +669,40 @@ public sealed partial class SourceConfigService : IDisposable
                v.StartsWith('/') ||
                v.StartsWith("http://", StringComparison.OrdinalIgnoreCase) ||
                v.StartsWith("https://", StringComparison.OrdinalIgnoreCase);
+    }
+
+    private static void NormalizeLocalAliases(ConfigDocument document, Uri parent)
+    {
+        // Android local packages commonly refer to their own /file/<package>/ subtree.
+        var root = Path.GetDirectoryName(parent.LocalPath)!;
+        string Rewrite(string value)
+        {
+            var text = value.Trim();
+            string? relative = null;
+            if (Uri.TryCreate(text.Split(';', '|')[0], UriKind.Absolute, out var uri) && uri.IsLoopback &&
+                uri.Port == 9978 && uri.AbsolutePath.StartsWith("/file/", StringComparison.OrdinalIgnoreCase))
+            {
+                var rest = Uri.UnescapeDataString(uri.AbsolutePath[6..]);
+                relative = rest.Contains('/') ? rest[(rest.IndexOf('/') + 1)..] : rest;
+            }
+            else if (text.StartsWith("clan://", StringComparison.OrdinalIgnoreCase) || text.StartsWith("assets://", StringComparison.OrdinalIgnoreCase))
+                relative = text[(text.IndexOf("://", StringComparison.Ordinal) + 3)..];
+            if (relative is null) return value;
+            var path = Path.GetFullPath(Path.Combine(root, relative));
+            if (!path.StartsWith(root + Path.DirectorySeparatorChar, StringComparison.OrdinalIgnoreCase) || !File.Exists(path)) return value;
+            var separator = text.IndexOfAny([';', '|']);
+            return new Uri(path).AbsoluteUri + (separator >= 0 ? text[separator..] : "");
+        }
+        JsonElement RewriteExt(JsonElement value) => value.ValueKind switch
+        {
+            JsonValueKind.String => JsonSerializer.SerializeToElement(Rewrite(value.GetString() ?? "")),
+            JsonValueKind.Object => JsonSerializer.SerializeToElement(value.EnumerateObject().ToDictionary(p => p.Name, p => RewriteExt(p.Value))),
+            JsonValueKind.Array => JsonSerializer.SerializeToElement(value.EnumerateArray().Select(RewriteExt).ToArray()),
+            _ => value
+        };
+        document.Spider = Rewrite(document.Spider ?? "");
+        foreach (var site in document.Sites) { site.Api = Rewrite(site.Api); site.Jar = Rewrite(site.Jar); site.Ext = RewriteExt(site.Ext); }
+        foreach (var live in document.Lives) live.Url = Rewrite(live.Url);
     }
 
     private static string ResolveRelativeWithParams(Uri parent, string raw)
@@ -764,6 +822,16 @@ public sealed partial class SourceConfigService : IDisposable
     /// </summary>
     internal static string DecodeConfig(byte[] bytes)
     {
+        // Some exported configurations append JSON/Base64 directly after JPEG EOI.
+        if (bytes.Length > 4 && bytes[0] == 0xFF && bytes[1] == 0xD8)
+        {
+            for (var i = bytes.Length - 3; i >= 2; i--)
+                if (bytes[i] == 0xFF && bytes[i + 1] == 0xD9)
+                {
+                    try { return DecodeConfig(bytes[(i + 2)..]); }
+                    catch (InvalidDataException) { break; }
+                }
+        }
         // 1. Check image-appended Base64 with 8-char** or general ** marker
         var transport = Encoding.Latin1.GetString(bytes);
         var marker = EightCharStarMarkerRegex().Match(transport);
@@ -803,8 +871,9 @@ public sealed partial class SourceConfigService : IDisposable
         json = string.Empty;
         try
         {
-            var cleaned = candidate.Trim();
+            var cleaned = string.Concat(candidate.Where(c => !char.IsWhiteSpace(c))).Replace('-', '+').Replace('_', '/');
             if (cleaned.Length < 4) return false;
+            cleaned = cleaned.PadRight(cleaned.Length + (4 - cleaned.Length % 4) % 4, '=');
             var decoded = Encoding.UTF8.GetString(Convert.FromBase64String(cleaned)).Trim().Trim('\uFEFF');
             if (LooksLikeJsonObject(decoded))
             {
@@ -820,6 +889,7 @@ public sealed partial class SourceConfigService : IDisposable
     {
         json = string.Empty;
         var text = raw.Trim();
+        if (text.StartsWith("2423", StringComparison.OrdinalIgnoreCase)) text = string.Concat(text.Where(c => !char.IsWhiteSpace(c)));
         if (text.Length < 40) return false;
 
         string keyStr;

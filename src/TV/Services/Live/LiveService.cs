@@ -14,13 +14,15 @@ public sealed partial class LiveService
     public async Task<List<LiveChannel>> LoadAsync(IReadOnlyList<LiveSource> sources, CancellationToken cancellationToken = default)
     {
         var errors = new List<string>();
-        foreach (var source in sources.Where(item => !string.IsNullOrWhiteSpace(item.Url)))
+        foreach (var source in sources.Where(item => !string.IsNullOrWhiteSpace(item.Url) || item.Channels.ValueKind == JsonValueKind.Array))
         {
             try
             {
                 var headers = source.GetHeaders().ToDictionary(pair => pair.Key, pair => pair.Value, StringComparer.OrdinalIgnoreCase);
                 if (!string.IsNullOrWhiteSpace(source.UserAgent)) headers["User-Agent"] = source.UserAgent;
-                var channels = await LoadSourceAsync(source, headers, cancellationToken).ConfigureAwait(false);
+                var channels = source.Channels.ValueKind == JsonValueKind.Array
+                    ? ParseJson(source.Channels.GetRawText(), source, headers)
+                    : await LoadSourceAsync(source, headers, cancellationToken).ConfigureAwait(false);
                 if (channels.Count > 0) return channels;
                 errors.Add($"{source.Name}: 未解析到频道");
             }

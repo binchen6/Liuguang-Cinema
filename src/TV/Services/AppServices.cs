@@ -105,7 +105,7 @@ public sealed class AppServices : IDisposable
             var jsSpider = new JsSpiderClient(_http.Value);
             var pySpider = new PySpiderClient(_http.Value, Database);
             var autoHtml = new UniversalAutoHtmlVodProvider(_http.Value, _cloud.Value);
-            var repoPackVod = new RepoPackVodProvider(_repoPacks.Value, _nativeVod.Value, _bilibili.Value, jsSpider, _cms.Value);
+            var repoPackVod = new RepoPackVodProvider(_repoPacks.Value, _nativeVod.Value, _bilibili.Value, jsSpider, _cms.Value, Http);
             return new VodClientRouter(_cms.Value, new SpiderVodClient(_spiderRuntime.Value, _http.Value), _nativeVod.Value, jsSpider, pySpider, autoHtml, repoPackVod);
         });
         _live = new Lazy<LiveService>(() => new LiveService(_http.Value));

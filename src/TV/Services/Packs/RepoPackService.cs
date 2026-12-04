@@ -16,6 +16,57 @@ namespace TV.Services.Packs;
 /// </summary>
 public sealed class RepoPackService : IDisposable
 {
+    private static readonly HashSet<string> Capabilities = new(StringComparer.Ordinal)
+        { "pack-extensions-v1", "android-app-v1", "ext-merge-v1", "headers-v1", "repository-fingerprint-v1", "http-json-v1", "rule-reuse-v1" };
+    private static readonly JsonSerializerOptions IdentityJsonOptions = new()
+        { Encoder = System.Text.Encodings.Web.JavaScriptEncoder.UnsafeRelaxedJsonEscaping };
+
+    /// <summary>Exact protocol inputs, independent of display key/name and repository. Never publishes ext contents.</summary>
+    public static string ComputeSiteIdentity(SourceSite site)
+    {
+        static object? Canonical(JsonElement value) => value.ValueKind switch
+        {
+            JsonValueKind.Undefined or JsonValueKind.Null => null,
+            JsonValueKind.Object => value.EnumerateObject().OrderBy(p => p.Name, StringComparer.Ordinal).ToDictionary(p => p.Name, p => Canonical(p.Value)),
+            JsonValueKind.Array => value.EnumerateArray().Select(Canonical).ToArray(),
+            JsonValueKind.String => value.GetString(),
+            _ => value.Clone()
+        };
+        var canonical = JsonSerializer.Serialize(new object?[] { site.Api.Trim().ToLowerInvariant(), site.Type, Canonical(site.Ext), Canonical(site.Header) }, IdentityJsonOptions);
+        return Convert.ToHexString(SHA256.HashData(Encoding.UTF8.GetBytes(canonical))).ToLowerInvariant();
+    }
+
+    private static int VerificationRank(RepoPackSiteRule rule) => rule.Verification switch
+        { "playback" => 4, "resolved" => 3, "catalog" => 2, "protocol" => 1, _ => 0 };
+
+    public static IReadOnlyList<string> ComputeRepositorySignature(ConfigDocument document) => document.Sites
+        .Select(s => s.Key.Trim().ToLowerInvariant() + "\t" + (s.Api.StartsWith("csp_", StringComparison.OrdinalIgnoreCase)
+            ? s.Api.Trim().ToLowerInvariant() : "script-or-http"))
+        .Distinct(StringComparer.Ordinal).Order(StringComparer.Ordinal).ToArray();
+
+    internal static bool MatchesRepositorySignature(IReadOnlyCollection<string> expected, IReadOnlyCollection<string> actual)
+    {
+        if (expected.Count < 3 || actual.Count < 3) return false;
+        var shared = expected.Intersect(actual, StringComparer.Ordinal).Count();
+        return shared >= 3 && shared >= Math.Ceiling(expected.Count * .6) && shared >= Math.Ceiling(actual.Count * .5);
+    }
+
+    public static string ComputeRepositoryFingerprint(ConfigDocument document)
+    {
+        static string Api(string raw) => raw.StartsWith("csp_", StringComparison.OrdinalIgnoreCase) ? raw.ToLowerInvariant() :
+            Uri.TryCreate(raw, UriKind.Absolute, out var uri) ? Uri.UnescapeDataString(uri.AbsolutePath.Split('/').Last()).ToLowerInvariant() :
+            raw.Replace('\\', '/').Split('/').Last().ToLowerInvariant();
+        var value = string.Join('\n', document.Sites.Select(s => $"{s.Key.ToLowerInvariant()}\t{s.Type}\t{Api(s.Api)}").Order(StringComparer.Ordinal));
+        return Convert.ToHexString(SHA256.HashData(Encoding.UTF8.GetBytes(value))).ToLowerInvariant();
+    }
+
+    internal static IEnumerable<RepoPackSiteRule> EffectiveRules(RepoPackDefinition definition)
+    {
+        var extended = definition.Extensions is { SchemaVersion: 1, Sites: not null } ext
+            ? ext.Sites.Where(r => r is not null && r.Requires is not null && r.Requires.Count > 0 && r.Requires.All(Capabilities.Contains)).ToArray() : [];
+        return extended.Concat(definition.Sites.Where(r => !extended.Any(e => e.Key.Equals(r.Key, StringComparison.OrdinalIgnoreCase) &&
+            e.Api.Equals(r.Api, StringComparison.OrdinalIgnoreCase)))).OrderByDescending(r => r.Priority);
+    }
     public const string DefaultRepository = "binchen6/Liuguang-RepoPacks";
     public const string DefaultManifestUrl = $"https://raw.githubusercontent.com/{DefaultRepository}/main/manifest.json";
     private const int MaxManifestBytes = 2 * 1024 * 1024;
@@ -85,36 +136,52 @@ public sealed class RepoPackService : IDisposable
     public bool TryGetInstalled(string packId, out InstalledRepoPack pack) =>
         _installed.TryGetValue(packId, out pack!);
 
+    public bool IsLocalImport(RepoPackManifestEntry entry, RepoPackManifest? manifest = null)
+    {
+        if (_installed.TryGetValue(entry.Id, out var installed)) return installed.Origin == RepoPackInstallOrigin.Local;
+        return manifest?.Aliases.Any(alias => alias.Value.Equals(entry.Id, StringComparison.OrdinalIgnoreCase) &&
+            _installed.TryGetValue(alias.Key, out var legacy) && legacy.Origin == RepoPackInstallOrigin.Local) == true;
+    }
+
+    public IReadOnlyList<RepoPackManifestEntry> GetAvailableOnlineUpdates(RepoPackManifest manifest) => manifest.Packs.Where(entry =>
+        _installed.TryGetValue(entry.Id, out var installed) && installed.Origin == RepoPackInstallOrigin.Online &&
+        installed.ManifestUrl == _manifestUrl && IsNewerVersion(entry.Version, installed.Definition.Version)).ToArray();
+
     public bool TryFindRule(SourceSite site, bool overrideUniversalOnly, out InstalledRepoPack pack, out RepoPackSiteRule rule)
     {
-        (InstalledRepoPack Pack, RepoPackSiteRule Rule)? apiMatch = null;
+        var matches = new List<(InstalledRepoPack Pack, RepoPackSiteRule Rule, bool Exact, bool Scoped)>();
+        string? identity = null;
         foreach (var installed in _installed.Values)
         {
-            if (installed.Definition.RestrictToRepository && !MatchesHost(site.RepositoryUrl, installed.Definition.MatchHosts) &&
-                !MatchesHost(site.RepositoryGroupUrl, installed.Definition.MatchHosts)) continue;
-            foreach (var candidate in installed.Definition.Sites)
+            var scoped = !installed.Definition.RestrictToRepository || MatchesHost(site.RepositoryUrl, installed.Definition.MatchHosts) ||
+                MatchesHost(site.RepositoryGroupUrl, installed.Definition.MatchHosts) ||
+                MatchesRepositoryUrl(site.RepositoryUrl, installed.Definition.MatchRepositoryUrls) ||
+                MatchesRepositoryUrl(site.RepositoryGroupUrl, installed.Definition.MatchRepositoryUrls) ||
+                installed.Definition.RepositoryFingerprints.Contains(site.RepositoryFingerprint, StringComparer.OrdinalIgnoreCase) ||
+                MatchesRepositorySignature(installed.Definition.RepositorySignature, site.RepositorySignature.ToArray());
+            foreach (var candidate in EffectiveRules(installed.Definition))
             {
-                if (overrideUniversalOnly && !candidate.OverrideUniversal) continue;
-                if (installed.Definition.RestrictToRepository && candidate.Api.Length > 0 &&
-                    !candidate.Api.Equals(site.Api, StringComparison.OrdinalIgnoreCase)) continue;
-                if (!string.IsNullOrWhiteSpace(candidate.Key) &&
-                    candidate.Key.Equals(site.Key, StringComparison.OrdinalIgnoreCase))
-                {
-                    pack = installed;
-                    rule = candidate;
-                    return true;
-                }
-                if (string.IsNullOrWhiteSpace(candidate.Key) &&
-                    !string.IsNullOrWhiteSpace(candidate.Api) &&
-                    candidate.Api.Equals(site.Api, StringComparison.OrdinalIgnoreCase))
-                {
-                    apiMatch ??= (installed, candidate);
-                }
+                if (candidate.MatchExtContains.Length > 0 && (site.Ext.ValueKind == JsonValueKind.Undefined ||
+                    !site.Ext.ToString().Contains(candidate.MatchExtContains, StringComparison.OrdinalIgnoreCase))) continue;
+                var exact = candidate.Key.Length > 0 && candidate.Key.Equals(site.Key, StringComparison.OrdinalIgnoreCase);
+                var apiMatches = candidate.Api.Length > 0 && candidate.Api.Equals(site.Api, StringComparison.OrdinalIgnoreCase);
+                var direct = scoped && (exact || candidate.Key.Length == 0 && apiMatches) &&
+                    (!(installed.Definition.RestrictToRepository || candidate.Requires.Count > 0) || candidate.Api.Length == 0 || apiMatches);
+                var reusable = candidate.Requires.Contains("rule-reuse-v1") && candidate.ReuseIdentities.Count > 0 &&
+                    candidate.ReuseIdentities.Contains(identity ??= ComputeSiteIdentity(site), StringComparer.OrdinalIgnoreCase);
+                if (direct || reusable) matches.Add((installed, candidate, exact, scoped));
             }
         }
-        if (apiMatch is { } matched)
+        // Never replace a usable implementation with an explanation card. Verification wins over arbitrary import order.
+        var best = matches.OrderByDescending(m => !m.Rule.Kind.Equals("info", StringComparison.OrdinalIgnoreCase))
+            .ThenByDescending(m => VerificationRank(m.Rule))
+            .ThenByDescending(m => m.Rule.Features.Distinct(StringComparer.Ordinal).Count())
+            .ThenByDescending(m => m.Rule.Priority).ThenByDescending(m => m.Exact).ThenByDescending(m => m.Scoped)
+            .ThenByDescending(m => Version.TryParse(m.Pack.Definition.Version.TrimStart('v', 'V'), out var version) ? version : new Version(0, 0))
+            .ThenBy(m => m.Pack.Definition.Id, StringComparer.Ordinal).FirstOrDefault();
+        if (best.Pack is not null && (!overrideUniversalOnly || best.Rule.OverrideUniversal))
         {
-            (pack, rule) = matched;
+            (pack, rule) = (best.Pack, best.Rule);
             return true;
         }
         pack = null!;
@@ -298,14 +365,27 @@ public sealed class RepoPackService : IDisposable
 
     public static RepoPackManifestEntry? MatchManifestEntry(RepoPackManifest manifest, string? repoUrl, ConfigDocument? document)
     {
+        var matches = MatchManifestEntries(manifest, repoUrl, document);
+        return matches.Count > 0 ? matches[0] : null;
+    }
+
+    public static IReadOnlyList<RepoPackManifestEntry> MatchManifestEntries(RepoPackManifest manifest, string? repoUrl, ConfigDocument? document)
+    {
+        var matched = new List<RepoPackManifestEntry>();
+        var fingerprint = document is { Sites.Count: > 0 } ? ComputeRepositoryFingerprint(document) : "";
+        var signature = document is { Sites.Count: > 0 } ? ComputeRepositorySignature(document) : [];
         foreach (var entry in manifest.Packs)
         {
-            if (MatchesHost(repoUrl, entry.MatchHosts)) return entry;
+            if (MatchesHost(repoUrl, entry.MatchHosts) || fingerprint.Length > 0 && entry.RepositoryFingerprints.Contains(fingerprint, StringComparer.OrdinalIgnoreCase) ||
+                MatchesRepositoryUrl(repoUrl, entry.MatchRepositoryUrls) || MatchesRepositorySignature(entry.RepositorySignature, signature.ToArray()))
+            { matched.Add(entry); continue; }
 
             if (!string.IsNullOrWhiteSpace(repoUrl) && entry.MatchUrlKeywords.Any(k =>
                 !string.IsNullOrWhiteSpace(k) && repoUrl.Contains(k, StringComparison.OrdinalIgnoreCase)))
-                return entry;
+                matched.Add(entry);
         }
+
+        if (matched.Count > 0) return matched;
 
         if (document is { Sites.Count: > 0 })
         {
@@ -314,10 +394,10 @@ public sealed class RepoPackService : IDisposable
             {
                 if (entry.MatchSiteApis.Count >= 2 &&
                     entry.MatchSiteApis.Count(a => apis.Contains(a)) >= Math.Min(2, entry.MatchSiteApis.Count))
-                    return entry;
+                    matched.Add(entry);
             }
         }
-        return null;
+        return matched;
     }
 
     private static bool MatchesHost(string? repositoryUrl, IEnumerable<string> hosts)
@@ -330,13 +410,38 @@ public sealed class RepoPackService : IDisposable
              host.EndsWith("." + parsed.IdnHost, StringComparison.OrdinalIgnoreCase)));
     }
 
+    private static bool MatchesRepositoryUrl(string? repositoryUrl, IEnumerable<string> urls) =>
+        Uri.TryCreate(repositoryUrl, UriKind.Absolute, out var actual) && urls.Any(url => Uri.TryCreate(url, UriKind.Absolute, out var expected) && actual.Equals(expected));
+
     public async Task<RepoPackAutoInstallResult> AutoInstallForRepositoryAsync(
         string repoUrl,
         ConfigDocument? document,
         IProgress<GitHubDownloadProgress>? progress = null,
         CancellationToken token = default)
     {
-        var entry = await FindMatchingPackAsync(repoUrl, document, forceRefreshManifest: false, token).ConfigureAwait(false);
+        RepoPackManifest manifest;
+        try
+        {
+            var local = Uri.TryCreate(repoUrl, UriKind.Absolute, out var repositoryUri) && repositoryUri.IsFile
+                ? await GetLocalCatalogAsync(token).ConfigureAwait(false) : null;
+            manifest = local?.Manifest ?? await GetManifestAsync(false, token).ConfigureAwait(false);
+        }
+        catch (InvalidOperationException) { return new(false, false, null, null, null, string.Empty); }
+        var entries = MatchManifestEntries(manifest, repoUrl, document).Where(e => e.AutoInstall && !IsLocalImport(e, manifest)).ToArray();
+        if (entries.Length > 1)
+        {
+            var installedCount = 0; var failures = new List<string>(); var routes = new HashSet<string>(StringComparer.Ordinal);
+            foreach (var match in entries)
+            {
+                token.ThrowIfCancellationRequested();
+                if (_installed.TryGetValue(match.Id, out var current) && !IsNewerVersion(match.Version, current.Definition.Version)) continue;
+                try { routes.Add(await InstallPackAsync(match, progress, token).ConfigureAwait(false)); installedCount++; }
+                catch (Exception ex) when (ex is not OperationCanceledException) { failures.Add(match.Name); Diagnostics.Log($"[RepoPack] {match.Id}: {ex.Message}"); }
+            }
+            return new(true, installedCount > 0, null, null, routes.Count == 1 ? routes.Single() : null,
+                $"匹配 {entries.Length} 个适配包，本次安装 {installedCount} 个" + (failures.Count > 0 ? $"；{failures.Count} 个下载失败，可在资源包列表重试。" : "，已启用。"));
+        }
+        var entry = entries.Length > 0 ? entries[0] : null;
         if (entry is null)
             return new RepoPackAutoInstallResult(false, false, null, null, null, string.Empty);
 
@@ -407,11 +512,12 @@ public sealed class RepoPackService : IDisposable
 
     private async Task<bool> TryCopyBundledZipAsync(RepoPackManifestEntry entry, string destination, CancellationToken token)
     {
-        if (!_useBundledCatalog || !entry.Id.Equals("y456y", StringComparison.OrdinalIgnoreCase) ||
+        if (!_useBundledCatalog ||
             !DefaultCatalog.Value.Packs.Any(pack => pack.Id.Equals(entry.Id, StringComparison.OrdinalIgnoreCase) &&
                 pack.Version == entry.Version && pack.Sha256.Equals(entry.Sha256, StringComparison.OrdinalIgnoreCase))) return false;
         var assembly = typeof(RepoPackService).Assembly;
-        await using var source = assembly.GetManifestResourceStream("TV.RepoPacks.Y456y");
+        await using var source = assembly.GetManifestResourceStream(entry.Id.Equals("y456y", StringComparison.OrdinalIgnoreCase)
+            ? "TV.RepoPacks.Y456y" : "TV.RepoPacks." + entry.Id);
         if (source is null) return false;
         await using (var output = File.Create(destination))
             await source.CopyToAsync(output, token).ConfigureAwait(false);
@@ -454,6 +560,9 @@ public sealed class RepoPackService : IDisposable
                 !string.Equals(def.Version, entry.Version, StringComparison.OrdinalIgnoreCase)))
                 throw new InvalidDataException("资源包标识或版本与清单不一致。");
             ValidatePackRules(def, stagingDir);
+            // Installation provenance belongs to the client, never to an imported pack's claims.
+            await File.WriteAllTextAsync(Path.Combine(stagingDir, ".installation.json"), JsonSerializer.Serialize(new
+                { origin = entry is null ? "local" : "online", manifestUrl = entry is null ? null : _manifestUrl }), token).ConfigureAwait(false);
             token.ThrowIfCancellationRequested();
 
             var targetDir = Path.Combine(_packsRoot, def.Id);
@@ -479,12 +588,19 @@ public sealed class RepoPackService : IDisposable
     private static void ValidatePackRules(RepoPackDefinition definition, string directory)
     {
         var root = Path.TrimEndingDirectorySeparator(Path.GetFullPath(directory)) + Path.DirectorySeparatorChar;
-        foreach (var rule in definition.Sites)
+        if (definition.Sites.Any(rule => rule.Kind.Equals("protocol", StringComparison.OrdinalIgnoreCase)))
+            throw new InvalidDataException("新版协议规则必须放在 extensions.sites，并提供旧版可读取的回退规则。");
+        foreach (var rule in definition.Sites.Concat(EffectiveRules(definition)).Distinct())
         {
             if (string.IsNullOrWhiteSpace(rule.Key) && string.IsNullOrWhiteSpace(rule.Api))
                 throw new InvalidDataException("资源包规则缺少站点 key 或 api。");
             switch (rule.Kind?.ToLowerInvariant())
             {
+                case "protocol":
+                    if (!rule.Requires.Contains("http-json-v1") || rule.Protocol.ValueKind != JsonValueKind.Object ||
+                        !rule.Protocol.TryGetProperty("requests", out var requests) || requests.ValueKind != JsonValueKind.Object)
+                        throw new InvalidDataException("声明式协议规则缺少能力声明或请求配置。");
+                    break;
                 case "js":
                     var file = Path.GetFullPath(Path.Combine(root, rule.ScriptFile ?? ""));
                     if (!file.StartsWith(root, StringComparison.OrdinalIgnoreCase) ||
@@ -492,7 +608,12 @@ public sealed class RepoPackService : IDisposable
                         throw new InvalidDataException("资源包规则引用的 JavaScript 文件无效或不存在。");
                     break;
                 case "alias":
+                    if (string.IsNullOrWhiteSpace(rule.AliasApi)) throw new InvalidDataException("别名规则缺少目标 api。");
+                    break;
                 case "cms":
+                    if (!Uri.TryCreate(rule.Endpoint, UriKind.Absolute, out var endpoint) || !MediaRequestHeaders.IsHttpAddress(endpoint) || endpoint.UserInfo.Length != 0)
+                        throw new InvalidDataException("CMS 规则缺少有效的接口地址。");
+                    break;
                 case "bili-preset":
                 case "info":
                     break;
@@ -544,8 +665,25 @@ public sealed class RepoPackService : IDisposable
                 {
                     var def = ParsePackDefinition(File.ReadAllText(jsonPath, Encoding.UTF8));
                     if (string.IsNullOrWhiteSpace(def.Id)) def.Id = name;
+                    ValidatePackRules(def, dir);
                     if (def.Id.Equals(name, StringComparison.OrdinalIgnoreCase))
-                        loaded[def.Id] = new InstalledRepoPack(def, dir, File.GetLastWriteTimeUtc(jsonPath));
+                    {
+                        var origin = RepoPackInstallOrigin.Local;
+                        string? manifestUrl = null;
+                        var metadataPath = Path.Combine(dir, ".installation.json");
+                        if (File.Exists(metadataPath) && new FileInfo(metadataPath).Length < 16 * 1024)
+                        {
+                            try
+                            {
+                                using var metadata = JsonDocument.Parse(File.ReadAllText(metadataPath));
+                                if (metadata.RootElement.ValueKind == JsonValueKind.Object && metadata.RootElement.TryGetProperty("origin", out var kind) && kind.ValueKind == JsonValueKind.String && kind.ValueEquals("online") &&
+                                    metadata.RootElement.TryGetProperty("manifestUrl", out var address) && address.ValueKind == JsonValueKind.String)
+                                { origin = RepoPackInstallOrigin.Online; manifestUrl = address.GetString(); }
+                            }
+                            catch (JsonException) { /* Unknown provenance stays local; valid rules remain usable. */ }
+                        }
+                        loaded[def.Id] = new InstalledRepoPack(def, dir, File.GetLastWriteTimeUtc(jsonPath), origin, manifestUrl);
+                    }
                 }
                 catch (Exception ex)
                 {
@@ -554,7 +692,7 @@ public sealed class RepoPackService : IDisposable
             }
         }
         _installed = loaded;
-        Spider.SpiderCatalog.SetPackApis(loaded.Values.SelectMany(pack => pack.Definition.Sites.Select(rule => rule.Api)));
+        Spider.SpiderCatalog.SetPackApis(loaded.Values.SelectMany(pack => EffectiveRules(pack.Definition).Select(rule => rule.Api)));
     }
 
     public static bool IsNewerVersion(string remoteVersion, string installedVersion)
@@ -634,7 +772,13 @@ public sealed class RepoPackService : IDisposable
             entry.MatchHosts ??= [];
             entry.MatchUrlKeywords ??= [];
             entry.MatchSiteApis ??= [];
+            entry.RepositoryFingerprints ??= [];
+            entry.MatchRepositoryUrls ??= [];
+            entry.RepositorySignature ??= [];
         }
+        manifest.Aliases ??= [];
+        if (manifest.Aliases.Any(alias => !IsValidPackId(alias.Key) || !seen.Contains(alias.Value) || seen.Contains(alias.Key)))
+            throw new InvalidDataException("资源包历史标识映射无效。");
         return manifest;
     }
 
@@ -645,6 +789,21 @@ public sealed class RepoPackService : IDisposable
         def.Sites ??= [];
         def.Sites.RemoveAll(static rule => rule is null);
         def.Lives ??= [];
+        def.MatchHosts ??= [];
+        def.RepositoryFingerprints ??= [];
+        def.MatchRepositoryUrls ??= [];
+        def.RepositorySignature ??= [];
+        if (def.Sites.Count + (def.Extensions?.Sites?.Count ?? 0) > 2048) throw new InvalidDataException("资源包规则过多。");
+        foreach (var rule in def.Sites.Concat(def.Extensions?.Sites ?? []))
+        {
+            if (rule is null) throw new InvalidDataException("资源包规则不能为空。");
+            rule.Key ??= ""; rule.Api ??= ""; rule.Kind ??= ""; rule.MatchExtContains ??= "";
+            rule.Requires ??= [];
+            rule.ReuseIdentities ??= []; rule.Features ??= []; rule.Verification ??= "unverified";
+            if (rule.ReuseIdentities.Any(id => !GitHubMirrorService.IsSha256Hex(id)) || rule.Features.Count > 16 ||
+                rule.Features.Any(f => f is not ("home" or "category" or "search" or "detail" or "play" or "filters" or "headers" or "subtitles")))
+                throw new InvalidDataException("资源包复用标识或能力字段无效。");
+        }
         return def;
     }
 

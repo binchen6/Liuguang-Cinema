@@ -27,7 +27,8 @@ public sealed class VodClientRouter
     private readonly PySpiderClient? _py;
     private readonly UniversalAutoHtmlVodProvider? _autoHtml;
     private readonly RepoPackVodProvider? _repoPack;
-    private readonly ConditionalWeakTable<SourceSite, RepoPackVodProvider> _packFallbacks = new();
+    private readonly ConditionalWeakTable<SourceSite, INativeVodProvider> _packFallbacks = new();
+    private readonly INativeVodProvider _java;
     private readonly ConditionalWeakTable<SourceSite, ConcurrentDictionary<string, (DateTimeOffset Expires, CmsResponse Result)>> _catalogs = new();
     private readonly ConditionalWeakTable<SourceSite, ConcurrentDictionary<string, (DateTimeOffset Expires, CmsResponse Result)>> _searches = new();
     private readonly ConditionalWeakTable<SourceSite, ConcurrentDictionary<string, Lazy<Task<CmsResponse>>>> _catalogReads = new();
@@ -49,6 +50,7 @@ public sealed class VodClientRouter
         _py = py;
         _autoHtml = autoHtml;
         _repoPack = repoPack;
+        _java = new JavaProvider(spider);
     }
 
     private bool TryResolveProvider(SourceSite site, out INativeVodProvider provider)
@@ -78,7 +80,8 @@ public sealed class VodClientRouter
         }
         if (_packFallbacks.TryGetValue(site, out var previousFallback) && previousFallback.CanHandle(site))
         {
-            provider = previousFallback;
+            provider = ReferenceEquals(previousFallback, _java) && _repoPack?.CanHandle(site) == true && !_repoPack.IsInfoOnly(site)
+                ? _repoPack : previousFallback;
             return true;
         }
         // Priority 4: Universal Auto-HTML / MacCMS adapter (works across all repos without any pack)
@@ -88,7 +91,8 @@ public sealed class VodClientRouter
             return true;
         }
         // Priority 5: RepoPack dedicated adaptation rules
-        if (_repoPack is not null && _repoPack.CanHandle(site))
+        if (_repoPack is not null && _repoPack.CanHandle(site) &&
+            !(_repoPack.IsInfoOnly(site) && site.Type == 3 && site.EffectiveJar.Length > 0))
         {
             provider = _repoPack;
             return true;
@@ -101,11 +105,13 @@ public sealed class VodClientRouter
         Func<INativeVodProvider, Task<T>> operation, CancellationToken token)
     {
         try { return await operation(provider).ConfigureAwait(false); }
-        catch (SiteAdapterMismatchException) when (!token.IsCancellationRequested &&
-            ReferenceEquals(provider, _autoHtml) && _repoPack is not null && _repoPack.CanHandle(site))
+        catch (SiteAdapterMismatchException) when (!token.IsCancellationRequested && ReferenceEquals(provider, _autoHtml) &&
+            (_repoPack?.CanHandle(site) == true || site.Type == 3 && site.EffectiveJar.Length > 0))
         {
-            var result = await operation(_repoPack).ConfigureAwait(false);
-            _packFallbacks.AddOrUpdate(site, _repoPack);
+            var fallback = _repoPack is not null && _repoPack.CanHandle(site) &&
+                !(_repoPack.IsInfoOnly(site) && site.Type == 3 && site.EffectiveJar.Length > 0) ? (INativeVodProvider)_repoPack : _java;
+            var result = await operation(fallback).ConfigureAwait(false);
+            _packFallbacks.AddOrUpdate(site, fallback);
             return result;
         }
     }
@@ -213,4 +219,15 @@ public sealed class VodClientRouter
             IQualityVodProvider selectable => selectable.ResolvePlayAsync(site, flag, id, quality, forDownload, cancellationToken),
             _ => ResolvePlayAsync(site, flag, id, cloudProvider, cancellationToken)
         } : ResolvePlayAsync(site, flag, id, cloudProvider, cancellationToken);
+
+    private sealed class JavaProvider(SpiderVodClient spider) : INativePlaybackProvider, ICategoryFilterVodProvider
+    {
+        public bool CanHandle(SourceSite site) => site.Type == 3;
+        public Task<CmsResponse> GetHomeAsync(SourceSite site, CancellationToken cancellationToken = default) => spider.GetHomeAsync(site, cancellationToken);
+        public Task<CmsResponse> GetCategoryAsync(SourceSite site, string categoryId, int page, CancellationToken cancellationToken = default) => spider.GetCategoryAsync(site, categoryId, page, null, cancellationToken);
+        public Task<CmsResponse> GetCategoryAsync(SourceSite site, string categoryId, int page, IReadOnlyDictionary<string, string>? filters, CancellationToken cancellationToken) => spider.GetCategoryAsync(site, categoryId, page, filters, cancellationToken);
+        public Task<CmsResponse> SearchAsync(SourceSite site, string keyword, int page, CancellationToken cancellationToken = default) => spider.SearchAsync(site, keyword, page, cancellationToken);
+        public Task<VodItem> GetDetailAsync(SourceSite site, string id, CancellationToken cancellationToken = default) => spider.GetDetailAsync(site, id, cancellationToken);
+        public Task<SpiderPlayResult> ResolvePlayAsync(SourceSite site, string flag, string id, CancellationToken token) => spider.ResolvePlayAsync(site, flag, id, cancellationToken: token);
+    }
 }

@@ -33,6 +33,7 @@ Environment.SetEnvironmentVariable("TV_DATA_ROOT", Path.GetFullPath(args[1]));
 AppPaths.EnsureCreated();
 var database = new DatabaseService();
 await database.SetSettingAsync("source.autoRefresh", "false");
+if (args.Contains("--allow-external", StringComparer.Ordinal)) await database.SetSettingAsync("source.allowExternalExecutables", "true");
 var dns = new DnsResolverService(database);
 var http = new SourceHttpClient(dns);
 using var config = new SourceConfigService(http, database);
@@ -44,6 +45,15 @@ const string ImportOption = "--import=";
 const string DecodeOption = "--decode-sample";
 const string LiveChannelOption = "--live-channel=";
 const string VodIdOption = "--vod-id=";
+var searchTerm = args.FirstOrDefault(a => a.StartsWith("--search-term=", StringComparison.Ordinal))?[14..];
+var requestSeconds = int.TryParse(args.FirstOrDefault(a => a.StartsWith("--request-timeout=", StringComparison.Ordinal))?[18..], out var requestLimit) ? Math.Clamp(requestLimit, 2, 60) : 15;
+var searchTerms = string.IsNullOrWhiteSpace(searchTerm) ? new[] { "山海", "庆余年", "三体", "繁花", "流浪地球" } : new[] { searchTerm };
+foreach (var local in args.Where(a => a.StartsWith("--local=", StringComparison.Ordinal)))
+{
+    await config.ImportLocalAsync(local[8..]);
+    var installed = await repoPacks.AutoInstallForRepositoryAsync(config.ActiveUrl, config.Current);
+    Console.Error.WriteLine($"Local repository: {config.Current?.Sites.Count} sites; {installed.Message}");
+}
 foreach (var option in args.Skip(2).Where(value => value.StartsWith(ImportOption, StringComparison.Ordinal)))
 {
     var importUrl = option[ImportOption.Length..];
@@ -103,7 +113,7 @@ async Task<Row> ProbeSiteAsync(SourceSite site)
     var jsSpider = new JsSpiderClient(http);
     var pySpider = new PySpiderClient(http);
     var autoHtml = new UniversalAutoHtmlVodProvider(http, cloud);
-    var repoPackVod = new RepoPackVodProvider(repoPacks, native, bilibiliProvider, jsSpider, cms);
+    var repoPackVod = new RepoPackVodProvider(repoPacks, native, bilibiliProvider, jsSpider, cms, http);
     var router = new VodClientRouter(cms, new SpiderVodClient(runtime), native, jsSpider, pySpider, autoHtml, repoPackVod);
     var implementation = native.TryGet(site, out var provider)
             ? (provider is UniversalProtocolVodProvider && repoPackVod.CanOverrideUniversal(site) ? "RepoPackVodProvider" : provider.GetType().Name)
@@ -153,7 +163,7 @@ async Task<Row> ProbeSiteAsync(SourceSite site)
     {
         var queries = new List<Evidence>();
         VodItem? firstSearchHit = null;
-        foreach (var keyword in new[] { "山海", "庆余年", "三体", "繁花", "流浪地球" })
+        foreach (var keyword in searchTerms)
         {
             var (hits, failure) = await TryAsync(ct => router.SearchAsync(site, keyword, 1, ct));
             queries.Add(failure is not null ? failure with { Summary = $"{keyword}：{failure.Summary}" } :
@@ -161,7 +171,7 @@ async Task<Row> ProbeSiteAsync(SourceSite site)
             firstSearchHit ??= FirstItem(hits);
         }
         var samples = queries.Count(query => query.Status == "SAMPLE");
-        row.Search = new(samples == 5 ? "SAMPLE" : "BLOCKED",
+        row.Search = new(samples == searchTerms.Length ? "SAMPLE" : "BLOCKED",
             string.Join("；", queries.Select(query => query.Summary)), queries);
         candidate = firstSearchHit ?? candidate;
     }
@@ -338,9 +348,9 @@ static bool IsCloudAddress(string value) => Uri.TryCreate(value, UriKind.Absolut
     (uri.Scheme == "cloud" || uri.IdnHost is "pan.quark.cn" or "drive.uc.cn" or
         "alipan.com" or "www.alipan.com" or "aliyundrive.com" or "www.aliyundrive.com");
 
-static async Task<(T?, Evidence?)> TryAsync<T>(Func<CancellationToken, Task<T>> operation) where T : class?
+async Task<(T?, Evidence?)> TryAsync<T>(Func<CancellationToken, Task<T>> operation) where T : class?
 {
-    using var deadline = new CancellationTokenSource(TimeSpan.FromSeconds(15));
+    using var deadline = new CancellationTokenSource(TimeSpan.FromSeconds(requestSeconds));
     try { return (await operation(deadline.Token), null); }
     catch (Exception ex)
     {

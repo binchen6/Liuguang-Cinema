@@ -64,6 +64,9 @@ public sealed class SourceHttpClient : IDisposable
         bool scopeRedirectHeaders = false,
         TimeSpan? requestTimeout = null)
     {
+        if (Uri.TryCreate(url, UriKind.Absolute, out var local) && local.IsFile)
+            return new HttpPayload(await Configuration.LocalRepositoryStorage.ReadAsync(local, maxBytes, cancellationToken).ConfigureAwait(false),
+                "application/octet-stream", local);
         if (!Uri.TryCreate(url, UriKind.Absolute, out var uri) || uri.Scheme is not ("http" or "https"))
             throw new ArgumentException("仅支持有效的 HTTP/HTTPS 地址。", nameof(url));
 
@@ -95,6 +98,9 @@ public sealed class SourceHttpClient : IDisposable
         TimeSpan? requestTimeout = null,
         Func<string, bool>? skipBodyForContentType = null)
     {
+        if (Uri.TryCreate(url, UriKind.Absolute, out var local) && local.IsFile)
+            return new HttpExchangeResult(new HttpPayload(await Configuration.LocalRepositoryStorage.ReadAsync(local, maxBytes, cancellationToken).ConfigureAwait(false),
+                "application/octet-stream", local), HttpStatusCode.OK, [], false);
         if (!Uri.TryCreate(url, UriKind.Absolute, out var uri) || uri.Scheme is not ("http" or "https"))
             throw new ArgumentException("仅支持有效的 HTTP/HTTPS 地址。", nameof(url));
 

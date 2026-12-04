@@ -32,7 +32,7 @@ jobs:
           release_json="$(gh release view "$tag" -R "$repo" --json isDraft,assets,body)"
           jq -e '.isDraft and (.assets | length == 0)' <<< "$release_json" > /dev/null
           body="$(jq -r '.body // ""' <<< "$release_json")"
-          if grep -Eiq '\[FORCE-FULL-UPDATE\]' <<< "$body"; then
+          if [[ "$tag" == *-* ]] || grep -Eiq '\[FORCE-FULL-UPDATE\]' <<< "$body"; then
             echo "force_full=true" >> "$GITHUB_OUTPUT"
           else
             echo "force_full=false" >> "$GITHUB_OUTPUT"
@@ -88,8 +88,11 @@ jobs:
           GH_TOKEN: ${{ github.token }}
           DRAFT_FORCE_FULL: ${{ needs.verify-release-draft.outputs.force_full }}
         run: |
-          $version = ([xml](Get-Content 'Directory.Build.props' -Raw)).Project.PropertyGroup.Version
-          if ($env:GITHUB_REF_TYPE -eq 'tag' -and $env:GITHUB_REF_NAME -ne "v$version") {
+          $properties = ([xml](Get-Content 'Directory.Build.props' -Raw)).Project.PropertyGroup
+          $version = $properties.Version
+          $suffix = [string]$properties.VersionSuffix
+          $releaseVersion = if ($suffix) { "$version-$suffix" } else { $version }
+          if ($env:GITHUB_REF_TYPE -eq 'tag' -and $env:GITHUB_REF_NAME -ne "v$releaseVersion") {
             throw "Tag $env:GITHUB_REF_NAME does not match application version $version."
           }
           $json = gh release list --repo $env:GITHUB_REPOSITORY --exclude-drafts --exclude-pre-releases --limit 100 --json tagName
@@ -106,7 +109,7 @@ jobs:
           "installer=$(Join-Path $directory "TV-Setup-$baseVersion-x64.exe")" >> $env:GITHUB_OUTPUT
           $notesFile = "docs/releases/release-$version.md"
           $notesForceFull = (Test-Path -LiteralPath $notesFile) -and ((Get-Content -LiteralPath $notesFile -Raw) -match '(?i)\[FORCE-FULL-UPDATE\]')
-          $forceFull = ($env:DRAFT_FORCE_FULL -eq 'true') -or $notesForceFull
+          $forceFull = ($env:DRAFT_FORCE_FULL -eq 'true') -or $notesForceFull -or ![string]::IsNullOrWhiteSpace($suffix)
           "force_full=$($forceFull.ToString().ToLowerInvariant())" >> $env:GITHUB_OUTPUT
 
       - name: Build release packages
@@ -286,11 +289,13 @@ jobs:
               --source-ref "$GITHUB_REF" --source-digest "$commit"
             files+=("$name" "$name.sha256")
           }
-          for name in "TV-Setup-${tag#v}-x64.exe" "TV-${tag#v}-win-x64-portable.zip"; do
+          package_version="${tag#v}"
+          package_version="${package_version%%-*}"
+          for name in "TV-Setup-${package_version}-x64.exe" "TV-${package_version}-win-x64-portable.zip"; do
             verify_asset "$name"
           done
           if [[ "$FORCE_FULL_UPDATE" != "true" ]]; then
-            verify_asset "TV-Update-${tag#v}-from-$BASE_VERSION-x64.exe"
+            verify_asset "TV-Update-${package_version}-from-$BASE_VERSION-x64.exe"
           fi
           gh release upload "$tag" -R "$repo" "${files[@]}"
           uploaded="$(gh release view "$tag" -R "$repo" --json isDraft,assets)"

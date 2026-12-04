@@ -91,9 +91,9 @@ public sealed partial class SettingsViewModel : ObservableObject, IDisposable
     [ObservableProperty, NotifyPropertyChangedFor(nameof(RepoPacksToggleLabel))]
     private bool _showAllRepoPacks;
     public bool HasMoreSources => ImportedRepositories.Count > CollapsedListCount;
-    public bool HasMoreRepoPacks => RepoPacks.Count > CollapsedListCount;
+    public bool HasMoreRepoPacks => MatchingRepoPacks().Count() > CollapsedListCount;
     public string SourcesToggleLabel => ShowAllSources ? "收起" : $"查看更多（{ImportedRepositories.Count - CollapsedListCount}）";
-    public string RepoPacksToggleLabel => ShowAllRepoPacks ? "收起" : $"查看更多（{RepoPacks.Count - CollapsedListCount}）";
+    public string RepoPacksToggleLabel => ShowAllRepoPacks ? "收起" : $"查看更多（{Math.Max(0, MatchingRepoPacks().Count() - CollapsedListCount)}）";
 
     [RelayCommand]
     private void ToggleSourcesExpanded()
@@ -121,11 +121,19 @@ public sealed partial class SettingsViewModel : ObservableObject, IDisposable
     private void ApplyRepoPackPaging()
     {
         VisibleRepoPacks.Clear();
-        foreach (var item in ShowAllRepoPacks ? RepoPacks : RepoPacks.Take(CollapsedListCount))
+        foreach (var item in MatchingRepoPacks().Take(ShowAllRepoPacks || RepoPackSearch.Trim().Length > 0 ? 60 : CollapsedListCount))
             VisibleRepoPacks.Add(item);
         OnPropertyChanged(nameof(HasMoreRepoPacks));
         OnPropertyChanged(nameof(RepoPacksToggleLabel));
     }
+    private IEnumerable<RepoPackItemViewModel> MatchingRepoPacks()
+    {
+        var query = RepoPackSearch.Trim();
+        return query.Length > 0 ? RepoPacks.Where(item => (item.Id + " " + item.Name + " " + item.Description).Contains(query, StringComparison.OrdinalIgnoreCase))
+            : RepoPacks.Where(item => item.IsInstalled || item.Entry?.AutoInstall != false);
+    }
+    [ObservableProperty] private string _repoPackSearch = string.Empty;
+    partial void OnRepoPackSearchChanged(string value) => ApplyRepoPackPaging();
     [ObservableProperty] private string _repoPackStatus = "点击刷新或导入仓库时自动匹配专属资源包";
     [ObservableProperty] private bool _isLoadingRepoPacks;
     [ObservableProperty] private bool _isDownloadingRepoPack;
@@ -650,6 +658,26 @@ public sealed partial class SettingsViewModel : ObservableObject, IDisposable
         }
     }
 
+    public async Task ImportLocalRepositoryAsync(string path)
+    {
+        if (IsBusy) return;
+        IsBusy = true;
+        try
+        {
+            StatusMessage = "正在导入本地仓库…";
+            await _services.Config.ImportLocalAsync(path, string.IsNullOrWhiteSpace(NewSourceName) ? null : NewSourceName.Trim());
+            await LoadImportsAsync();
+            SyncRepositories();
+            ActiveSource = _services.Config.ActiveUrl;
+            await UpdateSourceSummaryAsync();
+            StatusMessage = $"已导入并切换到「{_services.Config.ActiveRepository?.Name}」";
+            var auto = await _services.RepoPacks.AutoInstallForRepositoryAsync(ActiveSource, _services.Config.Current);
+            if (auto.Matched) { RepoPackStatus = auto.Message; await RefreshRepoPacksSafeAsync(false); }
+        }
+        catch (Exception ex) { StatusMessage = "本地仓库导入失败：" + ex.Message; }
+        finally { IsBusy = false; }
+    }
+
     public async Task RenameSourceAsync(ImportedRepository repository, string newName)
     {
         if (repository is null) return;
@@ -704,7 +732,9 @@ public sealed partial class SettingsViewModel : ObservableObject, IDisposable
                 RepoPackCatalogSource.Bundled => "使用随客户端提供的清单",
                 _ => "在线清单已更新"
             };
-            RepoPackStatus = $"{sourceText} · {catalog.Manifest.Packs.Count} 个可用资源包 · 本机已启用 {installedCount} 个";
+            var updates = _services.RepoPacks.GetAvailableOnlineUpdates(catalog.Manifest).Count;
+            RepoPackStatus = $"{sourceText} · {catalog.Manifest.Packs.Count} 个可用资源包 · 本机已启用 {installedCount} 个" +
+                (updates > 0 ? $" · {updates} 个在线包可更新" : string.Empty);
         }
         catch (Exception ex) when (ex is InvalidOperationException or OperationCanceledException)
         {
@@ -753,8 +783,7 @@ public sealed partial class SettingsViewModel : ObservableObject, IDisposable
         try
         {
             var pack = await _services.RepoPacks.ImportPackAsync(path);
-            var installed = new RepoPackManifest { Packs = RepoPacks.Where(item => item.Entry is not null).Select(item => item.Entry!).ToList() };
-            SyncRepoPacksCollection(installed);
+            await RefreshRepoPacksSafeAsync(forceRefresh: false);
             RepoPackStatus = $"已从本地导入并启用「{pack.Name}」v{pack.Version}";
         }
         catch (Exception ex) { RepoPackStatus = "导入资源包失败。 " + ex.Message; }
@@ -782,7 +811,12 @@ public sealed partial class SettingsViewModel : ObservableObject, IDisposable
         {
             seen.Add(entry.Id);
             var installed = _services.RepoPacks.TryGetInstalled(entry.Id, out var local) ? local : null;
-            RepoPacks.Add(RepoPackItemViewModel.FromManifest(entry, installed));
+            foreach (var alias in manifest.Aliases.Where(alias => alias.Value.Equals(entry.Id, StringComparison.OrdinalIgnoreCase)))
+            {
+                seen.Add(alias.Key);
+                if (installed is null && _services.RepoPacks.TryGetInstalled(alias.Key, out var legacy) && legacy.Origin == RepoPackInstallOrigin.Local) installed = legacy;
+            }
+            RepoPacks.Add(RepoPackItemViewModel.FromManifest(entry, installed) with { Name = entry.Name });
         }
         foreach (var local in _services.RepoPacks.InstalledPacks)
         {

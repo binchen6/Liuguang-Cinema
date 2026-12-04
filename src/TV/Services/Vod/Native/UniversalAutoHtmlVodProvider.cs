@@ -41,7 +41,7 @@ public sealed partial class UniversalAutoHtmlVodProvider(SourceHttpClient http, 
 
     private static readonly HashSet<string> AddressFields = new(StringComparer.OrdinalIgnoreCase)
     {
-        "site", "sites", "siteUrl", "host", "hosts", "url", "urls", "baseUrl", "homeUrl", "endpoint", "api"
+        "site", "sites", "siteUrl", "siteUrls", "site_url", "site_urls", "apiDomain", "host", "hosts", "url", "urls", "baseUrl", "homeUrl", "endpoint", "api"
     };
 
     private static readonly HashSet<string> ExcludedExtensions = new(StringComparer.OrdinalIgnoreCase)

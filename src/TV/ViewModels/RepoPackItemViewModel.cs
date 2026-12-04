@@ -15,6 +15,7 @@ public sealed record RepoPackItemViewModel(
 {
     public static RepoPackItemViewModel FromManifest(RepoPackManifestEntry entry, InstalledRepoPack? installed)
     {
+        if (installed?.Origin == RepoPackInstallOrigin.Local) return FromInstalledOnly(installed);
         var isInstalled = installed is not null;
         var hasUpdate = isInstalled && RepoPackService.IsNewerVersion(entry.Version, installed!.Definition.Version);
         var versionBadge = isInstalled
@@ -22,7 +23,7 @@ public sealed record RepoPackItemViewModel(
             : $"v{entry.Version}";
         var hosts = entry.MatchHosts.Count > 0 ? $"适配：{string.Join(" / ", entry.MatchHosts)}" : "通用扩展包";
         var sizeText = entry.SizeBytes > 0 ? $" · {FormatKb(entry.SizeBytes)}" : string.Empty;
-        var siteText = entry.SiteCount > 0 ? $" · 覆盖 {entry.SiteCount} 站" : string.Empty;
+        var siteText = entry.SiteCount > 0 ? $" · {entry.SiteCount} 项规则/说明" : string.Empty;
         var actionLabel = !isInstalled ? "下载" : (hasUpdate ? "更新" : "重新下载");
         return new RepoPackItemViewModel(
             entry.Id,
@@ -41,7 +42,7 @@ public sealed record RepoPackItemViewModel(
         string.IsNullOrWhiteSpace(local.Definition.Name) ? local.Definition.Id : local.Definition.Name,
         local.Definition.Description,
         $"已启用 v{local.Definition.Version}",
-        $"本地资源包 · 覆盖 {local.Definition.Sites.Count} 站",
+        $"{(local.Origin == RepoPackInstallOrigin.Local ? "本地导入 · 不检查升级" : "在线安装")} · {local.Definition.Sites.Count} 项规则/说明",
         "已安装",
         IsInstalled: true,
         CanDownload: false,

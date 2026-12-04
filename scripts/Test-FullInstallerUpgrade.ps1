@@ -4,6 +4,7 @@ param(
     [Parameter(Mandatory)][string]$BaseInstallerPath,
     [Parameter(Mandatory)][string]$TargetPortableZip,
     [Parameter(Mandatory)][string]$OutputDirectory,
+    [string]$PythonPath,
     [switch]$KeepArtifacts
 )
 
@@ -127,7 +128,7 @@ try {
     Invoke-Setup $baseSetup $running 'base-running' | Out-Null
     $profile = Join-Path $root '运行 profile'
     [IO.Directory]::CreateDirectory($profile) | Out-Null
-    $python = (Get-Command py -ErrorAction SilentlyContinue).Source
+    $python = if ($PythonPath) { (Resolve-Path -LiteralPath $PythonPath).Path } else { (Get-Command py -ErrorAction SilentlyContinue).Source }
     if (-not $python) { $python = (Get-Command python -ErrorAction Stop).Source }
     & $python -c "import sqlite3,sys; db=sqlite3.connect(sys.argv[1]); db.execute('CREATE TABLE settings (key TEXT PRIMARY KEY, value TEXT NOT NULL)'); db.executemany('INSERT INTO settings VALUES (?,?)', [('ui.closeBehavior','1'),('ui.minimizeToTray','true'),('installer-fixture','keep')]); db.commit(); db.close()" (Join-Path $profile 'tv.db')
     if ($LASTEXITCODE -ne 0) { throw 'Could not prepare the isolated test settings.' }
