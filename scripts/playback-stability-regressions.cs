@@ -57,7 +57,7 @@ internal static class PlaybackStabilityRegressions
             var monitoring = false;
             player.LibVLC.Log += (_, log) =>
             {
-                if (monitoring && PlayerService.IsFatalAudioOutputFailureLog(log.Module, log.Message)) faults.Enqueue(log.Message);
+                if (monitoring && IsFatalAudioFault(log.Module, log.Message)) faults.Enqueue(log.Message);
             };
             var request = new PlaybackRequest { Kind = PlaybackKind.Vod, Title = "Playback stress fixture", SiteKey = "qa-public-stream", VodId = file,
                 Url = online ? file : mode == "local" ? new Uri(file).AbsoluteUri : proxyUrl };
@@ -229,6 +229,25 @@ internal static class PlaybackStabilityRegressions
         metrics.Add(new { danmakuHz = 240, simulatedSeconds = 120, worstErrorSeconds = worstError, resets });
         await File.WriteAllTextAsync(Path.Combine(output, "playback-stress.json"), JsonSerializer.Serialize(metrics, new JsonSerializerOptions { WriteIndented = true }), token);
         finalCheck(failedChecks.Count == 0, failedChecks.Count == 0 ? "All playback stress gates passed" : string.Join("; ", failedChecks));
+    }
+
+    // The stress gate keeps watching for an endpoint that libvlc cannot recover from on its own. The app no
+    // longer classifies these (its reactive strategies were removed in 2.1.8); the test keeps its own list.
+    private static bool IsFatalAudioFault(string? module, string? message)
+    {
+        if (string.IsNullOrEmpty(message)) return false;
+        if (module is "mmdevice" or "wasapi")
+            return message.Contains("device invalidated", StringComparison.OrdinalIgnoreCase) ||
+                   message.Contains("stream invalidated", StringComparison.OrdinalIgnoreCase) ||
+                   message.Contains("AUDCLNT_E_DEVICE_INVALIDATED", StringComparison.OrdinalIgnoreCase) ||
+                   message.Contains("AUDCLNT_E_RESOURCES_INVALIDATED", StringComparison.OrdinalIgnoreCase) ||
+                   message.Contains("AUDCLNT_E_SERVICE_NOT_RUNNING", StringComparison.OrdinalIgnoreCase) ||
+                   message.Contains("0x88890004", StringComparison.OrdinalIgnoreCase) ||
+                   message.Contains("0x88890026", StringComparison.OrdinalIgnoreCase) ||
+                   message.Contains("0x88890010", StringComparison.OrdinalIgnoreCase);
+        return module == "main" && (message.Contains("cannot open audio", StringComparison.OrdinalIgnoreCase) ||
+                                    message.Contains("no suitable audio", StringComparison.OrdinalIgnoreCase) ||
+                                    message.Contains("failed to create audio output", StringComparison.OrdinalIgnoreCase));
     }
 
     private sealed class PacedMediaOrigin : IDisposable

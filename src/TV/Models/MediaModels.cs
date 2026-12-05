@@ -132,6 +132,7 @@ public sealed class PlaybackRequest
     [JsonIgnore] internal bool HasFixedVideoTrack { get; set; }
     [JsonIgnore] internal bool SeekOnAudioTrackChange { get; set; }
     [JsonIgnore] internal bool UseAvformatDemuxer { get; set; }
+    [JsonIgnore] internal bool ForceSoftwareDecoding { get; set; }
     [JsonIgnore] internal bool IsDiscImage { get; set; }
     [JsonIgnore] internal bool UnwrapPngHlsSegments { get; set; }
     [JsonIgnore] internal bool MagnetApproved { get; set; }
@@ -160,6 +161,7 @@ public sealed class PlaybackRequest
         UsesProviderVideoHeights = UsesProviderVideoHeights, UsesNativeAdaptiveBitrate = UsesNativeAdaptiveBitrate, HasFixedVideoTrack = HasFixedVideoTrack,
         HlsVodTimelineProvider = HlsVodTimelineProvider,
         SeekOnAudioTrackChange = SeekOnAudioTrackChange, UseAvformatDemuxer = UseAvformatDemuxer, IsDiscImage = IsDiscImage,
+        ForceSoftwareDecoding = ForceSoftwareDecoding,
         UnwrapPngHlsSegments = UnwrapPngHlsSegments, MagnetApproved = MagnetApproved
     };
 }

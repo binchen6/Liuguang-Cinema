@@ -1115,16 +1115,12 @@ Check(compatibleHls is { Range: HlsVideoRange.Sdr, VariantCount: 2 } && compatib
     Check(wideProbe.ColorKind == VideoColorKind.WideColorSdr && wideProbe.FullRange == false,
         "MediaColorProbe detects BT.2020 SDR (WideColorSdr / 帧彩) from colr nclx metadata");
 
-    // Audio loss self-healing & hardware decode failure log checks
-    var audioTracks = new[] { new PlaybackTrack(-1, "禁用"), new PlaybackTrack(2, "英语"), new PlaybackTrack(5, "中文杜比") };
-    Check(PlayerService.ShouldRecoverAudioTrack(false, true, -1, 4, 0) &&
-          !PlayerService.ShouldRecoverAudioTrack(false, true, -1, 3, 0) &&
-          !PlayerService.ShouldRecoverAudioTrack(true, true, -1, 5, 0) &&
-          !PlayerService.ShouldRecoverAudioTrack(false, true, -1, 5, 6) &&
-          PlayerService.SelectFallbackAudioTrack(audioTracks, new PlaybackTrack(99, "中文杜比"))?.Id == 5 &&
-          PlayerService.SelectFallbackAudioTrack(audioTracks, null)?.Id == 2 &&
-          PlayerService.IsHardwareDecodeFailureLog("d3d11va", "Failed to create video decoder"),
-        "Mid-playback audio loss self-healing and D3D11 hardware decode failure detection work deterministically");
+    // Hardware decode failure log detection. The mid-playback audio self-healing that used to be checked
+    // here (track toggling, fallback track selection, DirectSound fallback) was removed in 2.1.8: it
+    // reacted to transient volume/device states that libvlc recovers from on its own, and each reaction
+    // cost the listener seconds of silence or a full restart.
+    Check(PlayerService.IsHardwareDecodeFailureLog("d3d11va", "Failed to create video decoder"),
+        "D3D11 hardware decode failure detection works deterministically");
 
     // Synthetic ISO 9660 DVD image regression (VIDEO_TS/VTS_01_0.VOB skipped, VTS_01_1 + VTS_01_2 concatenated & seekable)
     var isoImage = new byte[2048 * 32];
@@ -3088,15 +3084,10 @@ Check(!opticsCs.Contains("玻璃光效初始化", StringComparison.Ordinal) &&
           biliCs.Contains("UseBoundedRanges = true", StringComparison.Ordinal),
         "PlayerService removes :clock-jitter=0 and BilibiliVodProvider enables bounded range caching on audio streams");
 
-    Check(PlayerService.IsAudioOutputFailureLog("wasapi", "cannot start stream (error 0x88890004)") &&
-          PlayerService.IsAudioOutputFailureLog("mmdevice", "device invalidated") &&
-          PlayerService.IsAudioOutputFailureLog("main", "cannot open audio") &&
-          !PlayerService.IsAudioOutputFailureLog("direct3d11", "using colorspace RGB Rec.709") &&
-          PlayerService.IsAudioStarvationLog("main", "audio output is starving") &&
+    Check(PlayerService.IsAudioStarvationLog("main", "audio output is starving") &&
           PlayerService.IsAudioStarvationLog("main", "playback way too late (120000)") &&
-          PlayerService.ShouldRecoverAudioTrack(false, true, -1, 4, 5) &&
-          !PlayerService.ShouldRecoverAudioTrack(true, true, -1, 4, 0),
-        "PlayerService classifies WASAPI/MMDevice audio faults, starvation bursts, and multi-discontinuity track recovery");
+          PlayerService.IsAudioStarvationLog("main", "buffer too late (-69500 us): dropped"),
+        "PlayerService classifies starvation bursts for its periodic audio pipeline summary");
 
     var diagLogPath = Path.Combine(AppPaths.Root, "diagnostic.log");
     Diagnostics.Log("reset-writer-before");
@@ -3108,22 +3099,10 @@ Check(!opticsCs.Contains("玻璃光效初始化", StringComparison.Ordinal) &&
         "Diagnostics.ResetWriter cleanly reopens diagnostic.log on disk after log cleanup");
 }
 
-// --- 2.1.3 Regressions: Crash/Audio Self-Healing, Storage VideoCache+Details, Clarity 96B Shader, Local Playlist, LUTs & Synergy ---
+// --- 2.1.3 Regressions: Storage VideoCache+Details, Clarity 96B Shader, Local Playlist, LUTs & Synergy ---
 {
-    // Item 1: Broadened audio failure / fatal detection, dead-aout recovery threshold, and ParseNetwork HLS/proxy bypass
-    Check(PlayerService.IsAudioOutputFailureLog("wasapi", "cannot reset audio endpoint") &&
-          PlayerService.IsAudioOutputFailureLog("mmdevice", "audio client deadlock") &&
-          PlayerService.IsAudioOutputFailureLog("main", "failed to create audio output") &&
-          PlayerService.IsFatalAudioOutputFailureLog("wasapi", "AUDCLNT_E_DEVICE_INVALIDATED") &&
-          !PlayerService.IsFatalAudioOutputFailureLog("wasapi", "cannot write sample"),
-        "PlayerService broadened audio fault and fatal MMDevice/WASAPI classification");
-
-    Check(PlayerService.ShouldTriggerDeadAudioRecovery(false, true, 1, -1, 3) &&
-          !PlayerService.ShouldTriggerDeadAudioRecovery(false, true, 1, -1, 2) &&
-          !PlayerService.ShouldTriggerDeadAudioRecovery(false, true, 1, 80, 5) &&
-          !PlayerService.ShouldTriggerDeadAudioRecovery(true, true, 1, -1, 5),
-        "PlayerService detects dead audio output (volume == -1) after 3 playing samples");
-
+    // Item 1: ParseNetwork HLS/proxy bypass. The audio fault classification and dead-aout recovery threshold that
+    // were checked here drove the removed self-healing strategies (see the 2.1.8 block at the end of the script).
     Check(!PlayerService.ShouldProbeTracklessVideo(new PlaybackRequest { Kind = PlaybackKind.Vod, Url = "https://cdn.example/live.m3u8" }, false) &&
           !PlayerService.ShouldProbeTracklessVideo(new PlaybackRequest { Kind = PlaybackKind.Vod, Url = "http://127.0.0.1:12345/proxy/1" }, true) &&
           PlayerService.ShouldProbeTracklessVideo(new PlaybackRequest { Kind = PlaybackKind.Vod, Url = "https://cdn.example/movie.mp4" }, false),
@@ -3600,6 +3579,57 @@ Check(!opticsCs.Contains("玻璃光效初始化", StringComparison.Ordinal) &&
     Check(cachedHitBefore && blockCache is not null && !blockCache.HasCachedBlockAt(uncachedOffset),
         "CloudMediaProxy preview request does not allocate full CloudBlockCache blocks for uncached future seeks");
     previewProxy.ReleaseAddress(previewAddr);
+}
+
+// --- 2.1.8 Regressions: audio starvation sources, software-decode fallback, playback-only previews & bounded shutdown ---
+{
+    var playerSource218 = File.ReadAllText(Path.Combine(Directory.GetCurrentDirectory(), "src", "TV", "Services", "Playback", "PlayerService.cs"));
+    var thumbnailSource218 = File.ReadAllText(Path.Combine(Directory.GetCurrentDirectory(), "src", "TV", "Services", "Playback", "SeekThumbnailService.cs"));
+    var windowSource218 = File.ReadAllText(Path.Combine(Directory.GetCurrentDirectory(), "src", "TV", "MainWindow.xaml.cs"));
+    var viewModelSource218 = File.ReadAllText(Path.Combine(Directory.GetCurrentDirectory(), "src", "TV", "ViewModels", "PlayerViewModel.cs"));
+
+    // Every self-healing reset of the audio output was itself a flush plus a second of silence.
+    Check(!playerSource218.Contains("EnableDirectSoundFallbackAsync", StringComparison.Ordinal) &&
+          !playerSource218.Contains("AudioOutputFallbackRequired", StringComparison.Ordinal) &&
+          !playerSource218.Contains("_softAudioResets", StringComparison.Ordinal) &&
+          !playerSource218.Contains("ShouldTriggerDeadAudioRecovery", StringComparison.Ordinal),
+        "PlayerService no longer resets or swaps the audio output on its own");
+
+    Check(PlayerService.IsHardwareDecoderUnavailableLog("d3d11va", "Unsupported bitdepth 10 for HEVC Main profile") &&
+          PlayerService.IsHardwareDecoderUnavailableLog("dxva2", "Failed to create video decoder") &&
+          !PlayerService.IsHardwareDecoderUnavailableLog("direct3d11", "Display creation failed") &&
+          !PlayerService.IsHardwareDecoderUnavailableLog("main", "playback way too late (325854): flushing buffers"),
+        "Only a failed hardware decoder module asks for a software restart, never a display or audio fault");
+
+    Check(new PlaybackRequest { Kind = PlaybackKind.Vod, ForceSoftwareDecoding = true }.Copy().ForceSoftwareDecoding &&
+          !new PlaybackRequest { Kind = PlaybackKind.Vod }.Copy().ForceSoftwareDecoding,
+        "A software-decoding restart survives PlaybackRequest.Copy");
+
+    Check(viewModelSource218.Contains("snapshot.HardwareDecoderUnavailable", StringComparison.Ordinal) &&
+          viewModelSource218.Contains("software.ForceSoftwareDecoding = true", StringComparison.Ordinal) &&
+          viewModelSource218.Contains("snapshot.State == VLCState.Paused && snapshot.TimeMs > 1000", StringComparison.Ordinal) &&
+          viewModelSource218.Contains("_services.Thumbnails.MainPlaybackActive = snapshot.State == VLCState.Playing", StringComparison.Ordinal),
+        "PlayerViewModel restarts in software decoding and warms previews only while paused");
+
+    using (var gated = new SeekThumbnailService())
+    using (var gateDeadline = new CancellationTokenSource(TimeSpan.FromSeconds(12)))
+    {
+        var media = new PlaybackRequest { Kind = PlaybackKind.Vod, Url = new Uri(thumbnailVideo).AbsoluteUri };
+        gated.MainPlaybackActive = true;
+        await gated.PrepareAsync(media, 2000, 12000, gateDeadline.Token);
+        var duringPlayback = await gated.CaptureAsync(media, 2000, 12000, gateDeadline.Token);
+        var cachedDuringPlayback = gated.TryPeekCached(media, 2000, 12000, out _);
+        gated.MainPlaybackActive = false;
+        var afterPause = await gated.CaptureAsync(media, 2000, 12000, gateDeadline.Token);
+        Check(duringPlayback is null && !cachedDuringPlayback && afterPause is not null,
+            "No preview frame is decoded or prepared while the main player renders audio, and decoding resumes once it stops");
+    }
+
+    Check(windowSource218.Contains("Shutdown watchdog", StringComparison.Ordinal) &&
+          windowSource218.Contains("AppServices.DisposalStep", StringComparison.Ordinal) &&
+          playerSource218.Contains("StopNativeWithin", StringComparison.Ordinal) &&
+          thumbnailSource218.Contains("NativeStopTimeout", StringComparison.Ordinal),
+        "Shutdown has a watchdog that names the stalled service, and every native stop is bounded");
 }
 
 Console.WriteLine($"{checks} checks passed");

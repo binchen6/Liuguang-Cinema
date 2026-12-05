@@ -1018,6 +1018,9 @@ public sealed partial class MainWindow : Window, IDisposable
         finally { _closeFlyout = null; }
     }
 
+    private const int ShutdownWatchdogSeconds = 15;
+    private volatile string? _shutdownStep;
+
     private async Task ShutdownAsync()
     {
         if (_closing) return;
@@ -1027,6 +1030,9 @@ public sealed partial class MainWindow : Window, IDisposable
         _closeFlyout?.Hide();
         _updateDialog?.Hide();
         Diagnostics.Log("Shutdown requested");
+        // A native call that never returns must not leave a window that can neither be used nor closed.
+        var watchdog = new System.Threading.Timer(_ => ForceExit(_shutdownStep), null,
+            TimeSpan.FromSeconds(ShutdownWatchdogSeconds), Timeout.InfiniteTimeSpan);
         _tray?.Dispose();
         try
         {
@@ -1042,19 +1048,25 @@ public sealed partial class MainWindow : Window, IDisposable
                 if (ContentFrame.Content is SearchPage search) search.CloseTransientUI(true);
                 var download = ViewModel.HasVod ? ViewModel.Vod.CancelPendingWork() : null;
                 if (ViewModel.HasSettings) ViewModel.Settings.CancelCloudLoginCommand.Execute(null);
-                if (_currentTag == "player")
-                    await (_leavingPlayer && _leavePlayerTask is not null ? _leavePlayerTask : ViewModel.Player.PrepareLeaveAsync());
+                _shutdownStep = "保存设置";
+                if (ViewModel.HasSettings) await ViewModel.Settings.FlushAsync();
+                _shutdownStep = "结束播放";
+                if (_currentTag == "player") await StopPlaybackForExitAsync();
+                _shutdownStep = "停止投屏";
                 if (ContentFrame.Content is CastPage cast) await cast.StopAsync();
                 if (download is { IsCompleted: false })
                     await download.WaitAsync(TimeSpan.FromMilliseconds(750));
-                if (ViewModel.HasSettings) await ViewModel.Settings.FlushAsync();
             }
             else if (_currentTag == "player")
-                await (_leavingPlayer && _leavePlayerTask is not null ? _leavePlayerTask : ViewModel.Player.PrepareLeaveAsync());
+            {
+                _shutdownStep = "结束播放";
+                await StopPlaybackForExitAsync();
+            }
         }
         catch (Exception ex) { Diagnostics.Log($"结束当前任务失败: {ex.Message}"); }
         try
         {
+            _shutdownStep = "卸载窗口内容";
             if (ContentFrame.Content is PlayerPage player)
             {
                 ViewModel.Player.Service.ReleaseVideoOutput();
@@ -1071,22 +1083,57 @@ public sealed partial class MainWindow : Window, IDisposable
         catch (Exception ex) { Diagnostics.Log($"卸载窗口内容失败: {ex.Message}"); }
         try
         {
+            _shutdownStep = "释放播放器界面";
             ViewModel.Dispose();
+            _shutdownStep = "写入数据库";
             App.Services.Database.CheckpointWalSynchronously();
+            _shutdownStep = "释放应用服务";
             await Task.Run(App.Services.Dispose);
             Diagnostics.Log("Application services disposed");
+            _shutdownStep = "释放视频输出";
             ViewModel.Player.DisposeRetainedVideoOutputs();
             Diagnostics.Log("Retained video outputs disposed");
         }
         catch (Exception ex) { Diagnostics.Log($"释放应用资源失败: {ex.Message}"); }
         finally
         {
+            watchdog.Dispose();
             // Windows 可能仍在释放本机组件。快捷方式启动可以立即获得单实例注册。
             Program.ReleaseActivationKey();
             Diagnostics.Log("Shutdown completed");
             _allowClose = true;
             Close();
         }
+    }
+
+    private const int StopPlaybackSeconds = 8;
+
+    // Stopping playback joins libvlc's input thread, which a read on a dead connection can keep waiting.
+    // Teardown must not continue over decode threads that are still running (see PrepareLeaveAsync), so a
+    // stop that exceeds this bound ends the process here, after settings were already written.
+    private async Task StopPlaybackForExitAsync()
+    {
+        var leave = _leavingPlayer && _leavePlayerTask is not null ? _leavePlayerTask : ViewModel.Player.PrepareLeaveAsync();
+        try
+        {
+            await leave.WaitAsync(TimeSpan.FromSeconds(StopPlaybackSeconds))
+                .ConfigureAwait(ConfigureAwaitOptions.ContinueOnCapturedContext);
+        }
+        catch (TimeoutException) { ForceExit(_shutdownStep); }
+    }
+
+    // Runs on a timer thread: the UI thread itself may be the one that is stuck.
+    private static void ForceExit(string? step)
+    {
+        try
+        {
+            var stalled = AppServices.DisposalStep is { } service ? $"{step ?? "未知阶段"} / {service}" : step ?? "未知阶段";
+            Diagnostics.Log($"Shutdown watchdog: “{stalled}”超过 {ShutdownWatchdogSeconds} 秒未完成，强制结束进程");
+            Program.ReleaseActivationKey();
+            Diagnostics.Shutdown();
+        }
+        catch { }
+        Environment.Exit(0);
     }
 
     public void Dispose()
