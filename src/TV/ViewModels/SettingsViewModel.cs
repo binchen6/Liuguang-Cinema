@@ -1400,7 +1400,7 @@ public sealed partial class SettingsViewModel : ObservableObject, IDisposable
     partial void OnDefaultVolumeChanged(int value) => Save("playback.volume", Math.Clamp(value, 0, 100));
     partial void OnDefaultQualityIndexChanged(int value) => Save("playback.defaultQuality", Math.Clamp(value, 0, 4));
     partial void OnAutoSwitchLineChanged(bool value) => Save("playback.autoSwitchLine", value);
-    partial void OnSearchConcurrencyChanged(int value) => Save("search.concurrency", Math.Clamp(value, 1, 6));
+    partial void OnSearchConcurrencyChanged(int value) => Save("search.concurrency", Math.Clamp(value, 1, 36));
     partial void OnCloudAccelerationChanged(bool value) => Save("playback.cloudAcceleration", value);
     partial void OnCloudThreadsChanged(int value) => Save("playback.cloudThreads", Math.Clamp(value, 1, 6));
     partial void OnCloudChunkMbChanged(int value) => Save("playback.cloudChunkMb", Math.Clamp(value, 1, 8));

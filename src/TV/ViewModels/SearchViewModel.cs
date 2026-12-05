@@ -117,7 +117,7 @@ public sealed partial class SearchViewModel(AppServices services, Action<VodCard
         try
         {
             if (int.TryParse(await services.Database.GetSettingAsync("search.concurrency"), out var limit))
-                _maximumRequests = Math.Clamp(limit, 1, 6);
+                _maximumRequests = Math.Clamp(limit, 1, 36);
         }
         catch (Exception ex) { Diagnostics.Log($"读取搜索并发设置失败: {ex.GetType().Name}"); }
     }

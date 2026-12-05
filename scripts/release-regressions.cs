@@ -3755,6 +3755,18 @@ await RepositoryAdaptationRegressions.RunAsync(args[0], Check);
         "Shutdown has a watchdog that names the stalled service, and every native stop is bounded");
 }
 
+// --- 2.2.2 Regressions: cross-site search concurrency ceiling ---
+{
+    var searchSource222 = File.ReadAllText(Path.Combine(Directory.GetCurrentDirectory(), "src", "TV", "ViewModels", "SearchViewModel.cs"));
+    var settingsSource222 = File.ReadAllText(Path.Combine(Directory.GetCurrentDirectory(), "src", "TV", "ViewModels", "SettingsViewModel.cs"));
+    var settingsView222 = File.ReadAllText(Path.Combine(Directory.GetCurrentDirectory(), "src", "TV", "Views", "SettingsPage.xaml"));
+
+    Check(searchSource222.Contains("Math.Clamp(limit, 1, 36)", StringComparison.Ordinal) &&
+          settingsSource222.Contains("Math.Clamp(value, 1, 36)", StringComparison.Ordinal) &&
+          settingsView222.Contains("Maximum=\"36\"", StringComparison.Ordinal),
+        "Cross-site search concurrency accepts 1-36 in the setting, the reader and the settings page");
+}
+
 Console.WriteLine($"{checks} checks passed");
 
 static string EncryptTvBoxAesHex(string plainText, string key, string iv)

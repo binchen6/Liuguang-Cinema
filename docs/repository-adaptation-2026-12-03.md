@@ -67,4 +67,4 @@ $env:TV_REPO_REFERENCE_ROOT='C:\Users\binchen\Desktop\接口解密'
 
 四个仓库包已发布：https://github.com/binchen6/Liuguang-RepoPacks/releases/tag/reference-repositories-v1.0.0 。发布前已核对 GitHub 实际附件摘要、附件大小、本地 ZIP 与清单的一致性。
 
-2026-12-04 beta 后续修订与当前验证范围见 [beta 验证](repository-adaptation-beta-verification.md)：摸鱼活动条目去重，在线/本地升级来源区分，四仓实际样本与未通过项，以及可移植 DEX 和大小写转换修复。
+2026-12-04 的 beta.1 修订与验证范围见 [beta.1 验证](repository-adaptation-beta-verification.md)：摸鱼活动条目去重，在线/本地升级来源区分，四仓实际样本与未通过项，以及可移植 DEX 和大小写转换修复。2026-12-05 的引擎与宿主扩展见 [七仓深度验证](repository-adaptation-deep-debug.md)。

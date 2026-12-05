@@ -854,7 +854,7 @@
                                         <Grid.ColumnDefinitions><ColumnDefinition Width="Auto" /><ColumnDefinition Width="*" /></Grid.ColumnDefinitions>
                                         <TextBlock Text="跨站搜索并发" Style="{StaticResource LabelText}" Width="{StaticResource SettingsFormLabelWidth}" VerticalAlignment="Center" />
                                         <NumberBox Grid.Column="1" MinWidth="160" MaxWidth="{StaticResource SettingsFormControlWidth}"
-                                                   Minimum="1" Maximum="6" SpinButtonPlacementMode="Inline"
+                                                   Minimum="1" Maximum="36" SpinButtonPlacementMode="Inline"
                                                    Value="{Binding SearchConcurrency, Mode=TwoWay}" HorizontalAlignment="Left" />
                                     </Grid>
                                 </StackPanel>

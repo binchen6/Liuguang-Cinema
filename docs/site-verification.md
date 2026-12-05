@@ -1,37 +1,31 @@
 # 站点适配与验收
 
-本文记录流光影院当前的三层站点适配架构、最新验证基线、分级验收标准与回归探测命令。逐站实测明细见 [站点矩阵](site-matrix.csv)；早期日志归档于 [历史站点验收](archive/site-verification-history.md)。
+本文记录流光影院当前的三层站点适配架构、最新验证基线、分级验收标准与回归探测命令。逐站实测明细见 [站点矩阵](site-matrix.csv) 与 [仓库调试矩阵](repository-debug-matrix.csv)；早期日志归档于 [历史站点验收](archive/site-verification-history.md)。
 
 ---
 
 ## 1. 三层适配优先级架构
 
-新增适配按 **原生 > 通用 > 单独适配包** 选择。处理器命中顺序、专属覆盖条件和包格式见 [仓库与站点适配规范](repository-site-adaptation.md)。
+新增适配按 **原生 > 通用 > 单独适配包** 选择。处理器命中顺序、专属覆盖条件和包格式见 [仓库与站点适配规范](repository-site-adaptation.md)，本地仓库导入与扩展能力见 [适配扩展与能力协商](repository-adaptation-2026-12-03.md)。
 
 | 优先级 | 适配层 | 核心能力 |
 | --- | --- | --- |
 | **Tier 1 · 原生** | 22 个 C# 原生站点适配器（含 `Wogg` / `FishCloud`、`Bili`、`ChangZhang`、`Jpys/WenCai`、`Guazi`、`Douban/PianDan`、`ShortDrama/DJHub`、`Kanqiu/Sir88`、`Rebo`、`Seedhub`、`Libvio` 等） | 零外部进程、最高解析速度与最完整元数据/网盘线路支持 |
 | **Tier 2 · 通用** | `UniversalProtocolVodProvider`（AppYs/AList/360Kan/网盘合集）→ `JsSpiderClient`（`drpy2 js:` + `CryptoJS.AES` + T3）→ `PySpiderClient` → `UniversalAutoHtmlVodProvider`（3 段式自动探测）→ Java 17/21 内置爬虫与 `ExternalJarLoader` DEX 动态转译 | 开箱兼容绝大多数第三方 TVBox 单仓、多仓、加密配置与主流站型 |
-| **Tier 3 · 资源包** | `RepoPackService` + `RepoPackVodProvider`（托管于 [Liuguang-RepoPacks](https://github.com/binchen6/Liuguang-RepoPacks)，复用 5 条国内 GitHub 镜像加速 + SHA-256 + Zip-Slip 校验） | 针对特定外部仓库的专属规则补齐；导入源自动下载热启用，亦可在设置页手动更新/卸载；对闭源 `.so` 站点展示诚实说明卡 |
+| **Tier 3 · 资源包** | `RepoPackService` + `RepoPackVodProvider`（托管于 [Liuguang-RepoPacks](https://github.com/binchen6/Liuguang-RepoPacks)，复用 5 条国内 GitHub 镜像加速 + SHA-256 + Zip-Slip 校验） | 针对特定外部仓库的专属规则补齐；导入源自动下载热启用，亦可在设置页手动更新/卸载；扩展能力按 `requires` 协商，旧客户端只执行旧版规则；对闭源 `.so` 站点展示诚实说明卡 |
 
 ---
 
-## 2. 当前验证基线（1.9.7+）
+## 2. 当前验证基线（2.2.2）
 
-- **构建状态**：Java `catvod-engine-1.0.0.jar`（JDK 21 Maven 离线打包）与 C# `TV.csproj` `Release x64` 均 0 错误通过。
-- **84 项 C# 离线回归全部通过（`scripts/run-release-regressions.ps1`）**：
-  - 覆盖 UC 网盘原画/转码/提示视频拦截与跨域头隔离、阿里云盘/分块缓存跳转取消（`CloudBlockCache`）、无回弹进度条状态机（`PlaybackSeekCoordinator`）；
-  - 覆盖多仓隔离与自定义命名/重命名持久化、多域名 `ext.site` 解析、`UniversalAutoHtmlVodProvider` 通用抽取、`drpy2 js:` + 真实 `CryptoJS.AES` + `:eq()` / 自节点 `a&&href`、5 条国内 GitHub 镜像路由、Zip-Slip 拦截、SHA-256 校验与资源包热加载/卸载；
-  - 覆盖弹弹play DPAPI 凭据、多节点故障转移与国内 CDN 白名单校验。
-- **Java Android DEX 实时转译实测**：`ExternalJarLoader` 在 JDK 21 下成功将 `y456y` 4 MB 外部 Android DEX JAR 完整转换为 4.1 MB JVM JAR（已修复 `ReadOnlyFileSystemException` 并接入 5 条国内加速镜像）。
-- **外部典型大仓实网抽样（`http://www.y456y.com`，104 站点 + 1 直播源，抽样 35 站）**：
-  - 导入 `http://www.y456y.com` 自动匹配并通过「国内加速 A」下载并校验启用 `y456y` 专属资源包 `v1.0.0`；
-  - **Tier 1 原生通过**：`Douban`、`YGP`、`Wogg`、`FishDuoduo`、`FishHuban`、`CZ`、`wencai`、`Guazi`、`Kanqiu`、`Sir88`、`DJHub`、`bili`、`少儿教育`；
-  - **Tier 2 通用通过**：`Kan360`、`Local`（自动展开 33 集夸克合集）、`Market`、`WoNiu`；
-  - **Tier 3 资源包通过**：`Rebo`、`HonHon`、`Duboku`、`TvDy`、`XgAnime`、`TingBookJinXia`（1,085 集音频目录解析）、`PanWebShare123`、`fishhxq`、`FishPs`、`Music24bit`、`BeiLeHu`，以及 `FishConfig`/`bl` 等诚实说明卡；
-  - **内置 Java 优先通过**：`TuXiaoBei` 毫秒级直连播放（跳过 4 MB `.so` 外部 JAR 阻塞）。
-  - **直播源 `superiptv` 修复（2.0.5）**：本地回环媒体代理接受循环曾因单连接异常终止，表现为「superiptv:由于目标计算机积极拒绝，无法连接。(127.0.0.1:5266)」；已加固接受循环（单连接异常不再终止监听、槽位满改为背压等待）并复测通过。
-- **内置公开配置基线**：50 项点播/工具与 5 项直播源中 45 项已由原生 C# 或 Java 兼容层接入；5 项闭源混淆 DEX / 密文站点（`光影`、`奶酪`、`粤迷`、`花生`、`风云`）明确标注 `（无公开实现）`；部分站点需应用内验证码或网盘会话。
+- **构建状态**：C# `TV.csproj` `Release` 0 警告、0 错误；Java `catvod-engine-1.0.0.jar` 由 JDK 17 Maven 打包。
+- **发布回归 495 项通过**（`scripts/run-release-regressions.ps1`）：
+  - 覆盖本地仓库 ZIP/配置导入、仓库指纹与备用地址匹配、扩展适配包能力协商与旧版回退、声明式 HTTP/AES 协议、跨包择优复用；
+  - 覆盖多仓隔离与自定义命名、通用 HTML 与协议抽取、`drpy2 js:` + 真实 `CryptoJS.AES`、Python、5 条国内 GitHub 镜像路由、Zip-Slip 拦截、SHA-256 校验与资源包热加载/卸载；
+  - 覆盖四网盘原画/转码与分块缓存取消、无回弹进度条状态机、2.1.8 音频与关闭契约。
+- **Java 引擎 15 组共 876 项通过**（`scripts/run-catvod-regressions.ps1`）：SQLite 宿主、Android 宿主契约、实例标识、IPC 生命周期、准备协议、搜索分派、资源隔离、可移植 DEX/ZIP、JVM 转换、原生加密桥接、动态资源、跨 JVM 缓存与代理端口。
+- **适配包导入冒烟通过**（`scripts/run-pack-import-smoke.ps1`）：随包 5 个 ZIP 全部导入并启用，扩展运行时生效。
+- **逐站状态**见 [仓库调试矩阵](repository-debug-matrix.csv)：657 个仓库/站点组合中 434 项待验证、183 项仅解析到地址、39 项阻塞、1 项局部通过；结构通过、说明卡与类名映射都不计为播放通过。
 
 ---
 
@@ -51,12 +45,19 @@
 ## 4. 探测与回归命令
 
 ```powershell
-# 84 项离线协议与核心引擎回归（加 -VerifyDefaultService 可同步实测在线弹幕服务）
-pwsh -NoProfile -File ./scripts/run-release-regressions.ps1
+# 发布回归（含适配扩展与 2.1.8 契约）；加 -VerifyDefaultService 可同步实测在线弹幕服务
+pwsh -NoProfile -File ./scripts/run-release-regressions.ps1 -AppDirectory src/TV/bin/Release/net10.0-windows10.0.19041.0/win-x64
+
+# Java 引擎回归（需要参考仓库目录、嗷呜动态资源与 JDK 17）
+pwsh -NoProfile -File ./scripts/run-catvod-regressions.ps1 -OutputDirectory artifacts/qa-java `
+    -ReferenceRoot 'C:\Users\binchen\Desktop\接口解密' -JavaHome "$env:USERPROFILE\.jdks\jdk-17" -AowuResource <嗷呜资源 JAR>
+
+# 适配包导入冒烟
+pwsh -NoProfile -File ./scripts/run-pack-import-smoke.ps1 -AppDirectory <客户端目录> -PackDirectory src/TV/Assets/RepoPacks -OutputDirectory <隔离输出目录>
 
 # 后台全量 / 指定仓库 / 单站抽样探测（不抢焦点，可加 -DecodeSample 实播解码）
-pwsh -NoProfile -File ./scripts/run-site-probe.ps1 -OutputDirectory 'artifacts/probe-current'
-pwsh -NoProfile -File ./scripts/run-site-probe.ps1 -OutputDirectory 'artifacts/probe-y456y' -ImportUrl 'http://www.y456y.com' -SiteKey @('Douban','FishDuoduo','Kan360','TingBookJinXia')
+pwsh -NoProfile -File ./scripts/run-site-probe.ps1 -OutputDirectory 'artifacts/probe-current' -ImportUrl https://repo.example.org/config/sources.json -SiteKey example_archive
+pwsh -NoProfile -File ./scripts/run-site-probe.ps1 -OutputDirectory 'artifacts/probe-local' -LocalRepository <本地包.zip> -AllowExternal -SearchTerm 三体
 
 # 将探测结果回写站点矩阵
 py scripts/update-site-matrix.py artifacts/probe-current/probe.jsonl
@@ -71,4 +72,5 @@ py scripts/update-site-matrix.py artifacts/probe-current/probe.jsonl
 
 - 第三方站点、CDN、反爬、验证码与账号权益随时变化，历史样本通过不代表永久可用；
 - 后台解码抽样通过不等同于所有显卡驱动、HDR 显示器与远程桌面均无差异；
-- 弱网缓存与分块预读可显著降低卡顿，但不能保证极端网络下绝对零中断。
+- 弱网缓存与分块预读可显著降低卡顿，但不能保证极端网络下绝对零中断；
+- 依赖闭源 Android ARM `.so` 的站点不承诺桌面可用，客户端如实展示说明卡而不破解闭源 DRM。
