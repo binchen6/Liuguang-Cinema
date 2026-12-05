@@ -1,3 +1,4 @@
+using System.Diagnostics;
 using Microsoft.UI.Dispatching;
 using Microsoft.UI.Xaml.Controls;
 using TV.Services.AI;
@@ -229,31 +230,49 @@ public sealed class AppServices : IDisposable
         if (_images.IsValueCreated) _images.Value.TrimMemory(keepDecodedImages);
     }
 
+    /// <summary>Service being disposed right now; lets the shutdown watchdog name the one that hangs.</summary>
+    internal static string? DisposalStep { get; private set; }
+
     public void Dispose()
     {
-        KeepAwake.Dispose();
-        if (_realtimeSubtitle.IsValueCreated) _realtimeSubtitle.Value.Dispose();
-        if (_bailianSubtitle.IsValueCreated) _bailianSubtitle.Value.Dispose();
-        if (_player.IsValueCreated) _player.Value.Dispose();
-        if (_thumbnails.IsValueCreated) _thumbnails.Value.Dispose();
-        if (_aggregateDanmaku.IsValueCreated) (_aggregateDanmaku.Value as IDisposable)?.Dispose();
-        if (_images.IsValueCreated) _images.Value.Dispose();
-        if (_updates.IsValueCreated) _updates.Value.Dispose();
-        if (_downloads.IsValueCreated) _downloads.Value.Dispose();
-        if (_localMedia.IsValueCreated) _localMedia.Value.Dispose();
-        if (_mediaServers.IsValueCreated) _mediaServers.Value.Dispose();
-        if (_cloudLogin.IsValueCreated) _cloudLogin.Value.Dispose();
-        if (_cloud.IsValueCreated) _cloud.Value.Dispose();
-        if (_config.IsValueCreated) _config.Value.Dispose();
-        if (_repoPacks.IsValueCreated) _repoPacks.Value.Dispose();
-        if (_spiderRuntime.IsValueCreated) _spiderRuntime.Value.Dispose();
-        if (_epg.IsValueCreated) _epg.Value.Dispose();
-        if (_douban.IsValueCreated) _douban.Value.Dispose();
-        if (_sniffer.IsValueCreated) _sniffer.Value.Dispose();
-        if (_bilibiliAccount.IsValueCreated) _bilibiliAccount.Value.Dispose();
-        if (_http.IsValueCreated) _http.Value.Dispose();
-        if (_dns.IsValueCreated) _dns.Value.Dispose();
-        Database.Dispose();
+        DisposeStep("KeepAwake", KeepAwake.Dispose);
+        if (_realtimeSubtitle.IsValueCreated) DisposeStep("realtimeSubtitle", _realtimeSubtitle.Value.Dispose);
+        if (_bailianSubtitle.IsValueCreated) DisposeStep("bailianSubtitle", _bailianSubtitle.Value.Dispose);
+        if (_player.IsValueCreated) DisposeStep("player", _player.Value.Dispose);
+        if (_thumbnails.IsValueCreated) DisposeStep("thumbnails", _thumbnails.Value.Dispose);
+        if (_aggregateDanmaku.IsValueCreated) DisposeStep("aggregateDanmaku", () => (_aggregateDanmaku.Value as IDisposable)?.Dispose());
+        if (_images.IsValueCreated) DisposeStep("images", _images.Value.Dispose);
+        if (_updates.IsValueCreated) DisposeStep("updates", _updates.Value.Dispose);
+        if (_downloads.IsValueCreated) DisposeStep("downloads", _downloads.Value.Dispose);
+        if (_localMedia.IsValueCreated) DisposeStep("localMedia", _localMedia.Value.Dispose);
+        if (_mediaServers.IsValueCreated) DisposeStep("mediaServers", _mediaServers.Value.Dispose);
+        if (_cloudLogin.IsValueCreated) DisposeStep("cloudLogin", _cloudLogin.Value.Dispose);
+        if (_cloud.IsValueCreated) DisposeStep("cloud", _cloud.Value.Dispose);
+        if (_config.IsValueCreated) DisposeStep("config", _config.Value.Dispose);
+        if (_repoPacks.IsValueCreated) DisposeStep("repoPacks", _repoPacks.Value.Dispose);
+        if (_spiderRuntime.IsValueCreated) DisposeStep("spiderRuntime", _spiderRuntime.Value.Dispose);
+        if (_epg.IsValueCreated) DisposeStep("epg", _epg.Value.Dispose);
+        if (_douban.IsValueCreated) DisposeStep("douban", _douban.Value.Dispose);
+        if (_sniffer.IsValueCreated) DisposeStep("sniffer", _sniffer.Value.Dispose);
+        if (_bilibiliAccount.IsValueCreated) DisposeStep("bilibiliAccount", _bilibiliAccount.Value.Dispose);
+        if (_http.IsValueCreated) DisposeStep("http", _http.Value.Dispose);
+        if (_dns.IsValueCreated) DisposeStep("dns", _dns.Value.Dispose);
+        DisposeStep("Database", Database.Dispose);
+        DisposalStep = null;
+    }
+
+    // One failing or slow service must neither hide the culprit nor keep the remaining ones alive.
+    private static void DisposeStep(string name, Action dispose)
+    {
+        DisposalStep = name;
+        var started = Stopwatch.GetTimestamp();
+        try { dispose(); }
+        catch (Exception ex) { Diagnostics.Log($"释放 {name} 失败: {ex.GetType().Name} {ex.Message}"); }
+        finally
+        {
+            var elapsed = Stopwatch.GetElapsedTime(started);
+            if (elapsed >= TimeSpan.FromMilliseconds(500)) Diagnostics.Log($"释放 {name} 耗时 {elapsed.TotalMilliseconds:0}ms");
+        }
     }
 
     private static DispatcherQueue? TryGetCurrentDispatcher()

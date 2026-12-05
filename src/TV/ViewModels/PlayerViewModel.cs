@@ -29,6 +29,7 @@ public sealed partial class PlayerViewModel : ObservableObject, IDisposable
     private bool _autoSwitchLine = true;
     private bool _lineRecoveryAttempted;
     private bool _hasPlayedMedia;
+    private bool _softwareDecodeFallbackTried;
     private TaskCompletionSource _viewReady = new(TaskCreationOptions.RunContinuationsAsynchronously);
     private CancellationTokenSource _loadCts = new();
     private CancellationTokenSource? _cloudSubtitleCts;
@@ -37,7 +38,6 @@ public sealed partial class PlayerViewModel : ObservableObject, IDisposable
     public void Dispose()
     {
         if (_services.HasCloud) _services.Cloud.AuthenticationRequired -= OnCloudAuthenticationRequired;
-        _services.Player.AudioOutputFallbackRequired -= OnAudioOutputFallbackRequired;
         _services.Player.VideoSizeDetected -= OnVideoSizeDetected;
         try { _timer.Stop(); } catch { }
         try { _loadCts.Cancel(); _loadCts.Dispose(); } catch (ObjectDisposedException) { }
@@ -75,7 +75,6 @@ public sealed partial class PlayerViewModel : ObservableObject, IDisposable
         _pendingClarityRevealAnimation = false;
         return pending;
     }
-    private int _audioOutputFallbackQueued;
     private readonly HashSet<string> _colorPromptHistory = [];
     private bool _introSkipped;
     private bool _outroSkipped;
@@ -100,73 +99,7 @@ public sealed partial class PlayerViewModel : ObservableObject, IDisposable
         _timer.IsRepeating = true;
         _timer.Tick += OnTick;
         if (!services.PlayerOnly) _services.Cloud.AuthenticationRequired += OnCloudAuthenticationRequired;
-        _services.Player.AudioOutputFallbackRequired += OnAudioOutputFallbackRequired;
         _services.Player.VideoSizeDetected += OnVideoSizeDetected;
-    }
-
-    private void OnAudioOutputFallbackRequired(object? sender, long mediaGeneration)
-    {
-        if (Interlocked.CompareExchange(ref _audioOutputFallbackQueued, 1, 0) != 0) return;
-        if (!_dispatcher.TryEnqueue(() => _ = ApplyAudioOutputFallbackAsync(mediaGeneration)))
-            Interlocked.Exchange(ref _audioOutputFallbackQueued, 0);
-    }
-
-    private async Task ApplyAudioOutputFallbackAsync(long mediaGeneration)
-    {
-        var generation = _loadGeneration;
-        var token = _loadCts.Token;
-        var entered = false;
-        try
-        {
-            await _loadGate.WaitAsync(token);
-            entered = true;
-            if (!IsCurrentLoad(generation, token) ||
-                _request is null ||
-                _services.Player.LastSnapshot.MediaGeneration != mediaGeneration ||
-                _resolvedMedia is not { Magnet: null } media || IsCasting || _seek.IsDragging ||
-                !await _services.Player.IsAudioOutputFallbackStillNeededAsync(mediaGeneration, token))
-                return;
-            if (!IsCurrentLoad(generation, token)) return;
-            var resume = ResumeCurrentPositionMs();
-            var tracks = await _services.Player.CaptureTrackSelectionAsync(token);
-            StopTimerAndSave();
-            await _services.StopPlayerAsync();
-            CustomVideoOutputDetached?.Invoke();
-            MediaPlayerDetaching?.Invoke(this, EventArgs.Empty);
-            await _services.Player.EnableDirectSoundFallbackAsync(token);
-            if (!IsCurrentLoad(generation, token) || _request is null) return;
-            var retry = media.Copy();
-            retry.StartPositionMs = resume;
-            await ConfigureVideoProcessingAsync(retry, token);
-            if (!IsCurrentLoad(generation, token) || _request is null) return;
-            if (!_customRenderingActive && !retry.IsMusic)
-            {
-                if (!_services.Player.IsVideoOutputReady)
-                {
-                    ResetVideoReady();
-                    await EnsureVideoOutputAsync(token);
-                }
-                else
-                {
-                    MediaPlayerRebound?.Invoke(this, EventArgs.Empty);
-                }
-            }
-            if (!IsCurrentLoad(generation, token) || _request is null) return;
-            await _services.Player.PlayAsync(retry, tracks, token);
-            if (!IsCurrentLoad(generation, token)) return;
-            _resolvedMedia = retry;
-            _seek.Reset(PlaybackSeekCoordinator.NowMs(), resume, tracks.Paused);
-            _recovery.RestartClock(PlaybackSeekCoordinator.NowMs());
-            QualityMessage = "音频设备波动，已自动切换至 DirectSound 稳定输出";
-            _timer.Start();
-        }
-        catch (OperationCanceledException) { }
-        catch (Exception ex) { Diagnostics.Log($"音频输出回退失败: {ex.GetType().Name} {ex.Message}"); }
-        finally
-        {
-            if (entered) _loadGate.Release();
-            Interlocked.Exchange(ref _audioOutputFallbackQueued, 0);
-        }
     }
 
     private void OnVideoSizeDetected(object? sender, (int Width, int Height) size) =>
@@ -282,8 +215,6 @@ public sealed partial class PlayerViewModel : ObservableObject, IDisposable
     /// <summary>播放器页面把 VideoView 挂好后调用，避免“先播后挂”导致黑屏无声。</summary>
     public void NotifyVideoReady() => _viewReady.TrySetResult();
     internal event EventHandler? VideoOutputRequested;
-    internal event EventHandler? MediaPlayerDetaching;
-    internal event EventHandler? MediaPlayerRebound;
     internal Func<PlaybackRequest, bool>? CustomVideoOutputRequested { get; set; }
     internal Action? NativeVideoOutputRequested { get; set; }
     internal Action? CustomVideoOutputDetached { get; set; }
@@ -358,6 +289,7 @@ public sealed partial class PlayerViewModel : ObservableObject, IDisposable
     public async Task LoadAsync(PlaybackRequest request)
     {
         var (generation, cancellation) = BeginLoadOperation();
+        if (!request.ForceSoftwareDecoding) _softwareDecodeFallbackTried = false;
         await _loadGate.WaitAsync();
         try
         {
@@ -473,7 +405,8 @@ public sealed partial class PlayerViewModel : ObservableObject, IDisposable
             _seek.Reset(PlaybackSeekCoordinator.NowMs(), _lastConfirmedPositionMs);
             PositionMs = _lastConfirmedPositionMs;
             UpdatePositionText(_lastConfirmedPositionMs);
-            _services.Player.HardwareDecoding = !string.Equals(await settings.GetSettingAsync("playback.hardware", token), "false", StringComparison.OrdinalIgnoreCase);
+            _services.Player.HardwareDecoding = !request.ForceSoftwareDecoding &&
+                !string.Equals(await settings.GetSettingAsync("playback.hardware", token), "false", StringComparison.OrdinalIgnoreCase);
             _services.Player.NetworkCachingMs = await ReadIntAsync("playback.networkCache", 2000, 800, 12000);
             _services.Player.LiveCachingMs = await ReadIntAsync("playback.liveCache", 1500, 500, 8000);
             _adaptiveQuality = await PlaybackFeatures.IsEnabledAsync(settings, PlaybackFeatures.AdaptiveQualityKey, token);
@@ -1918,6 +1851,7 @@ public sealed partial class PlayerViewModel : ObservableObject, IDisposable
             if (!IsCurrentLoad(generation, deadline.Token) || clockEpoch != _clockEpoch ||
                 !ReferenceEquals(request, _request) || _services.Player.IsStopping) return;
             var nowMs = PlaybackSeekCoordinator.NowMs();
+            _services.Thumbnails.MainPlaybackActive = snapshot.State == VLCState.Playing;
             var decision = _seek.EvaluateTick(snapshot, (long)PositionMs, nowMs, _isLocalFile);
             var positionPending = snapshot.PositionPending || _seek.ActiveSeekTargetMs >= 0;
             if (request.Kind == PlaybackKind.Vod && snapshot.LengthMs > 0)
@@ -1958,7 +1892,7 @@ public sealed partial class PlayerViewModel : ObservableObject, IDisposable
                 MediaInfoText = snapshot.MediaInfo;
             if (IsBuffering != decision.ShowBuffering) IsBuffering = decision.ShowBuffering;
             if (!decision.ShowBuffering && !positionPending && snapshot.CanControlTimeline &&
-                snapshot.State == VLCState.Playing && snapshot.TimeMs > 1000 && snapshot.LengthMs > 0 &&
+                snapshot.State == VLCState.Paused && snapshot.TimeMs > 1000 && snapshot.LengthMs > 0 &&
                 nowMs >= _nextThumbnailPreparationMs && !IsMusicMode && !IsCasting && !IsLivePlayback &&
                 !request.IsIncomingCast && _resolvedMedia is { } previewMedia)
             {
@@ -2011,6 +1945,23 @@ public sealed partial class PlayerViewModel : ObservableObject, IDisposable
                 _lineRecoveryAttempted = false;
             }
             var decoderFailed = snapshot.DecoderFailureReported && _services.Player.HardwareDecoding;
+            // libvlc keeps playing in software when the hardware decoder cannot be created, but with the two
+            // decoder threads of the hardware path: a 4K HEVC 10-bit stream then starves the demuxer, audio
+            // blocks arrive late and the output flushes. Restart once with the software thread budget instead.
+            if (snapshot.HardwareDecoderUnavailable && _services.Player.HardwareDecoding && !request.ForceSoftwareDecoding &&
+                !_softwareDecodeFallbackTried && _hasPlayedMedia && snapshot.State == VLCState.Playing && !IsBuffering &&
+                !seekGrace && !_seek.ManualPaused && !_seek.IsDragging && !IsCasting && !request.IsIncomingCast)
+            {
+                _softwareDecodeFallbackTried = true;
+                Diagnostics.Log("硬件解码器不可用，改用软件解码重开当前媒体");
+                var software = _request.Copy();
+                software.StartPositionMs = ResumeCurrentPositionMs();
+                software.PreserveRequestedPosition = true;
+                software.ForceSoftwareDecoding = true;
+                software.Notice = "硬件解码不可用，已切换软件解码。";
+                _ = LoadAsync(software);
+                return;
+            }
             var remote = !_isLocalFile && !IsCasting && !request.IsIncomingCast && _resolvedMedia is { Magnet: null };
             if (snapshot.State == VLCState.Error && !seekGrace && !_seek.ManualPaused)
             {
