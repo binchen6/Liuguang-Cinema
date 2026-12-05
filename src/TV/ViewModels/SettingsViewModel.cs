@@ -810,11 +810,10 @@ public sealed partial class SettingsViewModel : ObservableObject, IDisposable
         foreach (var entry in manifest.Packs)
         {
             seen.Add(entry.Id);
-            var installed = _services.RepoPacks.TryGetInstalled(entry.Id, out var local) ? local : null;
+            var installed = _services.RepoPacks.FindInstalledForCatalog(entry, manifest);
             foreach (var alias in manifest.Aliases.Where(alias => alias.Value.Equals(entry.Id, StringComparison.OrdinalIgnoreCase)))
             {
                 seen.Add(alias.Key);
-                if (installed is null && _services.RepoPacks.TryGetInstalled(alias.Key, out var legacy) && legacy.Origin == RepoPackInstallOrigin.Local) installed = legacy;
             }
             RepoPacks.Add(RepoPackItemViewModel.FromManifest(entry, installed) with { Name = entry.Name });
         }

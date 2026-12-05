@@ -138,13 +138,28 @@ public sealed class RepoPackService : IDisposable
 
     public bool IsLocalImport(RepoPackManifestEntry entry, RepoPackManifest? manifest = null)
     {
-        if (_installed.TryGetValue(entry.Id, out var installed)) return installed.Origin == RepoPackInstallOrigin.Local;
+        if (_installed.TryGetValue(entry.Id, out var installed) && installed.Origin == RepoPackInstallOrigin.Local) return true;
         return manifest?.Aliases.Any(alias => alias.Value.Equals(entry.Id, StringComparison.OrdinalIgnoreCase) &&
             _installed.TryGetValue(alias.Key, out var legacy) && legacy.Origin == RepoPackInstallOrigin.Local) == true;
     }
 
+    public InstalledRepoPack? FindInstalledForCatalog(RepoPackManifestEntry entry, RepoPackManifest manifest)
+    {
+        var candidates = new List<InstalledRepoPack>();
+        if (_installed.TryGetValue(entry.Id, out var exact)) candidates.Add(exact);
+        foreach (var alias in manifest.Aliases.Where(a => a.Value.Equals(entry.Id, StringComparison.OrdinalIgnoreCase)))
+            if (_installed.TryGetValue(alias.Key, out var legacy)) candidates.Add(legacy);
+        // A local family member always remains outside catalog version comparison,
+        // even if an online copy with the new identifier also exists.
+        if (candidates.FirstOrDefault(p => p.Origin == RepoPackInstallOrigin.Local) is { } local) return local;
+        InstalledRepoPack? newest = null;
+        foreach (var candidate in candidates.Where(p => p.ManifestUrl == _manifestUrl))
+            if (newest is null || IsNewerVersion(candidate.Definition.Version, newest.Definition.Version)) newest = candidate;
+        return newest ?? exact;
+    }
+
     public IReadOnlyList<RepoPackManifestEntry> GetAvailableOnlineUpdates(RepoPackManifest manifest) => manifest.Packs.Where(entry =>
-        _installed.TryGetValue(entry.Id, out var installed) && installed.Origin == RepoPackInstallOrigin.Online &&
+        FindInstalledForCatalog(entry, manifest) is { Origin: RepoPackInstallOrigin.Online } installed &&
         installed.ManifestUrl == _manifestUrl && IsNewerVersion(entry.Version, installed.Definition.Version)).ToArray();
 
     public bool TryFindRule(SourceSite site, bool overrideUniversalOnly, out InstalledRepoPack pack, out RepoPackSiteRule rule)
@@ -434,7 +449,7 @@ public sealed class RepoPackService : IDisposable
             foreach (var match in entries)
             {
                 token.ThrowIfCancellationRequested();
-                if (_installed.TryGetValue(match.Id, out var current) && !IsNewerVersion(match.Version, current.Definition.Version)) continue;
+                if (FindInstalledForCatalog(match, manifest) is { } current && !IsNewerVersion(match.Version, current.Definition.Version)) continue;
                 try { routes.Add(await InstallPackAsync(match, progress, token).ConfigureAwait(false)); installedCount++; }
                 catch (Exception ex) when (ex is not OperationCanceledException) { failures.Add(match.Name); Diagnostics.Log($"[RepoPack] {match.Id}: {ex.Message}"); }
             }
@@ -445,7 +460,7 @@ public sealed class RepoPackService : IDisposable
         if (entry is null)
             return new RepoPackAutoInstallResult(false, false, null, null, null, string.Empty);
 
-        if (_installed.TryGetValue(entry.Id, out var existing) &&
+        if (FindInstalledForCatalog(entry, manifest) is { } existing &&
             !IsNewerVersion(entry.Version, existing.Definition.Version))
         {
             return new RepoPackAutoInstallResult(true, false, entry.Name, existing.Definition.Version, "已安装",

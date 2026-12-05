@@ -1,6 +1,7 @@
 using System.Globalization;
 using System.Text;
 using System.Text.Json;
+using System.Runtime.CompilerServices;
 using TV.Models;
 using TV.Services.Http;
 using TV.Services.Spider;
@@ -26,6 +27,13 @@ public sealed class RepoPackVodProvider : ICategoryFilterVodProvider, INativePla
     private readonly JsSpiderClient _js;
     private readonly CmsClient _cms;
     private readonly RepoPackProtocolProvider? _protocol;
+    private sealed class AliasCache
+    {
+        internal RepoPackSiteRule? Rule;
+        internal string Configuration = string.Empty;
+        internal SourceSite? Site;
+    }
+    private readonly ConditionalWeakTable<SourceSite, AliasCache> _aliases = new();
 
     public RepoPackVodProvider(
         RepoPackService packs,
@@ -171,12 +179,36 @@ public sealed class RepoPackVodProvider : ICategoryFilterVodProvider, INativePla
         return File.ReadAllText(full, Encoding.UTF8);
     }
 
-    private static SourceSite CreateAliasedSite(SourceSite original, RepoPackSiteRule rule) => new()
+    private SourceSite CreateAliasedSite(SourceSite original, RepoPackSiteRule rule)
+    {
+        // Native providers keep sessions/discovery state by SourceSite identity. Recreating
+        // the alias for every action discards that state between home/detail/play.
+        var configuration = JsonSerializer.Serialize(original) + "\n" + JsonSerializer.Serialize(new
+        { original.RepositoryUrl, original.RepositoryGroupUrl, original.RepositoryFingerprint, original.RepositorySignature, original.RepositorySpider });
+        var cache = _aliases.GetValue(original, _ => new AliasCache());
+        lock (cache)
+        {
+            if (cache.Site is not null && ReferenceEquals(cache.Rule, rule) && cache.Configuration == configuration) return cache.Site;
+            cache.Site = CloneAliasedSite(original, rule);
+            cache.Configuration = configuration;
+            cache.Rule = rule;
+            return cache.Site;
+        }
+    }
+
+    private static SourceSite CloneAliasedSite(SourceSite original, RepoPackSiteRule rule) => new()
     {
         Key = original.Key,
         Name = original.Name,
         Type = 3,
         Api = rule.AliasApi,
+        DesktopApi = original.DesktopApi,
+        Jar = original.Jar,
+        RepositorySpider = original.RepositorySpider,
+        PlayUrl = original.PlayUrl,
+        Click = original.Click,
+        Changeable = original.Changeable,
+        Categories = original.Categories.ToList(),
         RepositoryUrl = original.RepositoryUrl,
         RepositoryGroupUrl = original.RepositoryGroupUrl,
         RepositoryFingerprint = original.RepositoryFingerprint,

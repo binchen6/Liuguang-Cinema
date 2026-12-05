@@ -12,6 +12,8 @@ using System.Threading;
 using System.Threading.Tasks;
 using LibVLCSharp.Shared;
 using TV.Models;
+using TV.Services;
+using TV.Services.Playback;
 using TV.Services.Cloud;
 using TV.Services.Configuration;
 using TV.Services.Http;
@@ -31,13 +33,19 @@ if (args.Length < 2)
 Console.OutputEncoding = new UTF8Encoding(false);
 Environment.SetEnvironmentVariable("TV_DATA_ROOT", Path.GetFullPath(args[1]));
 AppPaths.EnsureCreated();
-var database = new DatabaseService();
+using var services = new AppServices();
+var database = services.Database;
 await database.SetSettingAsync("source.autoRefresh", "false");
 if (args.Contains("--allow-external", StringComparer.Ordinal)) await database.SetSettingAsync("source.allowExternalExecutables", "true");
-var dns = new DnsResolverService(database);
-var http = new SourceHttpClient(dns);
-using var config = new SourceConfigService(http, database);
-using var repoPacks = new RepoPackService(http, dns);
+var dns = services.Dns;
+var http = services.Http;
+var config = services.Config;
+var repoPacks = services.RepoPacks;
+foreach (var option in args.Where(a => a.StartsWith("--pack=", StringComparison.Ordinal)))
+{
+    var pack = await repoPacks.ImportPackAsync(option[7..]);
+    Console.Error.WriteLine($"Probe pack: {pack.Id} v{pack.Version}");
+}
 if (args[0] != "-")
     File.Copy(args[0], AppPaths.Config);
 
@@ -63,7 +71,14 @@ foreach (var option in args.Skip(2).Where(value => value.StartsWith(ImportOption
         Console.Error.WriteLine($"RepoPack: {autoPack.Message}");
 }
 var document = await config.LoadAsync();
-var decode = args.Contains(DecodeOption, StringComparer.Ordinal);
+var repositoryFingerprint = RepoPackService.ComputeRepositoryFingerprint(document);
+var localArgument = args.FirstOrDefault(a => a.StartsWith("--local=", StringComparison.Ordinal));
+var repositoryName = args.FirstOrDefault(a => a.StartsWith("--repository-name=", StringComparison.Ordinal))?[18..] ??
+    (localArgument is not null ? Path.GetFileName(Path.GetDirectoryName(localArgument[8..])) : Uri.TryCreate(config.ActiveUrl, UriKind.Absolute, out var repositoryUri) ? repositoryUri.IdnHost : "未标记仓库");
+var repositoryId = args.FirstOrDefault(a => a.StartsWith("--repository-id=", StringComparison.Ordinal))?[16..] ?? repositoryFingerprint;
+var decodeAllLines = args.Contains("--decode-all-lines", StringComparer.Ordinal);
+var allLines = args.Contains("--all-lines", StringComparer.Ordinal) || decodeAllLines;
+var decode = args.Contains(DecodeOption, StringComparer.Ordinal) || decodeAllLines;
 var liveChannel = args.Skip(2).FirstOrDefault(value => value.StartsWith(LiveChannelOption, StringComparison.Ordinal))?[LiveChannelOption.Length..];
 var vodId = args.Skip(2).FirstOrDefault(value => value.StartsWith(VodIdOption, StringComparison.Ordinal))?[VodIdOption.Length..];
 var selected = args.Skip(2).Where(value => !value.StartsWith("--", StringComparison.Ordinal))
@@ -74,7 +89,10 @@ if (decode && selected.Count == 0)
     return 2;
 }
 if (decode) Core.Initialize(Path.Combine(AppContext.BaseDirectory, "libvlc", "win-x64"));
-using var decoder = decode ? new LibVLC("--quiet", "--vout=dummy", "--aout=dummy", "--network-caching=1000") : null;
+// Dummy outputs have no real rendering surface for a hardware decoder.
+// These samples verify source resolution and software A/V decoding, separately from WinUI hardware playback.
+using var decoder = decode ? new LibVLC("--quiet", "--vout=dummy", "--aout=dummy", "--avcodec-hw=none", "--network-caching=1000") : null;
+if (decode) Console.Error.WriteLine("Decode mode: software; dummy audio/video outputs");
 var sites = document.Sites.Where(site => selected.Count == 0 || selected.Contains(site.Key)).ToArray();
 var lives = document.Lives.Select((source, index) => (Source: source, Key: $"live:{index + 1}"))
     .Where(entry => selected.Count == 0 || selected.Contains(entry.Key)).ToArray();
@@ -91,9 +109,24 @@ if (vodId is not null && (sites.Length != 1 || lives.Length != 0))
 Console.Error.WriteLine($"Config {config.ActiveUrl}: {document.Sites.Count} sites, {document.Lives.Count} live sources");
 if (sites.Length + lives.Length == 0) return 3;
 
+// Match AppServices lifetimes: one runtime and provider graph per repository session.
+// Starting a JVM for every site repeatedly exercises cold initialization and discards
+// shared adapter state before later requests can use it.
+var cloud = services.Cloud;
+var bilibiliProvider = services.Bilibili;
+var native = services.NativeVod;
+var cms = new CmsClient(http);
+var jsSpider = new JsSpiderClient(http);
+var pySpider = new PySpiderClient(http);
+var autoHtml = new UniversalAutoHtmlVodProvider(http, cloud);
+var repoPackVod = new RepoPackVodProvider(repoPacks, native, bilibiliProvider, jsSpider, cms, http);
+var router = services.Vod;
 var writeLock = new object();
 void Write(Row row)
 {
+    row.RepositoryFingerprint = repositoryFingerprint;
+    row.RepositoryId = repositoryId;
+    row.Repository = repositoryName ?? string.Empty;
     lock (writeLock) Console.WriteLine(JsonSerializer.Serialize(row));
 }
 
@@ -104,17 +137,6 @@ return 0;
 
 async Task<Row> ProbeSiteAsync(SourceSite site)
 {
-    using var cloud = new CloudDriveService(database, dns);
-    using var bilibili = new BilibiliAccountService(database, dns);
-    using var runtime = new SpiderRuntime(database);
-    var bilibiliProvider = new BilibiliVodProvider(http, cloud, bilibili);
-    var native = NativeVodProviderRouter.CreateDefault(http, cloud, bilibiliProvider);
-    var cms = new CmsClient(http);
-    var jsSpider = new JsSpiderClient(http);
-    var pySpider = new PySpiderClient(http);
-    var autoHtml = new UniversalAutoHtmlVodProvider(http, cloud);
-    var repoPackVod = new RepoPackVodProvider(repoPacks, native, bilibiliProvider, jsSpider, cms, http);
-    var router = new VodClientRouter(cms, new SpiderVodClient(runtime), native, jsSpider, pySpider, autoHtml, repoPackVod);
     var implementation = native.TryGet(site, out var provider)
             ? (provider is UniversalProtocolVodProvider && repoPackVod.CanOverrideUniversal(site) ? "RepoPackVodProvider" : provider.GetType().Name)
         : JsSpiderClient.Supports(site) ? "JsSpiderClient"
@@ -137,6 +159,12 @@ async Task<Row> ProbeSiteAsync(SourceSite site)
             new { Fields = Fields(home.List), Categories = home.Categories.Select(c => c.Name), Filters = FilterCount(home),
                 Cards = home.List.Take(3).Select(item => new { item.Id, item.Name, item.Remarks, item.Rating, item.Year }) });
     var candidate = FirstItem(home);
+    if (home is { List.Count: 0, Categories.Count: 0 }) row.Home = row.Home with { Status = "EMPTY" };
+    if (home?.List.Any(item => item.Id.StartsWith("pack-info:", StringComparison.Ordinal)) == true)
+    {
+        row.Home = row.Category = row.Search = row.Detail = row.Play = new("INCOMPLETE", "仅有状态说明，尚未实现播放适配");
+        return row;
+    }
     var isBilibili = provider is BilibiliVodProvider;
     var category = home?.Categories.FirstOrDefault(item => !string.IsNullOrWhiteSpace(item.Id) &&
         (!isBilibili || !BilibiliVodProvider.IsLoginCategory(item.Id)));
@@ -167,11 +195,11 @@ async Task<Row> ProbeSiteAsync(SourceSite site)
         {
             var (hits, failure) = await TryAsync(ct => router.SearchAsync(site, keyword, 1, ct));
             queries.Add(failure is not null ? failure with { Summary = $"{keyword}：{failure.Summary}" } :
-                Sample($"{keyword}：{hits!.List.Count} 条", Fields(hits.List)));
+                new(hits!.List.Count > 0 ? "SAMPLE" : "EMPTY", $"{keyword}：{hits.List.Count} 条", Fields(hits.List)));
             firstSearchHit ??= FirstItem(hits);
         }
         var samples = queries.Count(query => query.Status == "SAMPLE");
-        row.Search = new(samples == searchTerms.Length ? "SAMPLE" : "BLOCKED",
+        row.Search = new(samples > 0 && queries.All(q => q.Status is "SAMPLE" or "EMPTY") ? "SAMPLE" : queries.All(q => q.Status == "EMPTY") ? "EMPTY" : "BLOCKED",
             string.Join("；", queries.Select(query => query.Summary)), queries);
         candidate = firstSearchHit ?? candidate;
     }
@@ -185,18 +213,51 @@ async Task<Row> ProbeSiteAsync(SourceSite site)
         return row;
     }
     var lines = PlaybackParsing.ParseLines(detail);
-    row.Detail = Sample($"{detail.Name}，{lines.Count} 条线路，{lines.Sum(line => line.Episodes.Count)} 集",
+    row.Detail = new(lines.Any(l => l.Episodes.Count > 0) ? "SAMPLE" : "INCOMPLETE", $"{detail.Name}，{lines.Count} 条线路，{lines.Sum(line => line.Episodes.Count)} 集",
         new { ItemId = sampleId, Fields = Fields([detail]),
             Metadata = new { detail.Year, detail.Area, detail.TypeName, detail.Remarks, detail.Rating, detail.Actor, detail.Director },
             Lines = lines.Select(line => new { line.Name, Count = line.Episodes.Count, Names = line.Episodes.Take(3).Select(episode => episode.Name) }) });
     var resolved = new List<Evidence>();
+    var decodedLines = new List<Evidence>();
     Evidence? playbackProof = null;
-    foreach (var line in lines.Where(line => line.Episodes.Count > 0).Take(3))
+    var sampledLines = lines.Where(line => line.Episodes.Count > 0).Take(allLines ? int.MaxValue : 3).ToArray();
+    foreach (var line in sampledLines)
     {
         var address = line.Episodes[0].Url;
         if (IsCloudAddress(address))
         {
             resolved.Add(new("BLOCKED", $"{line.Name} 需网盘会话"));
+            continue;
+        }
+        if (decoder is not null && (decodeAllLines || playbackProof?.Status != "SAMPLE"))
+        {
+            var request = new PlaybackRequest
+            {
+                Kind = PlaybackKind.Vod, Title = detail.Name, Url = address,
+                SiteKey = site.Key, VodId = sampleId, Item = detail, Lines = lines.ToList(),
+                LineIndex = lines.ToList().IndexOf(line), EpisodeIndex = 0,
+                Headers = site.GetHeaders().ToDictionary(p => p.Key, p => p.Value, StringComparer.OrdinalIgnoreCase)
+            };
+            var (media, mediaError) = await TryAsync(ct => services.Playback.ResolveAsync(request, new QualityOption("自动", 0), ct));
+            var proof = mediaError ?? await DecodeAsync(decoder, media!.Url, media.Headers,
+                audioTracks: media.AudioTracks, audioOnly: media.IsMusic);
+            if (media is not null && proof.Status != "SAMPLE" && Uri.TryCreate(media.Url, UriKind.Absolute, out var failedMedia))
+            {
+                var head = await http.ReadHeadBytesAsync(failedMedia, media.Headers, maxBytes: 4096,
+                    requestTimeout: TimeSpan.FromSeconds(5));
+                var text = head is null ? string.Empty : Encoding.UTF8.GetString(head).TrimStart('\uFEFF', ' ', '\r', '\n', '\t');
+                var format = head is null ? "未读到数据" : text.StartsWith("#EXTM3U", StringComparison.Ordinal) ? "HLS" :
+                    text.StartsWith("<", StringComparison.Ordinal) ? "XML/HTML" : text.StartsWith("{", StringComparison.Ordinal) || text.StartsWith("[", StringComparison.Ordinal) ? "JSON" : "二进制/其他";
+                var (exchange, exchangeError) = await TryAsync(ct => http.GetExchangeAsync(media.Url, media.Headers,
+                    maxBytes: 4096, cancellationToken: ct, requestTimeout: TimeSpan.FromSeconds(5), skipBodyForContentType: _ => true));
+                proof = proof with { Data = new { Decode = proof.Data, ResolvedHost = failedMedia.Host,
+                    ResolvedPort = failedMedia.Port, HttpStatus = exchange is null ? (int?)null : (int)exchange.StatusCode,
+                    HttpFailure = exchangeError, Scheme = failedMedia.Scheme, HeaderNames = media.Headers.Keys,
+                    HeadBytes = head?.Length, HeadFormat = format } };
+            }
+            playbackProof = proof;
+            decodedLines.Add(proof);
+            resolved.Add(proof with { Summary = $"{line.Name}：{proof.Summary}" });
             continue;
         }
         if (site.Type is not (3 or 4))
@@ -205,26 +266,15 @@ async Task<Row> ProbeSiteAsync(SourceSite site)
             continue;
         }
         var (play, failure) = await TryAsync(ct => router.ResolvePlayAsync(site, line.Name, address, detail.CloudProvider, ct));
-        Evidence? decodeResult = null;
-        if (decoder is not null && playbackProof?.Status != "SAMPLE" && play is { Parse: 0, Jx: 0 } && PlayUrlResolver.IsDirectMediaUrl(play.Url))
-        {
-            var audioOnly = play.ContentType?.StartsWith("audio/", StringComparison.OrdinalIgnoreCase) == true ||
-                Path.GetExtension(new Uri(play.Url).AbsolutePath).ToLowerInvariant() is ".mp3" or ".m4a" or ".flac" or ".aac" or ".wav" or ".opus";
-            decodeResult = play.UseHttpProxy
-                ? await DecodeAsync(decoder, cloud.ProxyMedia(new CloudPlayResult(play.Url, play.Headers, play.ContentType)
-                    { UnwrapPngHlsSegments = play.UnwrapPngHlsSegments }),
-                    new Dictionary<string, string>(), audioTracks: play.AudioTracks, audioOnly: audioOnly)
-                : await DecodeAsync(decoder, play.Url, play.Headers, audioTracks: play.AudioTracks, audioOnly: audioOnly);
-            playbackProof = decodeResult;
-        }
         resolved.Add(failure is not null ? failure with { Summary = $"{line.Name}：{failure.Summary}" } :
-            Sample($"{line.Name}：{AddressType(play!.Url)}，parse={play.Parse}，jx={play.Jx}" +
-                (decodeResult is null ? string.Empty : $"，{decodeResult.Summary}"),
+            Sample($"{line.Name}：{AddressType(play!.Url)}，parse={play.Parse}，jx={play.Jx}",
                 new { HeaderNames = play.Headers.Keys, Subtitles = play.Subtitles?.Count, AudioTracks = play.AudioTracks?.Count,
-                    Heights = play.ProviderVideoHeights?.OrderDescending(), Decode = decodeResult }));
+                    Heights = play.ProviderVideoHeights?.OrderDescending() }));
     }
-    row.Play = new(playbackProof is { Status: "BLOCKED" } ? "BLOCKED" :
-        resolved.Any(x => x.Status == "SAMPLE") ? "SAMPLE" : resolved.Count == 0 ? "PENDING" : "BLOCKED",
+    row.Play = new(decodeAllLines ? decodedLines.Count == sampledLines.Length && decodedLines.Count > 0 && decodedLines.All(p => p.Status == "SAMPLE")
+            ? "SAMPLE" : decodedLines.Any(p => p.Status == "SAMPLE") ? "PARTIAL" : "BLOCKED" :
+        playbackProof is { Status: "BLOCKED" } ? "BLOCKED" : playbackProof?.Status == "SAMPLE" ? "SAMPLE" :
+        resolved.Any(x => x.Status == "SAMPLE") ? "RESOLVED" : resolved.Count == 0 ? "PENDING" : "BLOCKED",
         resolved.Count == 0 ? "详情未返回可抽样剧集" : string.Join("；", resolved.Select(x => x.Summary)), resolved);
     return row;
 }
@@ -261,13 +311,12 @@ async Task<Row> ProbeLiveAsync(LiveSource source, string key)
     Evidence? playback = null;
     if (decoder is not null)
     {
-        using var cloud = new CloudDriveService(database, dns);
         playback = Uri.TryCreate(sample.Url, UriKind.Absolute, out var uri) && uri.Scheme == "https" && !uri.IsLoopback
             ? await DecodeAsync(decoder, cloud.ProxyMedia(new CloudPlayResult(sample.Url, sample.Headers)),
                 new Dictionary<string, string>(), live: true)
             : await DecodeAsync(decoder, sample.Url, sample.Headers, live: true);
     }
-    row.Play = playback ?? Sample($"抽样线路 {AddressType(sample.Url)}，待客户端实播");
+    row.Play = playback ?? new("RESOLVED", $"抽样线路 {AddressType(sample.Url)}，待客户端实播");
     return row;
 }
 
@@ -278,6 +327,7 @@ static async Task<Evidence> DecodeAsync(LibVLC decoder, string address, IReadOnl
         return Unavailable("后台解码抽样仅支持 HTTP(S) 媒体");
     using var player = new MediaPlayer(decoder);
     using var media = new Media(decoder, uri);
+    media.AddOption(":avcodec-hw=none");
     media.AddOption(":http-reconnect=true");
     if (audioOnly) media.AddOption(":no-video");
     if (headers.TryGetValue("User-Agent", out var agent)) media.AddOption(":http-user-agent=" + agent);
@@ -289,6 +339,7 @@ static async Task<Evidence> DecodeAsync(LibVLC decoder, string address, IReadOnl
     long frameSpan = 0;
     var decodedVideo = 0;
     var playedAudio = 0;
+    var decodedAudio = 0;
     var verified = false;
     var timeLimit = TimeSpan.FromSeconds(live ? 22 : 14);
     while (elapsed.Elapsed < timeLimit && player.State is not (VLCState.Error or VLCState.Ended))
@@ -302,14 +353,19 @@ static async Task<Evidence> DecodeAsync(LibVLC decoder, string address, IReadOnl
             decodedVideo = stats.DecodedVideo;
         }
         playedAudio = Math.Max(playedAudio, stats.PlayedAudioBuffers);
+        decodedAudio = Math.Max(decodedAudio, stats.DecodedAudio);
+        var hasAudio = player.AudioTrack >= 0 || decodedAudio > 0 || playedAudio > 0;
+        var hasVideo = player.VideoTrack >= 0 || decodedVideo > 0;
+        var audioProgress = decodedAudio > 0 || playedAudio > 0;
         // Some live FLV streams leave the reported time at zero while frames continue to decode.
-        verified = audioOnly ? player.Time >= 3500 && (playedAudio > 0 || player.AudioTrack >= 0) :
-            decodedVideo > 0 && (player.Time >= 3500 || live && frameSpan >= 3500);
+        verified = audioOnly || !hasVideo && hasAudio ? player.Time >= 3500 && audioProgress :
+            decodedVideo > 0 && (!hasAudio || audioProgress) && (player.Time >= 3500 || live && frameSpan >= 3500);
         if (verified) break;
         await Task.Delay(150);
     }
-    var metrics = new { TimeMs = player.Time, VideoTrack = player.VideoTrack, AudioTrack = player.AudioTrack,
-        DecodedVideo = decodedVideo, PlayedAudioBuffers = playedAudio, FirstFrameMs = firstFrameAt,
+    var metrics = new { Decoder = "software", VideoOutput = "dummy", AudioOutput = "dummy",
+        TimeMs = player.Time, VideoTrack = player.VideoTrack, AudioTrack = player.AudioTrack,
+        DecodedVideo = decodedVideo, DecodedAudio = decodedAudio, PlayedAudioBuffers = playedAudio, FirstFrameMs = firstFrameAt,
         FrameSpanMs = frameSpan, State = player.State.ToString() };
     player.Stop();
     var summary = audioOnly ? $"音频时钟 {metrics.TimeMs}ms，{playedAudio} 音频缓冲" :
@@ -365,7 +421,14 @@ async Task<(T?, Evidence?)> TryAsync<T>(Func<CancellationToken, Task<T>> operati
             _ when status.Success => $"上游状态 {status.Value}",
             _ => ex.GetType().Name
         };
-        return (null, new("BLOCKED", label));
+        return (null, new("BLOCKED", label, new
+        {
+            ExceptionType = ex.GetType().Name,
+            AdapterErrorType = ex.Data["adapterErrorType"] as string,
+            AdapterPhase = ex.Data["adapterPhase"] as string,
+            AdapterErrorSymbol = ex.Data["adapterErrorSymbol"] as string,
+            AdapterErrorMember = ex.Data["adapterErrorMember"] as string
+        }));
     }
 }
 
@@ -376,6 +439,9 @@ sealed record Evidence(string Status, string Summary, object? Data = null);
 
 sealed record Row(string Key, string Name, string Type, string Api, string Implementation)
 {
+    public string RepositoryFingerprint { get; set; } = string.Empty;
+    public string RepositoryId { get; set; } = string.Empty;
+    public string Repository { get; set; } = string.Empty;
     public Evidence Home { get; set; } = new("PENDING", "待抽样");
     public Evidence Category { get; set; } = new("PENDING", "待抽样");
     public Evidence Search { get; set; } = new("PENDING", "待抽样");

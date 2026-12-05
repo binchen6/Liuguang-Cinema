@@ -44,6 +44,7 @@ import java.util.zip.ZipOutputStream;
 final class ExternalJarLoader {
     private static final long MAX_JAR_BYTES = 32L * 1024 * 1024;
     private static final long MAX_EXPANDED_BYTES = 96L * 1024 * 1024;
+    private static final String CONVERSION_RUNTIME_ID = conversionRuntimeId();
     private static final String[] GITHUB_MIRRORS = {
         "https://gh-proxy.com/",
         "https://cdn.gh-proxy.org/",
@@ -95,8 +96,8 @@ final class ExternalJarLoader {
 
             File rawFile = obtainRawJar(spec, cacheKey);
             validateArchive(rawFile);
-            String contentHash = sha256File(rawFile);
-            File jvmJar = ensureJvmJar(rawFile, contentHash);
+            File resource = PortableResourceLoader.resolve(rawFile, new File(cacheRoot,"portable-resources"), HTTP);
+            File jvmJar = materializeArchive(resource, resource.equals(rawFile) ? null : rawFile);
             Set<String> classNames = indexSpiderClasses(jvmJar);
 
             SpiderClassLoader loader = new SpiderClassLoader(
@@ -120,7 +121,12 @@ final class ExternalJarLoader {
 
     private void tryInitExternalJar(ClassLoader loader) {
         try {
-            Class<?> initClass = loader.loadClass("com.github.catvod.spider.Init");
+            String name = "com.github.catvod.spider.Init";
+            if (loader instanceof URLClassLoader urls && urls.findResource("com/github/catvod/spider/Init.class") == null) {
+                if (urls.findResource("com/github/catvod/spider/InitOrigin.class") != null) name = "com.github.catvod.spider.InitOrigin";
+                else if (urls.findResource("com/github/catvod/spider/AwInit.class") != null) name = "com.github.catvod.spider.AwInit";
+            }
+            Class<?> initClass = loader.loadClass(name);
             try {
                 Method init = initClass.getDeclaredMethod("init", Context.class);
                 init.setAccessible(true);
@@ -137,7 +143,11 @@ final class ExternalJarLoader {
 
     private void tryRegisterExternalProxy(ClassLoader loader) {
         try {
-            Class<?> proxyClass = loader.loadClass("com.github.catvod.spider.Proxy");
+            String name = loader instanceof URLClassLoader urls &&
+                    urls.findResource("com/github/catvod/spider/ProxyOrigin.class") != null &&
+                    urls.findResource("com/github/catvod/spider/Proxy.class") == null
+                    ? "com.github.catvod.spider.ProxyOrigin" : "com.github.catvod.spider.Proxy";
+            Class<?> proxyClass = loader.loadClass(name);
             Proxy.registerExternalProxy(proxyClass);
         } catch (Throwable ignored) { }
     }
@@ -246,7 +256,17 @@ final class ExternalJarLoader {
         }
     }
 
-    private File ensureJvmJar(File rawFile, String contentHash) throws IOException {
+    File materializeArchive(File rawFile, File wrapperResources) throws IOException {
+        validateArchive(rawFile);
+        String contentHash = sha256File(rawFile);
+        if (wrapperResources != null) {
+            validateArchive(wrapperResources);
+            contentHash = sha256Hex(contentHash + "|wrapper:" + sha256File(wrapperResources));
+        }
+        return ensureJvmJar(rawFile, contentHash, wrapperResources);
+    }
+
+    private File ensureJvmJar(File rawFile, String contentHash, File wrapperResources) throws IOException {
         List<String> dexEntries = new ArrayList<>();
         boolean hasClassFiles = false;
         try (ZipFile zip = new ZipFile(rawFile)) {
@@ -260,11 +280,9 @@ final class ExternalJarLoader {
         if (dexEntries.isEmpty() && hasClassFiles) {
             return rawFile;
         }
-        if (dexEntries.isEmpty()) {
-            throw new IOException("Spider archive contains neither classes.dex nor JVM .class files");
-        }
 
-        File converted = new File(new File(cacheRoot, "jvm"), contentHash + "-portable-v3.jar");
+        // Frame inference also depends on the host's Android type hierarchy.
+        File converted = new File(new File(cacheRoot, "jvm"), contentHash + "-portable-v10-" + CONVERSION_RUNTIME_ID + ".jar");
         if (converted.isFile() && converted.length() > 128) {
             return converted;
         }
@@ -279,10 +297,15 @@ final class ExternalJarLoader {
             // Translate every classes*.dex entry into JVM bytecode via Apache-2.0 dex2jar.
             // ZIP paths are case sensitive even on Windows. A disk directory silently
             // overwrites obfuscated classes such as merge/P0/e and merge/p0/e.
-            byte[] portableDex = PortableDexUnpacker.unpack(sourceZip);
+            PortableDexUnpacker.Payload portable = PortableDexUnpacker.unpackPayload(sourceZip);
+            byte[] portableDex = portable == null ? null : portable.dex();
+            if (dexEntries.isEmpty()) {
+                if (portableDex == null) throw new IOException("Spider archive contains neither DEX nor JVM classes nor a recognized portable payload");
+                dexEntries.add("classes.dex");
+            }
             for (String dexName : dexEntries) {
                 ZipEntry dexEntry = sourceZip.getEntry(dexName);
-                if (dexEntry == null) continue;
+                if (dexEntry == null && portableDex == null) continue;
                 byte[] dexBytes;
                 if (portableDex != null) dexBytes = portableDex;
                 else try (InputStream in = sourceZip.getInputStream(dexEntry)) { dexBytes = in.readNBytes((int)MAX_JAR_BYTES + 1); }
@@ -292,7 +315,9 @@ final class ExternalJarLoader {
                 Files.delete(singleZip);
                 try (var fs = java.nio.file.FileSystems.newFileSystem(
                         URI.create("jar:" + singleZip.toUri()), java.util.Map.of("create", "true"))) {
-                    Dex2jar.from(dexBytes).skipExceptions(true).to(fs.getPath("/"));
+                    // SKIP_EXCEPTION discards catch/finally, including monitor release.
+                    // Keep handlers so native failures cannot become leaked-monitor errors.
+                    Dex2jar.from(DexConstructorNormalizer.reader(dexBytes)).skipExceptions(false).to(fs.getPath("/"));
                 }
                 try (ZipFile translated = new ZipFile(singleZip.toFile())) {
                     copyZipEntries(translated, outZip, written, false);
@@ -300,15 +325,30 @@ final class ExternalJarLoader {
                 if (portableDex != null) break;
             }
 
+            // Inner assets belong to the restored code. Keep them ahead of outer
+            // wrapper assets; ZIP entry names retain their case on Windows.
+            if (portable != null) for (var resource : portable.resources().entrySet()) {
+                if (!written.add(resource.getKey())) continue;
+                outZip.putNextEntry(new ZipEntry(resource.getKey()));
+                outZip.write(resource.getValue());
+                outZip.closeEntry();
+            }
             // Copy original non-dex, non-signature resources (assets, properties, etc.)
             copyZipEntries(sourceZip, outZip, written, true);
+            if (wrapperResources != null) try (var wrapper = new ZipFile(wrapperResources)) {
+                copyZipEntries(wrapper, outZip, written, true);
+            }
             complete = true;
         } finally {
             for (Path zip : tempZips) Files.deleteIfExists(zip);
             if (!complete) Files.deleteIfExists(tmpOut.toPath());
         }
-        try { Files.move(tmpOut.toPath(), converted.toPath()); }
-        catch (java.nio.file.FileAlreadyExistsException completedByAnotherProcess) { Files.deleteIfExists(tmpOut.toPath()); }
+        try {
+            PortableNativeCryptoRewriter.rewrite(tmpOut);
+            JvmFrameRepair.repair(tmpOut);
+            try { Files.move(tmpOut.toPath(), converted.toPath()); }
+            catch (java.nio.file.FileAlreadyExistsException completedByAnotherProcess) { /* Reuse the completed cache. */ }
+        } finally { Files.deleteIfExists(tmpOut.toPath()); }
         return converted;
     }
 
@@ -420,6 +460,28 @@ final class ExternalJarLoader {
         }
     }
 
+    private static String conversionRuntimeId() {
+        try {
+            Path origin = Path.of(ExternalJarLoader.class.getProtectionDomain().getCodeSource().getLocation().toURI());
+            if (Files.isRegularFile(origin)) return sha256File(origin.toFile()).substring(0,16);
+            MessageDigest digest = MessageDigest.getInstance("SHA-256");
+            if (!Files.isDirectory(origin)) throw new IOException("Unknown engine code source");
+            try (var files = Files.walk(origin)) {
+                for (Path file : files.filter(p -> p.toString().endsWith(".class") && Files.isRegularFile(p) && !Files.isSymbolicLink(p)).sorted().toList()) {
+                    digest.update(origin.relativize(file).toString().replace('\\','/').getBytes(StandardCharsets.UTF_8));
+                    try (var input = Files.newInputStream(file)) {
+                        byte[] buffer = new byte[16384]; int count;
+                        while ((count = input.read(buffer)) != -1) digest.update(buffer,0,count);
+                    }
+                }
+            }
+            return HexFormat.of().formatHex(digest.digest()).substring(0,16);
+        } catch (Exception unavailable) {
+            // An unidentified in-memory engine must not reuse another engine's inferred frames.
+            return "session-" + Long.toUnsignedString(System.nanoTime(),16);
+        }
+    }
+
     private record ParsedSpec(String url, String algorithm, String digest) { }
 
     private record LoadedJar(SpiderClassLoader classLoader, Set<String> spiderClasses) {
@@ -429,6 +491,8 @@ final class ExternalJarLoader {
             candidates.add("com.github.catvod.spider." + base);
             if (base.endsWith("CAT") && base.length() > 3)
                 candidates.add("com.github.catvod.spider." + base.substring(0, base.length() - 3));
+            if (base.endsWith("Amns") && base.length() > 4)
+                candidates.add("com.github.catvod.spider." + base.substring(0, base.length() - 4));
             if (base.endsWith("Guard") && base.length() > 5) {
                 candidates.add("com.github.catvod.spider." + base.substring(0, base.length() - 5));
             } else {
@@ -465,6 +529,8 @@ final class ExternalJarLoader {
             "fi.iki.elonen.",
             "org.apache.commons.",
             "org.bouncycastle.",
+            "org.sqlite.",
+            "org.slf4j.",
             "org.mozilla.universalchardet.",
             "com.google.zxing.",
             "tv.engine."
@@ -561,7 +627,14 @@ final class ExternalJarLoader {
         String searchContent(String keyword, boolean quick, String page) throws Exception {
             return withContextLoader(() -> {
                 Method withPage = findMethod("searchContent", String.class, boolean.class, String.class);
-                if (withPage != null && !withPage.getDeclaringClass().getSimpleName().equals("Spider")) {
+                Method withoutPage = findMethod("searchContent", String.class, boolean.class);
+                // Some site subclasses replace their parent's generic web search with a
+                // two-argument API implementation. Respect that concrete override rather
+                // than silently dispatching to the older inherited parser.
+                boolean concreteTwo = withPage != null && withoutPage != null &&
+                    withPage.getDeclaringClass() != withoutPage.getDeclaringClass() &&
+                    withPage.getDeclaringClass().isAssignableFrom(withoutPage.getDeclaringClass());
+                if (withPage != null && withPage.getDeclaringClass() != com.github.catvod.crawler.Spider.class && !concreteTwo) {
                     Object res = invokeMethod(withPage, keyword, quick, page);
                     return res == null ? "" : String.valueOf(res);
                 }

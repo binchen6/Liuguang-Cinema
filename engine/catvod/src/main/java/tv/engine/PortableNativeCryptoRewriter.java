@@ -1,0 +1,71 @@
+package tv.engine;
+
+import java.io.*;
+import java.nio.file.*;
+import java.security.MessageDigest;
+import java.util.*;
+import java.util.zip.*;
+import org.objectweb.asm.*;
+
+/** Substitutes only native methods whose supplied reference implementation is identified and verified. */
+final class PortableNativeCryptoRewriter {
+    private static final String OWNER = "com/github/catvod/spider/MyCrypto";
+    private static final Map<String,String> DESCRIPTORS=Map.of(
+            "extDe","(Ljava/lang/String;)[B","md5","([B)[B","sha1","([B)[B","sha256","([B)[B",
+            "hmacSha1","([B[B)[B","hmacSha256","([B[B)[B","MyXo","([B)[B","czlc","([B)[B");
+    private static final String REFERENCE_SHA256 = "e5e49ae06c57452eadcfc86fe67b38ad0536da68abaa658df5b44c8bb2abb5cf";
+
+    static boolean rewrite(File source) throws IOException {
+        byte[] replacement;
+        try (var archive = new ZipFile(source)) {
+            var library = archive.getEntry("assets/awenc-v8.so");
+            var type = archive.getEntry(OWNER + ".class");
+            if (library == null || type == null || library.getSize() > 8 * 1024 * 1024 || type.getSize() > 8 * 1024 * 1024) return false;
+            try (var input = archive.getInputStream(library)) {
+                String digest;
+                try { digest = HexFormat.of().formatHex(MessageDigest.getInstance("SHA-256").digest(input.readNBytes(8 * 1024 * 1024 + 1))); }
+                catch (java.security.NoSuchAlgorithmException impossible) { throw new IOException(impossible); }
+                if (!digest.equals(REFERENCE_SHA256)) return false;
+            }
+            byte[] original;
+            try (var input = archive.getInputStream(type)) { original = input.readNBytes(8 * 1024 * 1024 + 1); }
+            if (original.length > 8 * 1024 * 1024) throw new IOException("Native bridge class exceeds limit");
+            var reader = new ClassReader(original);
+            if (!reader.getClassName().equals(OWNER)) return false;
+            var changed = new boolean[1];
+            var writer = new ClassWriter(0);
+            reader.accept(new ClassVisitor(Opcodes.ASM9, writer) {
+                @Override public MethodVisitor visitMethod(int access, String name, String descriptor, String signature, String[] exceptions) {
+                    if (!descriptor.equals(DESCRIPTORS.get(name)) ||
+                            (access & (Opcodes.ACC_STATIC | Opcodes.ACC_NATIVE)) != (Opcodes.ACC_STATIC | Opcodes.ACC_NATIVE))
+                        return super.visitMethod(access, name, descriptor, signature, exceptions);
+                    changed[0] = true;
+                    var method = super.visitMethod(access & ~Opcodes.ACC_NATIVE, name, descriptor, signature, exceptions);
+                    method.visitCode();
+                    int arguments=Type.getArgumentTypes(descriptor).length;
+                    for(int index=0;index<arguments;index++)method.visitVarInsn(Opcodes.ALOAD,index);
+                    method.visitMethodInsn(Opcodes.INVOKESTATIC,"tv/engine/PortableNativeCrypto",name.equals("extDe")?"decodeAmnsExt":name,descriptor,false);
+                    method.visitInsn(Opcodes.ARETURN);
+                    method.visitMaxs(arguments,arguments); method.visitEnd();
+                    return null;
+                }
+            }, 0);
+            if (!changed[0]) return false;
+            replacement = writer.toByteArray();
+        } catch (RuntimeException malformed) { throw new IOException("Invalid native bridge metadata", malformed); }
+        Path temporary = Files.createTempFile(source.toPath().getParent(), "crypto-", ".jar");
+        try {
+            try (var input = new ZipFile(source); var output = new ZipOutputStream(Files.newOutputStream(temporary))) {
+                for (var entry : Collections.list(input.entries())) {
+                    if (entry.isDirectory()) continue;
+                    output.putNextEntry(new ZipEntry(entry.getName()));
+                    if (entry.getName().equals(OWNER + ".class")) output.write(replacement);
+                    else try (var stream = input.getInputStream(entry)) { stream.transferTo(output); }
+                    output.closeEntry();
+                }
+            }
+            Files.move(temporary, source.toPath(), StandardCopyOption.REPLACE_EXISTING);
+        } finally { Files.deleteIfExists(temporary); }
+        return true;
+    }
+}

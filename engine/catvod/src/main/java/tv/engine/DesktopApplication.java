@@ -33,5 +33,5 @@ public final class DesktopApplication extends Application {
     @Override public File getCacheDir() { File dir = new File(data, "cache"); dir.mkdirs(); return dir; }
     @Override public File getExternalFilesDir(String type) { return super.getExternalFilesDir(type); }
     @Override public Context getApplicationContext() { return this; }
-    @Override public Object getSystemService(String name) { return CLIPBOARD_SERVICE.equals(name) ? clipboard : null; }
+    @Override public Object getSystemService(String name) { return CLIPBOARD_SERVICE.equals(name) ? clipboard : super.getSystemService(name); }
 }

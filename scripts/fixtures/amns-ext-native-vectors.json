@@ -1,0 +1,188 @@
+{
+  "schemaVersion": 1,
+  "origin": "Chosen-input observations of the supplied ARM64 reference; memory-only JNI replay; no accounts or application identities substituted.",
+  "referenceLibrarySha256": "e5e49ae06c57452eadcfc86fe67b38ad0536da68abaa658df5b44c8bb2abb5cf",
+  "method": "MyCrypto.extDe(Ljava/lang/String;)[B",
+  "cases": [
+    {
+      "input": "b277",
+      "outputHex": null
+    },
+    {
+      "input": "b27700",
+      "outputHex": "b4"
+    },
+    {
+      "input": "b2770001",
+      "outputHex": "b41c"
+    },
+    {
+      "input": "b27700010203040506",
+      "outputHex": "b41c78bd1b4fab"
+    },
+    {
+      "input": "b277000102030405060708090a0b0c0d0e",
+      "outputHex": "b41c78bd1b4fabe84d87e02496d23f"
+    },
+    {
+      "input": "b277000102030405060708090a0b0c0d0e0f",
+      "outputHex": "b41c78bd1b4fabe84d87e02496d23f70"
+    },
+    {
+      "input": "b277000102030405060708090a0b0c0d0e0f10",
+      "outputHex": "b41c78bd1b4fabe84d87e02496d23f70d4"
+    },
+    {
+      "input": "b277000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e",
+      "outputHex": "b41c78bd1b4fabe84d87e02496d23f70d40f7eb70c4eadeb4d90f53690d532"
+    },
+    {
+      "input": "b277000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f",
+      "outputHex": "b41c78bd1b4fabe84d87e02496d23f70d40f7eb70c4eadeb4d90f53690d53276"
+    },
+    {
+      "input": "b277000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f20",
+      "outputHex": "b41c78bd1b4fabe84d87e02496d23f70d40f7eb70c4eadeb4d90f53690d53276c4"
+    },
+    {
+      "input": "b277000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f202122232425262728292a2b2c2d2e2f303132333435363738393a3b3c3d3e",
+      "outputHex": "b41c78bd1b4fabe84d87e02496d23f70d40f7eb70c4eadeb4d90f53690d53276c438559d3a7989c17ab3d711b6e20744e63b5c992a6e80cf68a2d31ba7e501"
+    },
+    {
+      "input": "b277000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f202122232425262728292a2b2c2d2e2f303132333435363738393a3b3c3d3e3f",
+      "outputHex": "b41c78bd1b4fabe84d87e02496d23f70d40f7eb70c4eadeb4d90f53690d53276c438559d3a7989c17ab3d711b6e20744e63b5c992a6e80cf68a2d31ba7e50147"
+    },
+    {
+      "input": "b277000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f202122232425262728292a2b2c2d2e2f303132333435363738393a3b3c3d3e3f40",
+      "outputHex": "b41c78bd1b4fabe84d87e02496d23f70d40f7eb70c4eadeb4d90f53690d53276c438559d3a7989c17ab3d711b6e20744e63b5c992a6e80cf68a2d31ba7e50147e0"
+    },
+    {
+      "input": "0000000102030405060708090a0b0c0d0e0f10",
+      "outputHex": "b41c78bd1b4fabe84d87e02496d23f70d4"
+    },
+    {
+      "input": "b200000102030405060708090a0b0c0d0e0f10",
+      "outputHex": "b41c78bd1b4fabe84d87e02496d23f70d4"
+    },
+    {
+      "input": "00ff000102030405060708090a0b0c0d0e0f10",
+      "outputHex": "b41c78bd1b4fabe84d87e02496d23f70d4"
+    },
+    {
+      "input": "ffff000102030405060708090a0b0c0d0e0f10",
+      "outputHex": "b41c78bd1b4fabe84d87e02496d23f70d4"
+    },
+    {
+      "input": "B277000102030405060708090A0B0C0D0E0F10",
+      "outputHex": "b41c78bd1b4fabe84d87e02496d23f70d4"
+    },
+    {
+      "input": "b2770",
+      "outputHex": null
+    },
+    {
+      "input": "b277xz",
+      "outputHex": "b4"
+    },
+    {
+      "input": "xyz",
+      "outputHex": null
+    },
+    {
+      "input": "",
+      "outputHex": null
+    },
+    {
+      "input": "00",
+      "outputHex": null
+    },
+    {
+      "input": "b277aX",
+      "outputHex": "b4"
+    },
+    {
+      "input": "b277Xa",
+      "outputHex": "b4"
+    },
+    {
+      "input": "b277-g",
+      "outputHex": "b4"
+    },
+    {
+      "input": "b277+1",
+      "outputHex": "b4"
+    },
+    {
+      "input": "b277 1",
+      "outputHex": "b4"
+    },
+    {
+      "input": "b277G1",
+      "outputHex": "b4"
+    },
+    {
+      "input": "b2771G",
+      "outputHex": "b4"
+    },
+    {
+      "input": "b2770f0",
+      "outputHex": null
+    },
+    {
+      "input": "b27701020",
+      "outputHex": null
+    },
+    {
+      "input": "b2770102030",
+      "outputHex": null
+    },
+    {
+      "input": "b27701xz03",
+      "outputHex": "cc1569"
+    },
+    {
+      "input": "b277xz0103",
+      "outputHex": "b41469"
+    },
+    {
+      "input": "b2770103xz",
+      "outputHex": "cc0d6a"
+    },
+    {
+      "input": "xyz!010203",
+      "outputHex": "cc0543"
+    },
+    {
+      "input": "b277 ab0103",
+      "outputHex": null
+    },
+    {
+      "input": "b277\u4e2d\u6587",
+      "outputHex": "b41469"
+    },
+    {
+      "input": "b277\u4e2d",
+      "outputHex": null
+    },
+    {
+      "input": "b277\u0000",
+      "outputHex": "b4"
+    },
+    {
+      "input": "b277\ud83d\ude00",
+      "outputHex": "b41469"
+    },
+    {
+      "input": "b277a\ud83d\ude00",
+      "outputHex": null
+    },
+    {
+      "input": "b277 102",
+      "outputHex": "b414"
+    },
+    {
+      "input": "b2770102\n",
+      "outputHex": null
+    }
+  ]
+}

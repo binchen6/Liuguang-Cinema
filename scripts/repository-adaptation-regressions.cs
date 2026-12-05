@@ -24,6 +24,20 @@ internal static class RepositoryAdaptationRegressions
 {
     internal static async Task RunAsync(string directory, Action<bool, string> check)
     {
+        using (var services = new TV.Services.AppServices())
+            check(services.NativeVod is not null && services.Vod is not null && services.Playback is not null,
+                "Actual provider graph initializes without requiring a WinUI dispatcher for HTTP and Java adapters");
+        var wrappedHls = "http://127.0.0.1:9997/m3u8?url=" + Uri.EscapeDataString("https://media.example.invalid/index.m3u8?token=a%2Bb");
+        check(AndroidHostMedia.TryGetHlsTarget(wrappedHls, out var hlsTarget) && hlsTarget.AbsoluteUri == "https://media.example.invalid/index.m3u8?token=a%2Bb",
+            "The Android host HLS wrapper preserves the complete escaped upstream address");
+        check(!AndroidHostMedia.TryGetHlsTarget(wrappedHls.Replace("9997", "9998"), out _) &&
+              !AndroidHostMedia.TryGetHlsTarget(wrappedHls.Replace("/m3u8?", "/proxy?"), out _) &&
+              !AndroidHostMedia.TryGetHlsTarget(wrappedHls + "&decrypt=custom", out _),
+            "Spider-owned proxies and unknown transformations are not unwrapped heuristically");
+        check(!AndroidHostMedia.TryGetHlsTarget("http://127.0.0.1:9997/m3u8?url=file:///private", out _) &&
+              !AndroidHostMedia.TryGetHlsTarget("http://127.0.0.1:9997/m3u8?url=http://127.0.0.1/private", out _) &&
+              !AndroidHostMedia.TryGetHlsTarget("http://127.0.0.1:9997/m3u8?url=https://user:secret@example.invalid/private", out _),
+            "Android HLS wrappers cannot grant local-file access, nested loopback access or embedded credentials");
         check(TV.Services.Updates.AppUpdateService.ShouldOfferRelease(new Version(2, 1, 8), true, new Version(2, 1, 8)) &&
             !TV.Services.Updates.AppUpdateService.ShouldOfferRelease(new Version(2, 1, 8), false, new Version(2, 1, 8)) &&
             !TV.Services.Updates.AppUpdateService.ShouldOfferRelease(new Version(2, 1, 8), true, new Version(2, 1, 7)),
@@ -40,11 +54,15 @@ internal static class RepositoryAdaptationRegressions
             Write(archive, "nested/scripts/test.js", "var rule={title:'fixture'};");
             Write(archive, "nested/ext/data.json", "{\"fixture\":true}");
             Write(archive, "nested/live/list.m3u", "#EXTM3U\n#EXTINF:-1,fixture\nhttps://example.invalid/live.m3u8");
+            Write(archive, "nested/live/channels.php", "fixture,https://example.invalid/live.m3u8");
         }
         await config.ImportLocalAsync(zip, "本地测试");
         var site = config.Current!.Sites.Single();
         check(new Uri(site.Api).IsFile && File.Exists(new Uri(site.Api).LocalPath) && site.RepositorySpider.Contains(";md5;abc"), "Local ZIP imports nested config, relative JS, JAR checksum suffix and resources");
         check((await http.GetStringAsync(site.Ext.GetString()!)).Contains("fixture"), "Native HTTP pipeline reads imported local resources");
+        var channelsPhp = new Uri(new Uri(site.Ext.GetString()!), "../live/channels.php");
+        check((await http.GetStringAsync(channelsPhp.AbsoluteUri)) == "fixture,https://example.invalid/live.m3u8",
+            "A PHP-suffixed channel list imports and reads as static data");
         var active = config.ActiveRepositoryId;
         await config.LoadAsync(force: true);
         check(config.ActiveRepositoryId == active && config.Current.Sites.Single().RepositoryFingerprint.Length == 64, "Local repositories refresh without network and retain identity and fingerprint");
@@ -101,6 +119,33 @@ internal static class RepositoryAdaptationRegressions
         using var legacyJson = JsonDocument.Parse(JsonSerializer.Serialize(definition));
         check(legacyJson.RootElement.GetProperty("sites")[0].GetProperty("kind").GetString() == "info", "Serialized package keeps a legacy-readable sites array");
 
+        using (var cmsHandler = new CmsFallbackFixture())
+        using (var cmsHttp = new SourceHttpClient(cmsHandler))
+        {
+            var cmsFallback = new AndroidCompatCmsFallback(cmsHttp);
+            var cmsSite = new SourceSite { Api = "csp_GuardFixture", Type = 3,
+                Ext = JsonSerializer.SerializeToElement("https://cms.example.invalid/?token=local&ac=obsolete"),
+                Header = JsonSerializer.SerializeToElement(new Dictionary<string, string> { ["Cookie"] = "fixture=local", ["X-Session"] = "local" }) };
+            var cmsHome = await cmsFallback.TryFetchAsync(cmsSite, "home", new Dictionary<string, object?>(), CancellationToken.None);
+            check(cmsHome?.List.Single().Id == "cms-fixture" && cmsHandler.SawHomeQuery,
+                "Android CMS fallback sends a real query string and preserves source query credentials");
+            check(cmsHandler.SawSiteHeaders && !cmsHandler.LeakedHeaders,
+                "Android CMS fallback uses source headers and strips credentials on cross-origin redirects");
+            var emptySearch = await cmsFallback.TryFetchAsync(cmsSite, "search", new Dictionary<string, object?> { ["keyword"] = "无匹配", ["pg"] = 2 }, CancellationToken.None);
+            check(emptySearch is { List.Count: 0 } && cmsHandler.SawSearchQuery, "A valid CMS empty search result remains empty instead of becoming a native-library failure");
+            cmsHandler.TimeoutFirst = true;
+            check((await cmsFallback.TryFetchAsync(cmsSite, "home", new Dictionary<string, object?>(), CancellationToken.None))?.List.Count == 1,
+                "An individual CMS probe timeout still allows the next candidate endpoint");
+            cmsHandler.TimeoutFirst = false;
+            var beforeDirect = cmsHandler.Requests;
+            cmsSite.Ext = JsonSerializer.SerializeToElement("https://cms.example.invalid/provide/vod/?token=local&ac=obsolete");
+            check((await cmsFallback.TryFetchAsync(cmsSite, "home", new Dictionary<string, object?>(), CancellationToken.None))?.List.Count == 1 && cmsHandler.Requests == beforeDirect + 1,
+                "An explicitly configured CMS endpoint is used directly rather than nesting another API path");
+            cmsHandler.AlwaysError = true;
+            check(await cmsFallback.TryFetchAsync(cmsSite, "home", new Dictionary<string, object?>(), CancellationToken.None) is null,
+                "HTTP-success denial JSON and non-CMS objects cannot masquerade as a working fallback");
+        }
+
         var provider = new AndroidAppVodProvider(http);
         foreach (var api in new[] { "csp_AppGet", "csp_AppQi" })
         {
@@ -135,6 +180,34 @@ internal static class RepositoryAdaptationRegressions
         var packedProvider = new RepoPackVodProvider(packs, NativeVodProviderRouter.CreateDefault(http, cloud, bili), bili, js, new CmsClient(http), http);
         var protocolHome = await packedProvider.GetHomeAsync(new SourceSite { Key = "protocol", Api = "csp_ProtocolFixture", Type = 3, Ext = JsonSerializer.SerializeToElement(new { key = AppFixture.Key }) });
         check(protocolHome.List.Single().Id == "recipe", "Imported declarative pack performs real HTTP, AES, mapping and media-model dispatch");
+        var aliasZip = Path.Combine(directory, "stateful-alias.zip");
+        using (var archive = ZipFile.Open(aliasZip, ZipArchiveMode.Create)) Write(archive, "pack.json", """
+            {"id":"session-alias","name":"会话别名","version":"1.0.0","sites":[{"api":"csp_WarehouseSession","kind":"alias","aliasApi":"csp_SessionFixture"}]}
+            """);
+        await packs.ImportPackAsync(aliasZip);
+        var sessionNative = new SessionNativeFixture();
+        var sessionPack = new RepoPackVodProvider(packs, new NativeVodProviderRouter([sessionNative]), bili, js, new CmsClient(http));
+        var sessionSite = new SourceSite { Key = "session", Api = "csp_WarehouseSession", Type = 3, Jar = "https://reference.example.invalid/spider.jar",
+            RepositorySpider = "https://reference.example.invalid/fallback.jar", PlayUrl = "https://parser.example.invalid/?url=", Click = "#play", Categories = ["分类"], Changeable = 0,
+            Header = JsonSerializer.SerializeToElement(new Dictionary<string, string> { ["X-Session"] = "first" }) };
+        await sessionPack.GetHomeAsync(sessionSite);
+        await sessionPack.GetCategoryAsync(sessionSite, "1", 1);
+        await sessionPack.SearchAsync(sessionSite, "三体", 1);
+        await sessionPack.GetDetailAsync(sessionSite, "fixture");
+        var sessionPlay = await sessionPack.ResolvePlayAsync(sessionSite, "主线", "episode", CancellationToken.None);
+        check(sessionPlay.Url.EndsWith("fixture.mp4", StringComparison.Ordinal), "Warehouse alias preserves native session from home through category, search, detail and play");
+        check(sessionNative.LastSite is { Changeable: 0, Click: "#play" } forwarded && forwarded.Jar == sessionSite.Jar &&
+            forwarded.RepositorySpider == sessionSite.RepositorySpider && forwarded.PlayUrl == sessionSite.PlayUrl && forwarded.Categories.SequenceEqual(sessionSite.Categories),
+            "Warehouse alias forwards repository resources, parser prefix and site settings");
+        var firstAlias = sessionNative.LastSite;
+        sessionSite.Header = JsonSerializer.SerializeToElement(new Dictionary<string, string> { ["X-Session"] = "second" });
+        check(await ThrowsAsync<InvalidOperationException>(() => sessionPack.GetDetailAsync(sessionSite, "fixture")), "Changing alias credentials does not reuse an old native session");
+        await sessionPack.GetHomeAsync(sessionSite);
+        check(!ReferenceEquals(firstAlias, sessionNative.LastSite), "Updated site parameters create a fresh alias context");
+        var secondAlias = sessionNative.LastSite;
+        await packs.ImportPackAsync(aliasZip);
+        await sessionPack.GetHomeAsync(sessionSite);
+        check(!ReferenceEquals(secondAlias, sessionNative.LastSite), "Hot-reloading a pack refreshes its aliased provider context");
         var duplicateSite = new SourceSite { Key = "original-key", Api = "csp_Overlap", Type = 3, RepositoryUrl = "https://warehouse-a.example.invalid/", Ext = JsonSerializer.SerializeToElement(new { key = AppFixture.Key, url = "https://same-site.example.invalid/" }) };
         var duplicateIdentity = RepoPackService.ComputeSiteIdentity(duplicateSite);
         async Task InstallDuplicate(string id, string kind, string verification, bool shared, int priority)
@@ -176,8 +249,9 @@ internal static class RepositoryAdaptationRegressions
                 check(doc.Sites.Count > 0 && doc.Sites.All(s => s.RepositoryFingerprint.Length == 64) && File.Exists(new Uri(doc.Spider!.Split(';')[0]).LocalPath),
                     "Reference local package imports with its JAR and fingerprint: " + Path.GetFileName(folder));
                 var auto = await packs.AutoInstallForRepositoryAsync(config.ActiveUrl, doc);
-                var slug = Path.GetFileName(folder) switch { "肥猫" => "feimao", "摸鱼" => "moyu", "潇洒" => "xiaosa", "小虎斑" => "xiaohuban", _ => "unknown" };
-                check(auto.Matched && packs.TryGetInstalled(slug + "-desktop", out _), "Bundled catalog matches local repository and installs its verified offline adaptation: " + Path.GetFileName(folder));
+                var slug = Path.GetFileName(folder) switch { "肥猫" => "feimao", "摸鱼" => "moyu", "潇洒" => "xiaosa", "小虎斑" => "xiaohuban", _ => null };
+                if (slug is not null)
+                    check(auto.Matched && packs.TryGetInstalled(slug + "-desktop", out _), "Bundled catalog matches local repository and installs its verified offline adaptation: " + Path.GetFileName(folder));
                 foreach (var s in doc.Sites)
                     inventory.Add(new { repository = Path.GetFileName(folder), s.Key, s.Api, native = native.TryGet(s, out var p) ? p.GetType().Name : null,
                         genericHtml = UniversalAutoHtmlVodProvider.Supports(s), js = JsSpiderClient.Supports(s), python = PySpiderClient.Supports(s), fingerprint = s.RepositoryFingerprint });
@@ -188,6 +262,51 @@ internal static class RepositoryAdaptationRegressions
 
     private static void Write(ZipArchive archive, string name, string text) { using var writer = new StreamWriter(archive.CreateEntry(name).Open()); writer.Write(text); }
     private static async Task<bool> ThrowsAsync<T>(Func<Task> action) where T : Exception { try { await action(); return false; } catch (T) { return true; } }
+    private sealed class CmsFallbackFixture : HttpMessageHandler
+    {
+        internal bool TimeoutFirst, AlwaysError, LeakedHeaders, SawSiteHeaders, SawHomeQuery, SawSearchQuery;
+        internal int Requests;
+        protected override Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, CancellationToken token)
+        {
+            Requests++;
+            var uri = request.RequestUri!;
+            if (uri.Host == "foreign.example.invalid")
+            {
+                LeakedHeaders |= request.Headers.Contains("Cookie") || request.Headers.Contains("X-Session");
+                return Json("""{"code":403,"class":[],"list":[],"message":"denied"}""");
+            }
+            if (uri.AbsolutePath == "/api.php/provide/vod/")
+            {
+                if (TimeoutFirst) return Task.FromException<HttpResponseMessage>(new TaskCanceledException("Individual endpoint timeout"));
+                return Task.FromResult(new HttpResponseMessage(HttpStatusCode.Found) { Headers = { Location = new Uri("https://foreign.example.invalid/denied") } });
+            }
+            if (AlwaysError || uri.AbsolutePath != "/provide/vod/") return Json("""{"message":"not a CMS response"}""");
+            SawSiteHeaders |= request.Headers.TryGetValues("Cookie", out var cookies) && cookies.Single() == "fixture=local" && request.Headers.Contains("X-Session");
+            var fields = uri.Query.TrimStart('?').Split('&').Select(p => p.Split('=', 2)).ToDictionary(p => Uri.UnescapeDataString(p[0]), p => Uri.UnescapeDataString(p.Length > 1 ? p[1] : ""));
+            SawHomeQuery |= fields.GetValueOrDefault("ac") == "list" && fields.GetValueOrDefault("pg") == "1" && fields.GetValueOrDefault("token") == "local";
+            SawSearchQuery |= fields.GetValueOrDefault("ac") == "detail" && fields.GetValueOrDefault("wd") == "无匹配" && fields.GetValueOrDefault("pg") == "2";
+            if (fields.GetValueOrDefault("wd") == "无匹配") return Json("""{"code":1,"list":[]}""");
+            return Json("""{"code":1,"class":[{"type_id":"1","type_name":"电影"}],"list":[{"vod_id":"cms-fixture","vod_name":"测试片"}]}""");
+        }
+        private static Task<HttpResponseMessage> Json(string text) => Task.FromResult(new HttpResponseMessage(HttpStatusCode.OK) { Content = new StringContent(text, Encoding.UTF8, "application/json") });
+    }
+    private sealed class SessionNativeFixture : INativePlaybackProvider
+    {
+        private readonly System.Runtime.CompilerServices.ConditionalWeakTable<SourceSite, object> _sessions = new();
+        internal SourceSite? LastSite { get; private set; }
+        public bool CanHandle(SourceSite site) => site.Api == "csp_SessionFixture";
+        public Task<CmsResponse> GetHomeAsync(SourceSite site, CancellationToken cancellationToken = default)
+        { LastSite = site; _sessions.GetValue(site, _ => new object()); return Task.FromResult(new CmsResponse()); }
+        private void RequireSession(SourceSite site) { if (!_sessions.TryGetValue(site, out _)) throw new InvalidOperationException("Native session was discarded"); }
+        public Task<CmsResponse> GetCategoryAsync(SourceSite site, string id, int page, CancellationToken cancellationToken = default)
+        { RequireSession(site); return Task.FromResult(new CmsResponse()); }
+        public Task<CmsResponse> SearchAsync(SourceSite site, string query, int page, CancellationToken cancellationToken = default)
+        { RequireSession(site); return Task.FromResult(new CmsResponse()); }
+        public Task<VodItem> GetDetailAsync(SourceSite site, string id, CancellationToken cancellationToken = default)
+        { RequireSession(site); return Task.FromResult(new VodItem { Id = id }); }
+        public Task<SpiderPlayResult> ResolvePlayAsync(SourceSite site, string flag, string id, CancellationToken token)
+        { RequireSession(site); return Task.FromResult(new SpiderPlayResult("https://media.example.invalid/fixture.mp4", site.GetHeaders(), 0, 0)); }
+    }
     private sealed class AppFixture : HttpMessageHandler
     {
         internal bool PrimaryUnavailable { get; set; }

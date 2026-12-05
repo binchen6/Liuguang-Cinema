@@ -90,7 +90,7 @@ public sealed class AppServices : IDisposable
         _cloudLogin = new Lazy<CloudLoginCoordinator>(() => new CloudLoginCoordinator(_cloud.Value, _uiDispatcher ?? DispatcherQueue.GetForCurrentThread()));
         _sniffer = new Lazy<SniffService>(() =>
         {
-            var svc = new SniffService(_uiDispatcher ?? DispatcherQueue.GetForCurrentThread());
+            var svc = new SniffService(_uiDispatcher ?? TryGetCurrentDispatcher());
             if (_snifferHost is { } host) svc.Attach(host);
             return svc;
         });

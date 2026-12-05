@@ -11,6 +11,14 @@ public class Context {
 
     public Context getApplicationContext() { return this; }
     public String getPackageName() { return "tv.desktop"; }
+    public android.content.pm.ApplicationInfo getApplicationInfo() {
+        var info = new android.content.pm.ApplicationInfo();
+        info.packageName = getPackageName();
+        info.name = getClass().getName();
+        info.targetSdkVersion = android.os.Build.VERSION.SDK_INT;
+        info.dataDir = getFilesDir().getAbsolutePath();
+        return info;
+    }
     public File getFilesDir() {
         String configured = System.getProperty("tv.spider.dataDir");
         if (configured == null || configured.isBlank()) configured = System.getenv("TV_SPIDER_DATA_DIR");
@@ -37,6 +45,9 @@ public class Context {
         dir.mkdirs();
         return new File(dir, name);
     }
+    public android.database.sqlite.SQLiteDatabase openOrCreateDatabase(String name,int mode,android.database.sqlite.SQLiteDatabase.CursorFactory factory) {
+        return android.database.sqlite.SQLiteDatabase.openOrCreateDatabase(getDatabasePath(name),factory);
+    }
     public SharedPreferences getSharedPreferences(String name, int mode) { return null; }
     public Object getSystemService(String name) {
         if (WINDOW_SERVICE.equals(name)) return (android.view.WindowManager) android.view.Display::new;
@@ -46,6 +57,6 @@ public class Context {
     public android.content.res.Resources getResources() { return new android.content.res.Resources(); }
     public android.content.res.AssetManager getAssets() { return new android.content.res.AssetManager(); }
     public android.content.pm.PackageManager getPackageManager() { return new android.content.pm.PackageManager(); }
-    public ContentResolver getContentResolver() { return new ContentResolver(); }
+    public ContentResolver getContentResolver() { return new ContentResolver(this); }
     public int checkSelfPermission(String permission) { return android.content.pm.PackageManager.PERMISSION_GRANTED; }
 }

@@ -20,6 +20,9 @@
     <dependency><groupId>org.json</groupId><artifactId>json</artifactId><version>20260719</version></dependency>
     <dependency><groupId>de.femtopedia.dex2jar</groupId><artifactId>dex-translator</artifactId><version>2.4.37</version></dependency>
     <dependency><groupId>org.bouncycastle</groupId><artifactId>bcprov-jdk18on</artifactId><version>1.87</version></dependency>
+    <dependency><groupId>org.xerial</groupId><artifactId>sqlite-jdbc</artifactId><version>3.54.1.0</version><classifier>without-natives</classifier></dependency>
+    <dependency><groupId>org.xerial</groupId><artifactId>sqlite-jdbc</artifactId><version>3.54.1.0</version><classifier>natives-windows</classifier></dependency>
+    <dependency><groupId>org.slf4j</groupId><artifactId>slf4j-jdk14</artifactId><version>1.7.36</version></dependency>
    </dependencies>
   <build>
     <plugins>
@@ -30,6 +33,7 @@
             <fileset dir="${project.basedir}/../../third_party/v2024/CatVodSpider-6a43253/app/src/main/java">
               <include name="com/github/catvod/bean/**/*.java"/><include name="com/github/catvod/crawler/**/*.java"/>
               <include name="com/github/catvod/net/**/*.java"/><include name="com/github/catvod/spider/**/*.java"/>
+              <exclude name="com/github/catvod/crawler/Spider.java"/>
               <include name="com/github/catvod/utils/**/*.java"/><include name="com/github/catvod/api/AliYun.java"/>
               <exclude name="**/JSDemo.java"/><exclude name="**/WebDAV.java"/><exclude name="**/Market.java"/>
               <exclude name="**/Notice.java"/><exclude name="**/Proxy.java"/><exclude name="**/FileProvider.java"/><exclude name="**/bean/webdav/**/*.java"/>
@@ -84,7 +88,8 @@
               </filter>
             </filters>
             <transformers>
-              <transformer implementation="org.apache.maven.plugins.shade.resource.ManifestResourceTransformer"><manifestEntries><Main-Class>tv.engine.Bridge</Main-Class></manifestEntries></transformer>
+              <transformer implementation="org.apache.maven.plugins.shade.resource.ServicesResourceTransformer"/>
+              <transformer implementation="org.apache.maven.plugins.shade.resource.ManifestResourceTransformer"><manifestEntries><Main-Class>tv.engine.Bridge</Main-Class><TV-Bridge-Preparation>1</TV-Bridge-Preparation></manifestEntries></transformer>
             </transformers>
           </configuration>
         </execution></executions>

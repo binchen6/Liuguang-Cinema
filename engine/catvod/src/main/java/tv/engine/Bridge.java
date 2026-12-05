@@ -42,17 +42,28 @@ public final class Bridge {
             return thread;
         });
         BufferedReader input = new BufferedReader(new InputStreamReader(new java.io.FileInputStream(FileDescriptor.in), StandardCharsets.UTF_8));
-        String line;
-        while ((line = input.readLine()) != null) {
-            try {
-                JsonObject request = JsonParser.parseString(line).getAsJsonObject();
-                workers.submit(() -> handle(app, jarLoader, request, ipc));
-            } catch (Throwable error) {
-                writeError(ipc, "", error);
+        int exitCode=0;
+        try {
+            String line;
+            while ((line = input.readLine()) != null) {
+                try {
+                    JsonObject request = JsonParser.parseString(line).getAsJsonObject();
+                    workers.submit(() -> handle(app, jarLoader, request, ipc));
+                } catch (Throwable error) {
+                    writeError(ipc, "", error);
+                }
             }
+        } catch(java.io.IOException error) {
+            exitCode=1;System.err.println("[Bridge] IPC input closed with "+error.getClass().getSimpleName());
+        } finally {
+            // This JVM is owned by the IPC connection. Source SDKs may create their
+            // own non-daemon pools, which must not keep orphaned proxy ports alive.
+            workers.shutdown();
+            try{if(!workers.awaitTermination(1,TimeUnit.MINUTES)){workers.shutdownNow();exitCode=1;}}
+            catch(InterruptedException interrupted){workers.shutdownNow();Thread.currentThread().interrupt();exitCode=1;}
+            ipc.flush();
+            System.exit(exitCode);
         }
-        workers.shutdown();
-        workers.awaitTermination(1, TimeUnit.MINUTES);
     }
 
     private static void handle(DesktopApplication app, ExternalJarLoader jarLoader, JsonObject request, PrintWriter ipc) {
@@ -67,13 +78,13 @@ public final class Bridge {
             Object spider = SPIDERS.computeIfAbsent(spiderKey, key -> create(jarLoader, api, ext, jar, externalBlocked));
             String raw;
             try {
-                raw = invokeSpider(app, spider, ext, request);
+                raw = invokeSpider(app, spider, ext, request, ipc);
             } catch (Throwable ex) {
                 if (spider instanceof ExternalJarLoader.ReflectiveSpider && isNativeLibraryFailure(ex)) {
                     Spider builtinFallback = tryCreateBuiltin(api, ext);
                     if (builtinFallback != null) {
                         SPIDERS.put(spiderKey, builtinFallback);
-                        raw = invokeSpider(app, builtinFallback, ext, request);
+                        raw = invokeSpider(app, builtinFallback, ext, request, ipc);
                     } else {
                         throw new NativeLibraryRequired(ex);
                     }
@@ -96,7 +107,7 @@ public final class Bridge {
         }
     }
 
-    private static String invokeSpider(DesktopApplication app, Object spider, String ext, JsonObject request) throws Exception {
+    private static String invokeSpider(DesktopApplication app, Object spider, String ext, JsonObject request, PrintWriter ipc) throws Exception {
         synchronized (spider) {
             if (!Objects.equals(EXTENSIONS.get(spider), ext)) {
                 if (spider instanceof ExternalJarLoader.ReflectiveSpider external) {
@@ -105,6 +116,10 @@ public final class Bridge {
                     builtin.init(app, ext);
                 }
                 EXTENSIONS.put(spider, ext);
+            }
+            if(request.has("reportPreparation")&&request.get("reportPreparation").getAsBoolean()) {
+                var prepared=new JsonObject();prepared.addProperty("requestId",text(request,"requestId"));prepared.addProperty("event","prepared");
+                synchronized(ipc){ipc.println(prepared);ipc.flush();}
             }
             String action = request.get("action").getAsString();
             if (spider instanceof ExternalJarLoader.ReflectiveSpider external) {
@@ -163,15 +178,42 @@ public final class Bridge {
     }
 
     private static void writeError(PrintWriter ipc, String id, Throwable error) {
+        JsonObject response = errorResponse(id, error);
+        synchronized (ipc) {
+            ipc.println(response);
+            ipc.flush();
+        }
+    }
+
+    static JsonObject errorResponse(String id, Throwable error) {
         JsonObject response = new JsonObject();
         response.addProperty("requestId", id);
         response.addProperty("success", false);
         response.addProperty("errorCode", isNativeLibraryFailure(error) ? "android-native-library" :
                 error instanceof ExternalCodeDisabled ? "external-code-disabled" : "adapter-error");
-        synchronized (ipc) {
-            ipc.println(response);
-            ipc.flush();
+        Throwable cause = error;
+        java.util.Set<Throwable> seen = java.util.Collections.newSetFromMap(new java.util.IdentityHashMap<>());
+        for (int depth = 0; depth < 16 && cause.getCause() != null && seen.add(cause); depth++) cause = cause.getCause();
+        response.addProperty("errorType", cause.getClass().getSimpleName());
+        // A missing class name is useful for compatibility work. Arbitrary exception
+        // messages may contain source credentials, so never send them through IPC.
+        if (cause instanceof NoClassDefFoundError || cause instanceof ClassNotFoundException) {
+            String symbol = cause.getMessage();
+            if (symbol != null && symbol.matches("(?:android|androidx|dalvik|com|org|java|javax|kotlin|kotlinx|okio|okhttp3)[/.][A-Za-z0-9_$/.]{1,220}"))
+                response.addProperty("errorSymbol", symbol);
         }
+        if (cause instanceof NoSuchMethodError || cause instanceof NoSuchFieldError) {
+            String member = cause.getMessage();
+            if (member != null && member.length() <= 360) {
+                if (member.startsWith("'") && member.endsWith("'")) member = member.substring(1, member.length() - 1);
+                String name = "[A-Za-z_$][A-Za-z0-9_.$]*(?:\\[\\])*";
+                String owner = "(?:android|androidx|dalvik|com|org|java|javax|kotlin|kotlinx|okio|okhttp3)(?:\\.[A-Za-z_$][A-Za-z0-9_$]*)+";
+                String method = "(?:" + name + " )?" + owner + "\\.[A-Za-z_$<>][A-Za-z0-9_$<>]*\\((?:" + name + "(?:, ?" + name + ")*)?\\)";
+                String field = name + " " + owner + "\\.[A-Za-z_$][A-Za-z0-9_$]*";
+                if (member.matches(method) || member.matches(field)) response.addProperty("errorMember", member);
+            }
+        }
+        return response;
     }
 
     private static String homeBuiltin(Spider spider) throws Exception {

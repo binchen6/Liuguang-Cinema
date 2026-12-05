@@ -10,6 +10,15 @@ session_history/
 /engine/catvod/target/
 /installer/Output/
 /third_party/*
+!/third_party/SQLite-JDBC/
+/third_party/SQLite-JDBC/*
+!/third_party/SQLite-JDBC/LICENSE
+!/third_party/SQLite-JDBC/LICENSE.zentus
+!/third_party/SQLite-JDBC/SOURCE.md
+!/third_party/SLF4J/
+/third_party/SLF4J/*
+!/third_party/SLF4J/LICENSE.txt
+!/third_party/SLF4J/SOURCE.md
 .vs/
 *.bak
 *.db
@@ -21,3 +30,4 @@ session_history/
 *.Local.props
 *.local.props
 src/TV/Secrets.Local.props
+__pycache__/

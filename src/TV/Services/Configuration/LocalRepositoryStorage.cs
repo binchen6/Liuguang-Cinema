@@ -9,7 +9,9 @@ internal static class LocalRepositoryStorage
 {
     private const long MaxBytes = 256L * 1024 * 1024;
     private static readonly HashSet<string> Extensions = new(StringComparer.OrdinalIgnoreCase)
-        { ".json", ".txt", ".conf", ".js", ".py", ".jar", ".png", ".jpg", ".jpeg", ".webp", ".gif", ".m3u", ".m3u8", ".xml", ".md" };
+        { ".json", ".txt", ".conf", ".js", ".py", ".jar", ".png", ".jpg", ".jpeg", ".webp", ".gif", ".m3u", ".m3u8", ".xml", ".md", ".php" };
+    // A .php suffix is also used for downloaded plain-text channel lists.
+    // Imported resources are read as bytes; this storage never runs a PHP interpreter.
 
     internal static bool IsManagedFile(Uri uri)
     {

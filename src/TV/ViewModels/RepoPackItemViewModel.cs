@@ -26,7 +26,7 @@ public sealed record RepoPackItemViewModel(
         var siteText = entry.SiteCount > 0 ? $" · {entry.SiteCount} 项规则/说明" : string.Empty;
         var actionLabel = !isInstalled ? "下载" : (hasUpdate ? "更新" : "重新下载");
         return new RepoPackItemViewModel(
-            entry.Id,
+            installed?.Definition.Id ?? entry.Id,
             entry.Name,
             entry.Description,
             versionBadge,

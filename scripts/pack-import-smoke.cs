@@ -30,10 +30,12 @@ foreach (var zip in Directory.GetFiles(args[0], "*.zip").Order(StringComparer.Or
         var root = document.RootElement;
         if (root.TryGetProperty("extensions", out var extensions))
         {
-            foreach (var rule in extensions.GetProperty("sites").EnumerateArray().Where(r => r.TryGetProperty("api", out var api) && api.GetString() == "csp_HBAppQiCAT"))
+            foreach (var rule in extensions.GetProperty("sites").EnumerateArray().Where(r => r.TryGetProperty("api", out var api) &&
+                         api.GetString() is "csp_HBAppQiCAT" or "csp_HBgetappCAT" or "csp_BiliAmns" or "csp_DoubanAmns" or "csp_WoggAmns"))
             {
-                var site = new TV.Models.SourceSite { Key = rule.GetProperty("key").GetString()!, Api = "csp_HBAppQiCAT", Type = 3 };
-                typeof(TV.Models.SourceSite).GetProperty("RepositoryUrl", BindingFlags.Instance | BindingFlags.NonPublic)!.SetValue(site, "http://hb.小虎斑.site:25252/仅供测试/");
+                var site = new TV.Models.SourceSite { Key = rule.GetProperty("key").GetString()!, Api = rule.GetProperty("api").GetString()!, Type = 3 };
+                var origin = root.GetProperty("matchRepositoryUrls")[0].GetString()!;
+                typeof(TV.Models.SourceSite).GetProperty("RepositoryUrl", BindingFlags.Instance | BindingFlags.NonPublic)!.SetValue(site, origin);
                 if (!packs.TryFindRule(site, false, out _, out var selected) || selected.Kind != (supportsExtensions ? "alias" : "info"))
                     throw new InvalidDataException("Extension activation does not match client capabilities");
                 extensionChecks++;
@@ -42,5 +44,18 @@ foreach (var zip in Directory.GetFiles(args[0], "*.zip").Order(StringComparer.Or
     }
     count++;
 }
-await File.WriteAllTextAsync(Path.Combine(args[1], "pack-import-result.json"), JsonSerializer.Serialize(new { count, installed = packs.InstalledPacks.Count, supportsExtensions, extensionChecks, assembly = typeof(RepoPackService).Assembly.GetName().Version?.ToString() }));
-Console.WriteLine($"PASS imported {count} ZIP packs; {packs.InstalledPacks.Count} enabled; extension runtime={supportsExtensions}; activation checks={extensionChecks}");
+var fantaitangAddressChecks = 0;
+if (packs.TryGetInstalled("fantaitang", out var fantaitang))
+{
+    var first = fantaitang.Definition.Sites[0];
+    foreach (var address in new[] { "http://www.饭太硬.cc/tv", "http://www.饭太硬.net/tv" })
+    {
+        var site = new TV.Models.SourceSite { Key = first.Key ?? "", Api = first.Api ?? "", Type = 3 };
+        typeof(TV.Models.SourceSite).GetProperty("RepositoryUrl", BindingFlags.Instance | BindingFlags.NonPublic)!.SetValue(site, address);
+        if (!packs.TryFindRule(site, false, out var selected, out _) || selected.Definition.Id != "fantaitang")
+            throw new InvalidDataException("Fantaitang primary and backup addresses must select the existing pack identity");
+        fantaitangAddressChecks++;
+    }
+}
+await File.WriteAllTextAsync(Path.Combine(args[1], "pack-import-result.json"), JsonSerializer.Serialize(new { count, installed = packs.InstalledPacks.Count, supportsExtensions, extensionChecks, fantaitangAddressChecks, assembly = typeof(RepoPackService).Assembly.GetName().Version?.ToString() }));
+Console.WriteLine($"PASS imported {count} ZIP packs; {packs.InstalledPacks.Count} enabled; extension runtime={supportsExtensions}; activation checks={extensionChecks}; Fantaitang addresses={fantaitangAddressChecks}");

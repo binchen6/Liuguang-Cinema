@@ -137,6 +137,18 @@ public sealed class PlaybackResolver(AppServices services)
             request.Url = result.Url;
             if (MagnetPlayback.IsMagnet(request.Url)) return ResolveMagnet(request);
             contentType = HlsManifest.RecognizeResponse(request.Url, result.ContentType) ?? result.ContentType;
+            if (result.Parse == 0 && result.Jx == 0 && AndroidHostMedia.TryGetHlsTarget(request.Url, out var androidHls))
+            {
+                var payload = await services.Http.GetBytesAsync(androidHls.AbsoluteUri, request.Headers,
+                    maxBytes: 2 * 1024 * 1024, cancellationToken: token, scopeRedirectHeaders: true);
+                if (!HlsManifest.IsManifest(Encoding.UTF8.GetString(payload.Content)))
+                    throw new InvalidDataException("Android 本机代理未提供有效的 HLS 播放列表。");
+                var scopedHeaders = MediaRequestHeaders.ForTarget(request.Headers, androidHls, payload.FinalUri);
+                if (!ReferenceEquals(scopedHeaders, request.Headers))
+                    request.Headers = new(scopedHeaders, StringComparer.OrdinalIgnoreCase);
+                request.Url = payload.FinalUri.AbsoluteUri;
+                contentType = "application/vnd.apple.mpegurl";
+            }
             request.MusicLyrics = result.MusicLyrics ?? request.MusicLyrics;
             request.MusicCover = result.MusicCover ?? request.MusicCover;
             request.MusicTranslatedLyrics = result.MusicTranslatedLyrics ?? request.MusicTranslatedLyrics;
@@ -145,7 +157,7 @@ public sealed class PlaybackResolver(AppServices services)
             request.MusicAlbum = result.MusicAlbum ?? request.MusicAlbum;
             request.IsMusic |= result.BrowserAudioPlayback || result.AudioVariants.Count > 0 ||
                 AudioMedia.IsAudioType(contentType) || AudioMedia.IsAudio(request.Url);
-            useHttpProxy = result.UseHttpProxy;
+            useHttpProxy = result.UseHttpProxy || AndroidHostMedia.TryGetHlsTarget(result.Url, out _);
             unwrapPngHlsSegments = result.UnwrapPngHlsSegments;
             request.UnwrapPngHlsSegments = unwrapPngHlsSegments;
             request.SeekOnAudioTrackChange = result.SeekOnAudioTrackChange;

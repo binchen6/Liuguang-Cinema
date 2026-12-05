@@ -10,13 +10,14 @@ namespace TV.Services.Spider;
 
 public sealed class SpiderRuntime : IDisposable
 {
-    private sealed record PendingRequest(Process Process, TaskCompletionSource<JsonElement> Completion);
+    private sealed record PendingRequest(Process Process, TaskCompletionSource<JsonElement> Completion, TaskCompletionSource<bool> Prepared);
 
     private readonly object _sync = new();
     private readonly SemaphoreSlim _writeLock = new(1, 1);
     private readonly ConcurrentDictionary<long, PendingRequest> _pending = new();
     private readonly ExternalSpiderPolicy _externalCode;
     private Process? _process;
+    private bool _reportsPreparation;
     private long _requestId;
     private bool _disposed;
     private static string? _javaPath;
@@ -47,8 +48,10 @@ public sealed class SpiderRuntime : IDisposable
         var id = Interlocked.Increment(ref _requestId);
         request["requestId"] = id;
         var completion = new TaskCompletionSource<JsonElement>(TaskCreationOptions.RunContinuationsAsynchronously);
+        var prepared = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
         Process process;
-        process = await Task.Run(() =>
+        bool reportsPreparation;
+        (process, reportsPreparation) = await Task.Run(() =>
         {
             lock (_sync)
             {
@@ -56,15 +59,18 @@ public sealed class SpiderRuntime : IDisposable
                 cancellationToken.ThrowIfCancellationRequested();
                 EnsureStarted();
                 var started = _process!;
-                _pending[id] = new PendingRequest(started, completion);
-                return started;
+                _pending[id] = new PendingRequest(started, completion, prepared);
+                return (started, _reportsPreparation);
             }
         }, cancellationToken).ConfigureAwait(false);
 
         using var timeout = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
-        timeout.CancelAfter(TimeSpan.FromSeconds(Math.Clamp(site.Timeout, 5, 60)));
+        var requestTimeout = TimeSpan.FromSeconds(Math.Clamp(site.Timeout, 5, 60));
+        var phase = reportsPreparation ? "preparation" : "request";
+        timeout.CancelAfter(reportsPreparation ? TimeSpan.FromMinutes(2) : requestTimeout);
         try
         {
+            if (reportsPreparation) request["reportPreparation"] = true;
             var json = JsonSerializer.Serialize(request, JsonUtil.Options);
             await _writeLock.WaitAsync(timeout.Token).ConfigureAwait(false);
             try
@@ -73,7 +79,22 @@ public sealed class SpiderRuntime : IDisposable
                 await process.StandardInput.FlushAsync(timeout.Token).ConfigureAwait(false);
             }
             finally { _writeLock.Release(); }
+            if (reportsPreparation)
+            {
+                var ready = await Task.WhenAny(completion.Task, prepared.Task).WaitAsync(timeout.Token).ConfigureAwait(false);
+                if (ReferenceEquals(ready, prepared.Task))
+                {
+                    phase = "request";
+                    timeout.CancelAfter(requestTimeout);
+                }
+            }
             return await completion.Task.WaitAsync(timeout.Token).ConfigureAwait(false);
+        }
+        catch (OperationCanceledException error) when (!cancellationToken.IsCancellationRequested)
+        {
+            var failure = new TimeoutException(phase == "preparation" ? "片源准备超时，请重试。" : "站点响应超时，请稍后重试。", error);
+            failure.Data["adapterPhase"] = phase;
+            throw failure;
         }
         catch (Exception ex) when (ex is IOException or ObjectDisposedException)
         {
@@ -101,20 +122,40 @@ public sealed class SpiderRuntime : IDisposable
                     if (idElement.ValueKind == JsonValueKind.Number && idElement.TryGetInt64(out id)) { }
                     else if (idElement.ValueKind == JsonValueKind.String && long.TryParse(idElement.GetString(), out id)) { }
                     else continue;
-                    if (!_pending.TryGetValue(id, out var pending) || !ReferenceEquals(pending.Process, process) ||
-                        !_pending.TryRemove(id, out _)) continue;
+                    if (!_pending.TryGetValue(id, out var pending) || !ReferenceEquals(pending.Process, process)) continue;
+                    if (root.TryGetProperty("event", out var phaseEvent) && phaseEvent.ValueKind == JsonValueKind.String &&
+                        phaseEvent.GetString() == "prepared")
+                    {
+                        pending.Prepared.TrySetResult(true);
+                        continue;
+                    }
+                    if (!_pending.TryRemove(id, out _)) continue;
                     if (root.TryGetProperty("success", out var success) && success.ValueKind == JsonValueKind.True)
                         pending.Completion.TrySetResult(root.TryGetProperty("data", out var data) ? data.Clone() : default);
                     else
                     {
                         var kind = root.TryGetProperty("errorCode", out var code) ? code.GetString() : null;
-                        Diagnostics.Log($"Spider error (req {id}): {kind ?? "adapter-error"}");
-                        pending.Completion.TrySetException(kind switch
+                        var errorType = root.TryGetProperty("errorType", out var type) && type.ValueKind == JsonValueKind.String &&
+                            System.Text.RegularExpressions.Regex.IsMatch(type.GetString()!, "^[A-Za-z][A-Za-z0-9_$]{0,79}$", System.Text.RegularExpressions.RegexOptions.CultureInvariant)
+                            ? type.GetString() : null;
+                        var errorSymbol = root.TryGetProperty("errorSymbol", out var symbol) && symbol.ValueKind == JsonValueKind.String &&
+                            System.Text.RegularExpressions.Regex.IsMatch(symbol.GetString()!, "^(android|androidx|dalvik|com|org|java|javax|kotlin|kotlinx|okio|okhttp3)[/.][A-Za-z0-9_$/.]{1,220}$", System.Text.RegularExpressions.RegexOptions.CultureInvariant)
+                            ? symbol.GetString() : null;
+                        var errorMember = root.TryGetProperty("errorMember", out var member) && member.ValueKind == JsonValueKind.String && member.GetString() is { Length: <= 360 } memberText &&
+                            System.Text.RegularExpressions.Regex.IsMatch(memberText,
+                                @"^(?:[A-Za-z_$][A-Za-z0-9_.$\[\]]* )?(?:android|androidx|dalvik|com|org|java|javax|kotlin|kotlinx|okio|okhttp3)(?:\.[A-Za-z_$][A-Za-z0-9_$]*)+\.[A-Za-z_$<>][A-Za-z0-9_$<>]*(?:\((?:[A-Za-z_$][A-Za-z0-9_.$\[\]]*(?:, ?[A-Za-z_$][A-Za-z0-9_.$\[\]]*)*)?\))?$",
+                                System.Text.RegularExpressions.RegexOptions.CultureInvariant, TimeSpan.FromMilliseconds(100)) ? memberText : null;
+                        Diagnostics.Log($"Spider error (req {id}): {kind ?? "adapter-error"} {errorType} {errorSymbol} {errorMember}");
+                        Exception failure = kind switch
                         {
                             "android-native-library" => new NotSupportedException("此站点需要 Android 原生库。可使用站点提供的桌面接口或仓库适配包。"),
                             "external-code-disabled" => new NotSupportedException("此站点需要受信任的外部 Java 适配器。可在「设置 → 片源」查看外部适配器选项。"),
                             _ => new InvalidOperationException("站点适配器请求失败。")
-                        });
+                        };
+                        if (errorType is not null) failure.Data["adapterErrorType"] = errorType;
+                        if (errorSymbol is not null) failure.Data["adapterErrorSymbol"] = errorSymbol;
+                        if (errorMember is not null) failure.Data["adapterErrorMember"] = errorMember;
+                        pending.Completion.TrySetException(failure);
                     }
                 }
             }
@@ -139,6 +180,7 @@ public sealed class SpiderRuntime : IDisposable
         var executable = FindJava();
         if (JavaWindowsPaths.NeedsStaging(executable, jar))
             (executable, jar) = JavaWindowsPaths.Stage(executable, jar);
+        _reportsPreparation = ReportsPreparation(jar);
         var start = new ProcessStartInfo
         {
             FileName = executable,
@@ -172,6 +214,22 @@ public sealed class SpiderRuntime : IDisposable
     }
 
     private const int MinJavaMajor = 17;
+
+    private static bool ReportsPreparation(string jar)
+    {
+        try
+        {
+            using var archive = System.IO.Compression.ZipFile.OpenRead(jar);
+            var entry = archive.GetEntry("META-INF/MANIFEST.MF");
+            if (entry is null || entry.Length > 16 * 1024) return false;
+            using var reader = new StreamReader(entry.Open(), Encoding.UTF8);
+            while (reader.ReadLine() is { } line)
+                if (line.Equals("TV-Bridge-Preparation: 1", StringComparison.OrdinalIgnoreCase)) return true;
+        }
+        catch (IOException) { }
+        catch (InvalidDataException) { }
+        return false;
+    }
 
     private static string FindJava()
     {

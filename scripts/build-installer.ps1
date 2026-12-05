@@ -346,6 +346,8 @@ Copy-Item (Join-Path $root "third_party/VideoLAN/COPYING.LIB") (Join-Path $notic
 Copy-Item (Join-Path $root "installer/Languages/LICENSE-ChineseSimplified.txt") (Join-Path $notice "InnoSetup-ChineseSimplified-LICENSE.txt")
 Copy-Item (Join-Path $root "third_party/bizhangjie/CatVodSpider-main/LICENSE") (Join-Path $notice "CatVodSpider.txt")
 Copy-Item (Join-Path $root "third_party/VideoLAN") $notice -Recurse
+Copy-Item (Join-Path $root "third_party/SQLite-JDBC") $notice -Recurse
+Copy-Item (Join-Path $root "third_party/SLF4J") $notice -Recurse
 
 $assets = Get-Content (Join-Path $root "src/TV/obj/project.assets.json") -Raw | ConvertFrom-Json
 $packagePaths = @($assets.libraries.PSObject.Properties |

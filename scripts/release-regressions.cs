@@ -1824,6 +1824,54 @@ if (verifyBundled || args.Contains("--verify-python"))
         };
         await CheckThrows<NotSupportedException>(() => java.SendAsync(androidOnly, "home", []),
             "An external JAR is blocked before the bundled Java engine can download it");
+        var preparationFixturePath = Path.Combine(Directory.GetCurrentDirectory(), "scripts", "fixtures", "bridge-preparation.json");
+        using var preparationFixture = JsonDocument.Parse(File.ReadAllText(preparationFixturePath));
+        var preparationClass = Convert.FromBase64String(preparationFixture.RootElement.GetProperty("classBase64").GetString()!);
+        var preparationSource = File.ReadAllText(Path.Combine(Path.GetDirectoryName(preparationFixturePath)!, "PreparedSource.java")).Replace("\r\n", "\n");
+        Check(Convert.ToHexString(SHA256.HashData(preparationClass)).Equals(preparationFixture.RootElement.GetProperty("classSha256").GetString(), StringComparison.OrdinalIgnoreCase) &&
+              Convert.ToHexString(SHA256.HashData(Encoding.UTF8.GetBytes(preparationSource))).Equals(preparationFixture.RootElement.GetProperty("sourceSha256").GetString(), StringComparison.OrdinalIgnoreCase),
+            "The offline Java preparation fixture matches its source and bytecode identities");
+        var preparationJar = Path.Combine(args[0], "preparation-fixture.jar");
+        using (var archive = ZipFile.Open(preparationJar, ZipArchiveMode.Create))
+        using (var content = archive.CreateEntry(preparationFixture.RootElement.GetProperty("className").GetString()! + ".class").Open()) content.Write(preparationClass);
+        var delayedSite = new SourceSite { Key = "prepared-fixture", Api = "csp_PreparedSource", Type = 3,
+            Jar = new Uri(preparationJar).AbsoluteUri, Timeout = 5, Ext = JsonSerializer.SerializeToElement("prepare-delay") };
+        await customDb.SetSettingAsync(ExternalSpiderPolicy.SettingKey, "true");
+        try
+        {
+            using var overall = new CancellationTokenSource(TimeSpan.FromSeconds(20));
+            var coldStart = Stopwatch.StartNew();
+            var delayed = await java.SendAsync(delayedSite, "home", [], overall.Token);
+            Check(delayed.GetProperty("calls").GetInt32() == 1 && coldStart.ElapsedMilliseconds >= 5500,
+                "Cold Java initialization longer than the site timeout does not consume its response budget");
+            var warmStart = Stopwatch.StartNew();
+            var warm = await java.SendAsync(delayedSite, "home", [], overall.Token);
+            Check(warm.GetProperty("calls").GetInt32() == 2 && warmStart.Elapsed < TimeSpan.FromSeconds(5),
+                "Preparation events retain the real source session and never replace its final response");
+            var slowSite = new SourceSite { Key = "response-timeout", Api = delayedSite.Api, Type = 3, Jar = delayedSite.Jar,
+                Timeout = 5, Ext = JsonSerializer.SerializeToElement("slow-response") };
+            var responseTimedOut = false;
+            try { await java.SendAsync(slowSite, "home", []); }
+            catch (TimeoutException error) { responseTimedOut = Equals(error.Data["adapterPhase"], "request"); }
+            Check(responseTimedOut, "The site response timeout still applies after preparation completes");
+            var cancelledSite = new SourceSite { Key = "cancel-preparation", Api = delayedSite.Api, Type = 3, Jar = delayedSite.Jar,
+                Timeout = 5, Ext = JsonSerializer.SerializeToElement("prepare-delay") };
+            using var cancellation = new CancellationTokenSource(TimeSpan.FromMilliseconds(200));
+            await CheckThrows<OperationCanceledException>(() => java.SendAsync(cancelledSite, "home", [], cancellation.Token),
+                "A caller can cancel initialization without a timeout being fabricated");
+            var surviving = await java.SendAsync(delayedSite, "home", []);
+            Check(surviving.GetProperty("calls").GetInt32() == 3, "Cancelling one source's preparation leaves another live session usable");
+            var failedSite = new SourceSite { Key = "failed-preparation", Api = delayedSite.Api, Type = 3, Jar = delayedSite.Jar,
+                Timeout = 5, Ext = JsonSerializer.SerializeToElement("init-fails") };
+            await CheckThrows<InvalidOperationException>(() => java.SendAsync(failedSite, "home", []),
+                "Initialization errors arrive as their actual failure rather than waiting for a readiness event");
+        }
+        finally { await customDb.SetSettingAsync(ExternalSpiderPolicy.SettingKey, "false"); }
+        var reportsPreparation = typeof(SpiderRuntime).GetMethod("ReportsPreparation", BindingFlags.Static | BindingFlags.NonPublic)!;
+        var legacyJar = Path.Combine(args[0], "legacy-protocol-fixture.jar");
+        using (var archive = ZipFile.Open(legacyJar, ZipArchiveMode.Create))
+        using (var writer = new StreamWriter(archive.CreateEntry("META-INF/MANIFEST.MF").Open())) writer.Write("Manifest-Version: 1.0\r\nMain-Class: tv.engine.Bridge\r\n\r\n");
+        Check(!(bool)reportsPreparation.Invoke(null, [legacyJar])!, "An old engine without the protocol capability keeps legacy request timing");
     }
 }
 
@@ -1897,6 +1945,32 @@ Check(onlinePack.Origin == RepoPackInstallOrigin.Online && packSvc.GetAvailableO
     "Online installation retains catalog provenance and offers a newer pack version");
 packSvc.ReloadInstalledPacks();
 Check(packSvc.GetAvailableOnlineUpdates(newerPackCatalog).Count == 1, "Online pack upgrade eligibility survives reload");
+var renamedCatalog = new RepoPackManifest
+{
+    Packs = [new() { Id = "replacement", Version = "2.0.0" }],
+    Aliases = new() { ["demo"] = "replacement" }
+};
+var renamedInstalled = packSvc.FindInstalledForCatalog(renamedCatalog.Packs[0], renamedCatalog);
+Check(packSvc.GetAvailableOnlineUpdates(renamedCatalog).Count == 1 && renamedInstalled?.Definition.Id == "demo" &&
+    TV.ViewModels.RepoPackItemViewModel.FromManifest(renamedCatalog.Packs[0], renamedInstalled) is { ActionLabel: "更新", Id: "demo", Entry.Id: "replacement" },
+    "An online legacy identifier is recognized as an installed update after catalog deduplication");
+using (var family = new RepoPackService(packFixtureHttp, packDns, Path.Combine(args[0], "mixed-origin-pack-family"),
+    RepoPackService.DefaultManifestUrl, packFixtureHandler))
+{
+    await family.AutoInstallForRepositoryAsync("http://www.y456y.com", null);
+    var legacyDefinition = JsonSerializer.Deserialize<RepoPackDefinition>(File.ReadAllText(Path.Combine(packStage, "pack.json")))!;
+    legacyDefinition.Id = "legacy";
+    var legacyZip = Path.Combine(args[0], "legacy-local.zip");
+    using (var archive = ZipFile.Open(legacyZip, ZipArchiveMode.Create))
+    using (var writer = new StreamWriter(archive.CreateEntry("pack.json").Open())) writer.Write(JsonSerializer.Serialize(legacyDefinition));
+    await family.ImportPackAsync(legacyZip);
+    var familyCatalog = new RepoPackManifest { Packs = newerPackCatalog.Packs, Aliases = new() { ["legacy"] = "demo" } };
+    var familyInstalled = family.FindInstalledForCatalog(familyCatalog.Packs[0], familyCatalog);
+    Check(family.IsLocalImport(familyCatalog.Packs[0], familyCatalog) && familyInstalled?.Definition.Id == "legacy" &&
+        family.GetAvailableOnlineUpdates(familyCatalog).Count == 0 &&
+        !TV.ViewModels.RepoPackItemViewModel.FromManifest(familyCatalog.Packs[0], familyInstalled).CanDownload,
+        "A local legacy pack remains excluded from updates when an online canonical copy also exists");
+}
 var localCopyPath = Path.Combine(args[0], "local-copy.zip");
 File.WriteAllBytes(localCopyPath, demoZipBytes);
 using (var localCopy = new RepoPackService(packFixtureHttp, packDns, Path.Combine(args[0], "local-copy-packs"),

@@ -6,7 +6,6 @@ import fi.iki.elonen.NanoHTTPD;
 import java.io.ByteArrayInputStream;
 import java.io.IOException;
 import java.io.InputStream;
-import java.lang.reflect.Field;
 import java.lang.reflect.Method;
 import java.nio.charset.StandardCharsets;
 import java.security.SecureRandom;
@@ -27,9 +26,7 @@ public class Proxy extends Spider {
         }
         int port = getPort();
         try {
-            Field portField = proxyClass.getDeclaredField("port");
-            portField.setAccessible(true);
-            portField.setInt(null, port);
+            tv.engine.ExternalProxyPort.bind(proxyClass, port);
         } catch (Throwable ignored) { }
     }
 

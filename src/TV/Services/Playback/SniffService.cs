@@ -16,7 +16,7 @@ internal sealed record SniffedMedia(string Url, string ContentType, IReadOnlyDic
 public sealed partial class SniffService : IDisposable
 {
     private static readonly TimeSpan DefaultTimeout = TimeSpan.FromSeconds(22);
-    private readonly DispatcherQueue _dispatcher;
+    private readonly DispatcherQueue? _dispatcher;
     private readonly SemaphoreSlim _gate = new(1, 1);
     private Canvas? _host;
     private WebView2? _webView;
@@ -26,7 +26,7 @@ public sealed partial class SniffService : IDisposable
     private sealed record CachedMedia(string Page, string? UserAgent, Func<Uri, bool>? Filter,
         bool AudioOnly, SniffedMedia Media, DateTimeOffset ExpiresAt);
 
-    public SniffService(DispatcherQueue dispatcher) => _dispatcher = dispatcher;
+    public SniffService(DispatcherQueue? dispatcher) => _dispatcher = dispatcher;
 
     public void Dispose()
     {
@@ -337,7 +337,7 @@ public sealed partial class SniffService : IDisposable
     private Task<T> RunOnUi<T>(Func<CancellationToken, Task<T>> work, CancellationToken cancellationToken)
     {
         var completion = new TaskCompletionSource<T>(TaskCreationOptions.RunContinuationsAsynchronously);
-        if (!_dispatcher.TryEnqueue(async () =>
+        if (_dispatcher is null || !_dispatcher.TryEnqueue(async () =>
         {
             try { completion.TrySetResult(await work(cancellationToken)); }
             catch (Exception ex) { completion.TrySetException(ex); }

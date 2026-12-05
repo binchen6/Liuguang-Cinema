@@ -6,12 +6,17 @@ param(
     [string[]]$SiteKey,
     [string[]]$ImportUrl,
     [string]$LocalRepository,
+    [string]$RepositoryId,
+    [string]$RepositoryName,
+    [string[]]$RepoPack,
     [switch]$AllowExternal,
     [string]$SearchTerm,
     [ValidateRange(2, 60)][int]$RequestTimeoutSeconds = 15,
     [string]$LiveChannel,
     [string]$VodId,
-    [switch]$DecodeSample
+    [switch]$DecodeSample,
+    [switch]$AllLines,
+    [switch]$DecodeAllLines
 )
 
 $ErrorActionPreference = 'Stop'
@@ -26,7 +31,7 @@ $appCandidates = @($directories | Where-Object { Test-Path -LiteralPath (Join-Pa
 if ($appCandidates.Count -eq 0) { throw 'TV.dll not found under src/TV/bin/(x64/)Release/... Build TV.csproj first.' }
 $app = (Get-Item -LiteralPath $appCandidates[0]).FullName
 if ($Config -ne '-') { $Config = (Get-Item -LiteralPath $Config).FullName }
-$report = (New-Item -ItemType Directory -Path $OutputDirectory).FullName
+$report = (New-Item -ItemType Directory -Force -Path $OutputDirectory).FullName
 $sdk = & $dotnet --version
 if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 $ref = Get-ChildItem '.dotnet/packs/Microsoft.NETCore.App.Ref' -Directory |
@@ -47,17 +52,46 @@ try {
         $assembly, $Config, (Join-Path $report 'profile')) + $SiteKey
     foreach ($url in $ImportUrl) { $hostArguments += "--import=$url" }
     if ($LocalRepository) { $hostArguments += "--local=$((Get-Item -LiteralPath $LocalRepository).FullName)" }
+    foreach ($pack in $RepoPack) { $hostArguments += "--pack=$((Get-Item -LiteralPath $pack).FullName)" }
     if ($AllowExternal) { $hostArguments += '--allow-external' }
+    if ($RepositoryId) { $hostArguments += "--repository-id=$RepositoryId" }
+    if ($RepositoryName) { $hostArguments += "--repository-name=$RepositoryName" }
     if ($SearchTerm) { $hostArguments += "--search-term=$SearchTerm" }
     $hostArguments += "--request-timeout=$RequestTimeoutSeconds"
     if ($LiveChannel) { $hostArguments += "--live-channel=$LiveChannel" }
     if ($VodId) { $hostArguments += "--vod-id=$VodId" }
     if ($DecodeSample) { $hostArguments += '--decode-sample' }
+    if ($AllLines) { $hostArguments += '--all-lines' }
+    if ($DecodeAllLines) { $hostArguments += '--decode-all-lines' }
     $previousErrorActionPreference = $ErrorActionPreference
     $ErrorActionPreference = 'Continue'
+    $probeStartedAt = [DateTimeOffset]::UtcNow
     & $dotnet @hostArguments 1> (Join-Path $report 'probe.jsonl') 2> (Join-Path $report 'probe.stderr')
     $probeExitCode = $LASTEXITCODE
     $ErrorActionPreference = $previousErrorActionPreference
+    $engineJar = Join-Path $app 'runtime/catvod-engine.jar'
+    $validRecords = 0
+    $parseErrors = 0
+    foreach ($line in Get-Content -LiteralPath (Join-Path $report 'probe.jsonl')) {
+        if ([string]::IsNullOrWhiteSpace($line)) { continue }
+        try {
+            $record = $line | ConvertFrom-Json -ErrorAction Stop
+            $fields = @($record.PSObject.Properties.Name)
+            if (@('Key','Home','Category','Search','Detail','Play') | Where-Object { $_ -notin $fields }) { $parseErrors++ }
+            else { $validRecords++ }
+        }
+        catch { $parseErrors++ }
+    }
+    [ordered]@{
+        startedAtUtc = $probeStartedAt.ToString('o')
+        finishedAtUtc = [DateTimeOffset]::UtcNow.ToString('o')
+        exitCode = $probeExitCode
+        recordCount = $validRecords
+        parseErrors = $parseErrors
+        decodeMode = if ($DecodeSample -or $DecodeAllLines) { 'software/dummy' } else { 'none' }
+        appDirectory = $app
+        engineSha256 = if (Test-Path -LiteralPath $engineJar) { (Get-FileHash -LiteralPath $engineJar -Algorithm SHA256).Hash.ToLowerInvariant() } else { $null }
+    } | ConvertTo-Json | Set-Content -LiteralPath (Join-Path $report 'run-result.json') -Encoding utf8
     exit $probeExitCode
 }
 finally {

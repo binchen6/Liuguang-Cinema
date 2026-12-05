@@ -15,6 +15,8 @@
 | Jint & Acornima | C# 托管 JavaScript 沙盒（`drpy2 js:` / `CatVod-JS` 规则执行） | [sebastienros/jint](https://github.com/sebastienros/jint) 4.18.1（BSD-2-Clause）、Acornima 1.9.1（BSD-3-Clause） |
 | dex2jar (`dex-translator`) | Java 引擎将外部安卓 DEX 字节码实时转换为 JVM 类文件 | [dex2jar](https://github.com/pxb1988/dex2jar) 2.4.37，Apache-2.0 |
 | BouncyCastle (`bcprov-jdk18on`) | 外部安卓爬虫加密与签名兼容 | [Bouncy Castle](https://www.bouncycastle.org/) 1.87，MIT 兼容许可 |
+| Xerial SQLite JDBC | Android SQLite 宿主的真实 SQL、事务和磁盘持久化；随包包含 Java 驱动与 Windows 原生库 | [sqlite-jdbc 3.54.1.0](https://github.com/xerial/sqlite-jdbc/releases/tag/3.54.1.0)，SQLite 3.54.1，[Apache-2.0 / BSD-2-Clause](https://github.com/xerial/sqlite-jdbc/blob/3.54.1.0/LICENSE)；SQLite 核心为公共领域。固定 `without-natives` 与 `natives-windows` 分类包，不携带其他平台原生库 |
+| SLF4J JUL binding | SQLite JDBC 日志接入 Java 内置日志系统 | [SLF4J 1.7.36](https://www.slf4j.org/license.html)，MIT |
 | VideoLAN / LibVLCSharp | 音视频硬件/软件解码、多音轨、字幕与 Windows 渲染 | LibVLC 3.0.24、LibVLCSharp.WinUI 3.10.0（[源码说明](third_party/VideoLAN/SOURCE.md)，LGPL-2.1-or-later） |
 | .NET / WinUI / NuGet 包 | 桌面 UI、SQLite、AngleSharp、SkiaSharp、QRCoder 等 | 版本锁定于 `src/TV/packages.lock.json`；各包许可随安装包 `licenses/` 目录分发 |
 | CPython 3.14.10 x64 嵌入版 | 无系统 Python 时运行兼容的 TVBox Python 脚本 | Python Software Foundation License。官方 ZIP 的许可随 `runtime/python/LICENSE.txt` 分发。[Python.org](https://www.python.org/downloads/release/python-31410/) |

@@ -9,7 +9,19 @@ public final class Build {
     public static final String MANUFACTURER = "Google";
     public static final String MODEL = "Pixel 8";
     public static final String PRODUCT = "desktop";
-    public static final String[] SUPPORTED_ABIS = new String[]{"arm64-v8a", "armeabi-v7a", "x86_64"};
+    public static final String CPU_ABI = hostAbi();
+    public static final String CPU_ABI2 = "";
+    public static final String[] SUPPORTED_ABIS = new String[]{CPU_ABI};
+
+    private static String hostAbi() {
+        String architecture = System.getProperty("os.arch", "unknown").toLowerCase(java.util.Locale.ROOT);
+        return switch (architecture) {
+            case "amd64", "x86_64" -> "x86_64";
+            case "aarch64", "arm64" -> "arm64-v8a";
+            case "x86", "i386", "i686" -> "x86";
+            default -> architecture;
+        };
+    }
 
     private Build() { }
 
