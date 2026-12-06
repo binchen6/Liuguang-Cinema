@@ -39,8 +39,11 @@ internal sealed class PlaybackPositionSync
         // Leave room for keyframe landing before target and native reporting granularity, while rejecting the old clock.
         var backTolerance = Math.Min(2500L, Math.Max(500L, Math.Abs(_beforeMs - _targetMs) / 2));
         var lead = Math.Min(15_000.0, 500 + elapsed * Math.Clamp((double)rate, 0, 4));
-        if (reportedMs >= _targetMs - backTolerance && reportedMs <= _targetMs + lead &&
-            (Math.Abs(_beforeMs - _targetMs) <= 500 || Math.Abs(reportedMs - _targetMs) < Math.Abs(reportedMs - _beforeMs)))
+        var shortSeek = Math.Abs(_beforeMs - _targetMs) <= 500;
+        var movedToTarget = shortSeek
+            ? (Math.Abs(reportedMs - _beforeMs) > 20 || Math.Abs(reportedMs - _targetMs) <= 80 || elapsed >= 250)
+            : Math.Abs(reportedMs - _targetMs) < Math.Abs(reportedMs - _beforeMs);
+        if (reportedMs >= _targetMs - backTolerance && reportedMs <= _targetMs + lead && movedToTarget)
             _waiting = false;
         return _waiting;
     }

@@ -58,7 +58,13 @@ internal static class DashManifest
         if (selected is null) return new DashSelection(options, null, null, detectedColor);
 
         var baseUrls = root.Elements(ns + "BaseURL").ToArray();
-        if (baseUrls.Length == 0) root.AddFirst(new XElement(ns + "BaseURL", new Uri(address, ".").AbsoluteUri));
+        if (baseUrls.Length == 0)
+        {
+            var baseUri = new Uri(address, ".");
+            if (!string.IsNullOrEmpty(address.Query) && string.IsNullOrEmpty(baseUri.Query))
+                baseUri = new UriBuilder(baseUri) { Query = address.Query }.Uri;
+            root.AddFirst(new XElement(ns + "BaseURL", baseUri.AbsoluteUri));
+        }
         foreach (var baseUrl in baseUrls)
         {
             if (!Uri.TryCreate(address, baseUrl.Value.Trim(), out var origin) || origin.Scheme is not ("http" or "https") ||
@@ -85,8 +91,12 @@ internal static class DashManifest
         string? Attribute(string name) => (string?)element.Attribute(name) ?? (string?)set.Attribute(name);
         var type = Attribute("contentType");
         var mime = Attribute("mimeType");
-        if (type is not (null or "video") || mime is not null && !mime.StartsWith("video/", StringComparison.OrdinalIgnoreCase)) return null;
         _ = int.TryParse(Attribute("height"), NumberStyles.None, CultureInfo.InvariantCulture, out var height);
+        var isCmafVideo = string.Equals(mime, "application/mp4", StringComparison.OrdinalIgnoreCase) &&
+            (string.Equals(type, "video", StringComparison.OrdinalIgnoreCase) || height > 0);
+        if (type is not (null or "video") ||
+            (mime is not null && !mime.StartsWith("video/", StringComparison.OrdinalIgnoreCase) && !isCmafVideo))
+            return null;
         if (type is null && mime is null && height == 0) return null;
         _ = long.TryParse(Attribute("bandwidth"), NumberStyles.None, CultureInfo.InvariantCulture, out var bandwidth);
         return new Representation(element, set, new VideoFormat(height, VideoFormat.ReadFrameRate(Attribute("frameRate"))),

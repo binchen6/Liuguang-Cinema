@@ -841,7 +841,7 @@ Check(bufferingStatus.EffectivePlaying && !bufferingStatus.ShowBuffering,
 var backwardBefore = seekCoord.EvaluateTick(Snap(VLCState.Playing, true, 600_000, 1_000_000, 5), 600_000, 2000, false);
 seekCoord.CommitSeek(targetMs: 120_000, durationMs: 1_000_000, seekGeneration: 6, nowMs: 2100);
 var afterBackward = seekCoord.EvaluateTick(Snap(VLCState.Playing, true, 120_500, 1_000_000, 6), 120_000, 2500, false);
-Check(backwardBefore.EffectivePlaying && afterBackward.EffectivePlaying && !afterBackward.ShowBuffering && !afterBackward.SuggestLowerQuality,
+Check(backwardBefore.EffectivePlaying && afterBackward.EffectivePlaying && !afterBackward.ShowBuffering && afterBackward.StallEventsInWindow == 0,
     "Backward seek resets progress baseline without triggering false stall or pause loops");
 var rel1 = seekCoord.ComputeRelativeSeekTarget(5, snapshotTimeMs: 120_500, durationMs: 1_000_000, nowMs: 2600);
 seekCoord.CommitSeek(rel1, 1_000_000, 7, 2600);
@@ -2578,6 +2578,87 @@ using (var coalescingRuntime = new SpiderRuntime(database))
         "Concurrent searches share one bounded read and reuse its fresh result");
 }
 
+var baiduDriveFixture = new BaiduDriveApiFixture();
+using (var baiduApi = new CloudHttpClient(baiduDriveFixture, allowAutoRedirect: true))
+using (var baiduProvider = new BaiduCloudProvider(baiduApi, _ => Task.FromResult("BDUSS=owned-fixture"), database))
+{
+    var root = await baiduProvider.ListFolderAsync("0", "", 0);
+    Check(root.Items.Count == 2 && root.Items[0].IsFolder && root.Items[1].Path == "/sample.mp4" && baiduDriveFixture.LastDirectory == "/" &&
+          baiduDriveFixture.LastPage == "1",
+        "Baidu normalizes a blank root to slash before requesting and parsing its authenticated directory");
+    await baiduProvider.ListFolderAsync("0", " ", 1);
+    Check(baiduDriveFixture.LastDirectory == "/", "A whitespace-only Baidu root never reaches the API as an invalid directory");
+    await baiduProvider.ListFolderAsync("folder", "/剧集/斗破苍穹 年番", 2);
+    Check(baiduDriveFixture.LastDirectory == "/剧集/斗破苍穹 年番" && baiduDriveFixture.LastPage == "2",
+        "Baidu preserves the exact nested directory and requested page while escaping its API query");
+    var savedFile = new CloudFile(CloudProviderKind.Baidu, "drive", "123", "", "sample.mp4", 100, DrivePath: "/sample.mp4");
+    var playback = await baiduProvider.PlayAsync(savedFile, "原画");
+    Check(playback.Url == "https://download.example.invalid/media.mp4" && playback.ContentType == "video/mp4" && !playback.Headers.ContainsKey("Cookie") &&
+          baiduDriveFixture.SawBaiduCookie && baiduDriveFixture.TransferRequests == 0,
+        "Personal Baidu playback resolves the selected file without transferring it or exposing account cookies to a foreign media host");
+    await CheckThrows<NotSupportedException>(() => baiduProvider.PlayAsync(savedFile, "720P"),
+        "Baidu rejects unsupported advertised qualities instead of claiming a successful transcode");
+}
+
+var baiduShareFixture = new BaiduShareOwnerFixture();
+using (var baiduShareHttp = new CloudHttpClient(baiduShareFixture, allowAutoRedirect: true))
+using (var baiduShares = new BaiduCloudProvider(baiduShareHttp, _ => Task.FromResult("BDUSS=owned-share-fixture"), database))
+{
+    var share = await baiduShares.GetShareAsync("https://pan.baidu.com/s/1owned-share?pwd=1234");
+    Check(share.Files.Count == 1 && share.Files[0].FileId == "456" && share.Files[0].Passcode == "1234" &&
+          baiduShareFixture.OwnerMatched && baiduShareFixture.ShareCookieRetained,
+        "Baidu share directories use the explicit owner rather than the logged-in viewer and retain the verified share cookie");
+    baiduShareFixture.ExplicitOwner = false;
+    var legacyShare = await baiduShares.GetShareAsync("https://pan.baidu.com/s/1legacy-share?pwd=1234");
+    Check(legacyShare.Files.Count == 1 && baiduShareFixture.OwnerMatched,
+        "Older Baidu share pages without a dedicated owner field still use their sole uk");
+}
+
+var partialDetailFixture = new PartialDetailCmsFixture();
+using (var detailHttp = new SourceHttpClient(partialDetailFixture))
+using (var detailRuntime = new SpiderRuntime(database))
+{
+    var detailRouter = new VodClientRouter(new CmsClient(detailHttp), new SpiderVodClient(detailRuntime), new NativeVodProviderRouter([]));
+    var detailSite = new SourceSite { Key = "partial-detail", Name = "详情源", Type = 4, Api = "https://partial-detail.example.invalid/api" };
+    var cards = await detailRouter.SearchAsync(detailSite, "同一条目");
+    var card = cards.List.Single(item => item.Id == "known");
+    var detail = await detailRouter.GetDetailAsync(detailSite, card.Id);
+    Check(detail.Id == "known" && detail.Name == "列表标题" && detail.Picture == "https://images.example.invalid/known.jpg" &&
+          detail.Remarks == "列表备注" && detail.SiteKey == detailSite.Key && detail.SiteName == detailSite.Name,
+        "An incomplete real detail response retains its requested identity and exact-source catalog metadata");
+    Check(detail.Year == "2024" && detail.Actor == "详情演员" && detail.PlayFrom == "详情线路" && detail.PlayUrl == "第1集$https://media.example.invalid/fresh.mp4" &&
+          partialDetailFixture.SearchReads == 1 && partialDetailFixture.DetailReads == 1,
+        "Catalog completion preserves authoritative detail fields and episode rows without extra requests");
+    Check(card.Id == "known" && card.Name == "列表标题" && card.Year == "2023" && card.PlayFrom == "旧线路" &&
+          card.PlayUrl.Contains("old.mp4", StringComparison.Ordinal) && !ReferenceEquals(card, detail),
+        "Detail completion does not mutate cached catalog cards or replace their source response");
+    var isolatedSite = new SourceSite { Key = detailSite.Key, Name = "另一仓库同键源", Type = 4, Api = detailSite.Api };
+    var isolated = await detailRouter.GetDetailAsync(isolatedSite, "known");
+    Check(isolated.Id == "known" && isolated.Name.Length == 0 && isolated.Picture.Length == 0,
+        "Matching keys and IDs on another source instance cannot borrow catalog metadata");
+    var noLines = await detailRouter.GetDetailAsync(detailSite, "no-lines");
+    Check(noLines.Name == "无线路条目" && noLines.PlayUrl.Length == 0 && noLines.PlayFrom.Length == 0 && noLines.CloudProvider is null,
+        "A fresh detail with no playable lines cannot inherit stale playback or cloud routing from a card");
+    var otherId = VodClientRouter.CompleteDetail(detailSite, "known", new VodItem { Id = "different" }, card);
+    var otherSource = VodClientRouter.CompleteDetail(detailSite, "known", new VodItem { SiteKey = "another" }, card);
+    var foreignCard = card.Copy(); foreignCard.SiteKey = "another";
+    var foreign = VodClientRouter.CompleteDetail(detailSite, "known", new VodItem(), foreignCard);
+    Check(otherId.Id == "different" && otherId.Name.Length == 0 && otherSource.Name.Length == 0 && foreign.Name.Length == 0,
+        "Mismatched detail IDs and foreign source cards cannot acquire another title or cover");
+    var authoritative = VodClientRouter.CompleteDetail(detailSite, "known", new VodItem { Id = "known", Name = "新详情标题", Picture = "https://images.example.invalid/new.jpg", Remarks = "新备注" }, card);
+    Check(authoritative.Name == "新详情标题" && authoritative.Picture.EndsWith("/new.jpg", StringComparison.Ordinal) && authoritative.Remarks == "新备注",
+        "Nonempty current detail metadata wins over older catalog values");
+    var enrichedCard = card.Copy(); enrichedCard.Content = "External metadata description"; enrichedCard.DoubanPicture = "https://external.example.invalid/cover.jpg";
+    enrichedCard.CloudProvider = "cloud-fixture";
+    var metadataOnly = VodClientRouter.CompleteDetail(detailSite, "known", new VodItem(), enrichedCard);
+    Check(metadataOnly.Name == card.Name && metadataOnly.Content.Length == 0 && metadataOnly.DoubanPicture is null && metadataOnly.CloudProvider is null &&
+          metadataOnly.PlayUrl.Length == 0 && metadataOnly.PlayFrom.Length == 0,
+        "Completing source metadata cannot copy external enrichment, old episodes or cloud credentials");
+    var emptyCard = card.Copy(); emptyCard.Id = "";
+    Check(VodClientRouter.CompleteDetail(detailSite, "", new VodItem(), emptyCard).Name.Length == 0,
+        "Empty IDs never establish identity for metadata reuse");
+}
+
 var panFixture = new PanProtocolFixture(sampleMagnet);
 using (var panHttp = new SourceHttpClient(panFixture))
 using (var panDns = new DnsResolverService(database))
@@ -3767,6 +3848,133 @@ await RepositoryAdaptationRegressions.RunAsync(args[0], Check);
         "Cross-site search concurrency accepts 1-36 in the setting, the reader and the settings page");
 }
 
+// --- 2.2.2-beta.3 W2 Regressions: playback stability, A/V sync, proxy & streaming ---
+{
+    // 1. HLS VOD discontinuity seek restores period offset without jumping back to 00:00
+    const string discM3u8 = "#EXTM3U\n#EXT-X-TARGETDURATION:10\n#EXTINF:10.0,\na.ts\n#EXTINF:10.0,\nb.ts\n#EXT-X-DISCONTINUITY\n#EXTINF:10.0,\nc.ts\n#EXTINF:10.0,\nd.ts\n#EXT-X-ENDLIST\n";
+    var discTimeline = HlsVodTimeline.Read(discM3u8);
+    Check(discTimeline is { DurationMs: 40_000, DiscontinuitiesMs: [20_000] },
+        "HlsVodTimeline parses discontinuity offsets for closed VOD playlists");
+    var discClock = new HlsVodClock();
+    discClock.NotifySeek(discTimeline, 25_000);
+    var mappedAfterSeek = discClock.Observe(discTimeline!, 5_000);
+    Check(mappedAfterSeek == 25_000,
+        "HlsVodClock.NotifySeek anchors discontinuity period offset immediately after seek");
+
+    // 2. PlaybackPositionSync prevents short-seek (<=500ms) stale clock snap-back & PlaybackSeekCoordinator scales 2.0x settle tolerance
+    var posSync = new PlaybackPositionSync();
+    posSync.Begin(targetMs: 10_250, beforeMs: 10_000, nowMs: 1_000);
+    Check(posSync.AwaitingPosition(10_000, ready: true, rate: 1.0f, nowMs: 1_100),
+        "PlaybackPositionSync holds short seek (<=500ms) until native clock advances past old position");
+    Check(!posSync.AwaitingPosition(10_220, ready: true, rate: 1.0f, nowMs: 1_150),
+        "PlaybackPositionSync settles short seek once native clock lands near target");
+    var coord2x = new PlaybackSeekCoordinator();
+    coord2x.Reset(1_000, 10_000, currentSeekGeneration: 4);
+    coord2x.CommitSeek(50_000, 200_000, seekGeneration: 5, nowMs: 1_100, lockWindowMs: 1200);
+    var snap2x = new PlayerSnapshot(VLCState.Playing, true, 53_800, 200_000, true, 100f, [], [], 1, -1, null, 2.0f, 0, string.Empty, 5);
+    var frame2x = coord2x.EvaluateTick(snap2x, 50_000, nowMs: 2_600, isLocalFile: false);
+    Check(frame2x.DisplayPositionMs == 53_800 && coord2x.ActiveSeekTargetMs < 0,
+        "PlaybackSeekCoordinator scales forward settle tolerance with 2.0x playback rate");
+    coord2x.SyncPauseIntent(true);
+    var snapBuf = new PlayerSnapshot(VLCState.Buffering, false, 54_000, 200_000, true, 20f, [], [], 1, -1, null, 1.0f, 0, string.Empty, 5);
+    var pausedFrame = coord2x.EvaluateTick(snapBuf, 54_000, nowMs: 4_000, isLocalFile: false);
+    Check(!pausedFrame.EffectivePlaying,
+        "PlaybackSeekCoordinator preserves explicit pause intent across buffering transitions");
+
+    // 3. DashManifest accepts CMAF application/mp4 video and preserves query string on BaseURL
+    const string cmafMpd = """
+        <MPD xmlns="urn:mpeg:dash:schema:mpd:2011" type="static" mediaPresentationDuration="PT60S">
+          <Period>
+            <AdaptationSet contentType="video" mimeType="application/mp4">
+              <Representation id="v1080" height="1080" bandwidth="4500000" codecs="avc1.640028"/>
+              <Representation id="v720" height="720" bandwidth="2000000" codecs="avc1.64001f"/>
+            </AdaptationSet>
+          </Period>
+        </MPD>
+        """;
+    var cmafSel = DashManifest.SelectQualities(cmafMpd, new Uri("https://cdn.example.invalid/dash/stream.mpd?token=abc"),
+        new QualityOption("720P", 720));
+    Check(cmafSel is { Options.Count: 2, SelectedQuality.Height: 720 } &&
+          cmafSel.Manifest?.Contains("https://cdn.example.invalid/dash/?token=abc", StringComparison.Ordinal) == true,
+        "DashManifest accepts CMAF application/mp4 video and preserves query string on fallback BaseURL");
+
+    // 4. CloudMediaProxy: open-ended preview Range borrows cached prefix without allocating uncached tail;
+    //    proxied DASH rewrites relative BaseURL with scoped headers.
+    using (var w2Server = new WeakNetworkFixture())
+    using (var w2Proxy = new CloudMediaProxy())
+    using (var w2Http = new HttpClient())
+    {
+        var rangeUrl = w2Proxy.Register(new CloudPlayResult(w2Server.BaseUrl + "range-video.mp4", new Dictionary<string, string>())
+        {
+            UseBoundedRanges = true
+        }, null, 2, 1);
+        using (var seedReq = new HttpRequestMessage(HttpMethod.Get, rangeUrl))
+        {
+            seedReq.Headers.Range = new RangeHeaderValue(0, 4095);
+            using var seedResp = await w2Http.SendAsync(seedReq);
+            _ = await seedResp.Content.ReadAsByteArrayAsync();
+        }
+        CloudBlockCache? w2Cache = null;
+        using (var waitDeadline = new CancellationTokenSource(TimeSpan.FromSeconds(5)))
+        {
+            while (!waitDeadline.IsCancellationRequested)
+            {
+                w2Cache = typeof(CloudMediaProxy).GetField("_activeBlockCache", BindingFlags.Instance | BindingFlags.NonPublic)?.GetValue(w2Proxy) as CloudBlockCache;
+                if (w2Cache is not null && w2Cache.HasCachedBlockAt(0)) break;
+                await Task.Delay(25);
+            }
+        }
+        long prefixEnd = -1;
+        var prefixChunks = w2Cache?.TryGetCachedPrefix(0, WeakNetworkFixture.RangeVideoSize - 1, 2L * 1024 * 1024, out prefixEnd);
+        Check(prefixChunks is { Count: > 0 } && prefixEnd >= 4095 && prefixEnd < WeakNetworkFixture.RangeVideoSize - 1,
+            "CloudBlockCache.TryGetCachedPrefix returns resident prefix for open-ended preview Range without fetching missing tail");
+        using (var openPreviewReq = new HttpRequestMessage(HttpMethod.Get, rangeUrl))
+        {
+            openPreviewReq.Headers.Range = new RangeHeaderValue(0, null);
+            openPreviewReq.Headers.TryAddWithoutValidation("User-Agent", SeekThumbnailService.PreviewUserAgent);
+            using var openPreviewResp = await w2Http.SendAsync(openPreviewReq);
+            var previewPayload = await openPreviewResp.Content.ReadAsByteArrayAsync();
+            Check(openPreviewResp.StatusCode == HttpStatusCode.PartialContent && previewPayload.Length > 0 &&
+                  w2Cache is not null && !w2Cache.HasCachedBlockAt(WeakNetworkFixture.RangeVideoSize - 4096),
+                "CloudMediaProxy serves open-ended preview Range from resident CloudBlockCache prefix without allocating EOF blocks");
+        }
+        w2Proxy.ReleaseAddress(rangeUrl);
+
+        var headeredMpd = """
+            <MPD xmlns="urn:mpeg:dash:schema:mpd:2011" type="static">
+              <Period><AdaptationSet mimeType="video/mp4"><Representation id="1" bandwidth="1000"/></AdaptationSet></Period>
+            </MPD>
+            """;
+        var dashUrl = w2Proxy.Register(new CloudPlayResult(w2Server.BaseUrl + "dash/manifest.mpd",
+            new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase) { ["Referer"] = "https://player.example.invalid/" },
+            DashManifest.ContentType), null, 1, 1, headeredMpd);
+        var rewrittenMpd = await w2Http.GetStringAsync(dashUrl);
+        Check(rewrittenMpd.Contains(w2Proxy.BaseUrl + "media/", StringComparison.Ordinal),
+            "CloudMediaProxy rewrites proxied headered DASH manifest BaseURL through local proxy");
+        w2Proxy.ReleaseAddress(dashUrl);
+    }
+
+    // 5. VideoColorRestorer ceilingPeak respects HDR mastering luminance ceiling
+    var hdrAnalyzer = new VideoColorRestorer();
+    hdrAnalyzer.Reset(masteringPeakNits: 1000, knownFullRange: true);
+    var brightP010 = new ushort[64 * 36];
+    Array.Fill(brightP010, (ushort)0xFFC0); // max 10-bit PQ code shifted left 6 bits
+    var pin = System.Runtime.InteropServices.GCHandle.Alloc(brightP010, System.Runtime.InteropServices.GCHandleType.Pinned);
+    try
+    {
+        var tone = hdrAnalyzer.ObserveP010(pin.AddrOfPinnedObject(), 64 * 2, 64, 36, VideoColorKind.Hdr10, 1.0, nowMs: 1_000, knownFullRange: true, masteringPeakNits: 1000);
+        Check(tone.PeakNits <= 1050,
+            "DynamicHdrAnalyzer clamps measured peak luminance to HDR10 mastering ceiling");
+    }
+    finally { pin.Free(); }
+
+    // 6. HlsPlaylistCleaner recognizes #EXT-X-CUE-IN: with attributes
+    const string cueAttrHls = "#EXTM3U\n#EXT-X-TARGETDURATION:6\n#EXTINF:6,\na.ts\n#EXT-X-CUE-OUT:6\n#EXTINF:6,\nad.ts\n#EXT-X-CUE-IN:DURATION=0\n#EXTINF:6,\nb.ts\n#EXT-X-ENDLIST\n";
+    var cueResult = HlsPlaylistCleaner.Analyze(cueAttrHls);
+    Check(cueResult.Report is { Breaks: 1, RemovedSegments: 1 } && !cueResult.Playlist.Contains("ad.ts", StringComparison.Ordinal),
+        "HlsPlaylistCleaner matches #EXT-X-CUE-IN with trailing attributes");
+}
+
 Console.WriteLine($"{checks} checks passed");
 
 static string EncryptTvBoxAesHex(string plainText, string key, string iv)
@@ -4410,6 +4618,95 @@ sealed class RepoPackFixtureHandler(string manifestJson, byte[] zipBytes) : Http
     }
 }
 
+
+sealed class BaiduShareOwnerFixture : HttpMessageHandler
+{
+    internal bool ExplicitOwner = true;
+    internal bool OwnerMatched;
+    internal bool ShareCookieRetained;
+    protected override Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, CancellationToken cancellationToken)
+    {
+        var uri = request.RequestUri!;
+        string body, type = "application/json";
+        var response = new HttpResponseMessage(HttpStatusCode.OK);
+        if (uri.AbsolutePath == "/share/verify")
+        {
+            body = "{\"errno\":0}";
+            response.Headers.TryAddWithoutValidation("Set-Cookie", "BDCLND=owned-verified-share; Path=/; Secure; HttpOnly");
+        }
+        else if (uri.AbsolutePath.StartsWith("/s/", StringComparison.Ordinal))
+        {
+            type = "text/html";
+            body = ExplicitOwner ? """<script>locals.mset({"uk":111,"share_uk":222,"shareid":333,"bdstoken":"owned-token"});</script>"""
+                : """<script>locals.mset({"uk":222,"shareid":333,"bdstoken":"owned-token"});</script>""";
+        }
+        else if (uri.AbsolutePath == "/share/list")
+        {
+            OwnerMatched = uri.Query.Contains("uk=222&", StringComparison.Ordinal);
+            ShareCookieRetained = request.Headers.TryGetValues("Cookie", out var cookies) && cookies.Single().Contains("BDCLND=owned-verified-share", StringComparison.Ordinal);
+            body = OwnerMatched && ShareCookieRetained ? """{"errno":0,"list":[{"fs_id":456,"server_filename":"sample.mp4","path":"/sample.mp4","size":100,"isdir":0}]}""" : "{\"errno\":-7}";
+        }
+        else throw new InvalidOperationException("Unexpected endpoint in owned Baidu share fixture");
+        response.Content = new StringContent(body, Encoding.UTF8, type);
+        return Task.FromResult(response);
+    }
+}
+
+sealed class BaiduDriveApiFixture : HttpMessageHandler
+{
+    internal string? LastDirectory;
+    internal string? LastPage;
+    internal bool SawBaiduCookie;
+    internal int TransferRequests;
+    protected override Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, CancellationToken cancellationToken)
+    {
+        var uri = request.RequestUri!;
+        if (uri.IdnHost != "pan.baidu.com") throw new InvalidOperationException("Unexpected credential destination");
+        SawBaiduCookie |= request.Headers.TryGetValues("Cookie", out var cookies) && cookies.Single() == "BDUSS=owned-fixture";
+        var query = uri.Query.TrimStart('?').Split('&').Select(pair => pair.Split('=', 2)).Where(pair => pair.Length == 2)
+            .ToDictionary(pair => pair[0], pair => Uri.UnescapeDataString(pair[1]), StringComparer.Ordinal);
+        string json;
+        if (uri.AbsolutePath == "/api/list")
+        {
+            LastDirectory = query.GetValueOrDefault("dir"); LastPage = query.GetValueOrDefault("page");
+            json = string.IsNullOrWhiteSpace(LastDirectory) ? "{\"errno\":2}" : """
+                {"errno":0,"list":[{"fs_id":1,"server_filename":"剧集","path":"/剧集","isdir":1},{"fs_id":123,"server_filename":"sample.mp4","isdir":0,"size":100}]}
+                """;
+        }
+        else if (uri.AbsolutePath == "/api/filemetas") json = "{\"errno\":0,\"list\":[{\"dlink\":\"https://download.example.invalid/media.mp4\"}]}";
+        else { if (uri.AbsolutePath == "/share/transfer") TransferRequests++; throw new InvalidOperationException("Unexpected cloud mutation or endpoint"); }
+        return Task.FromResult(new HttpResponseMessage(HttpStatusCode.OK) { Content = new StringContent(json, Encoding.UTF8, "application/json") });
+    }
+}
+
+sealed class PartialDetailCmsFixture : HttpMessageHandler
+{
+    internal int SearchReads;
+    internal int DetailReads;
+    protected override Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, CancellationToken cancellationToken)
+    {
+        var query = request.RequestUri!.Query;
+        string json;
+        if (query.Contains("wd=", StringComparison.Ordinal))
+        {
+            Interlocked.Increment(ref SearchReads);
+            json = """
+                {"list":[
+                  {"vod_id":"known","vod_name":"列表标题","vod_pic":"https://images.example.invalid/known.jpg","vod_remarks":"列表备注","vod_year":"2023","vod_play_from":"旧线路","vod_play_url":"旧集$https://media.example.invalid/old.mp4"},
+                  {"vod_id":"no-lines","vod_name":"无线路条目","vod_play_from":"旧线路","vod_play_url":"旧集$https://media.example.invalid/old.mp4"}
+                ]}
+                """;
+        }
+        else
+        {
+            Interlocked.Increment(ref DetailReads);
+            json = query.Contains("ids=no-lines", StringComparison.Ordinal) ? "{\"list\":[{}]}" : """
+                {"list":[{"vod_year":"2024","vod_actor":"详情演员","vod_play_from":"详情线路","vod_play_url":"第1集$https://media.example.invalid/fresh.mp4"}]}
+                """;
+        }
+        return Task.FromResult(new HttpResponseMessage(HttpStatusCode.OK) { Content = new StringContent(json, Encoding.UTF8, "application/json") });
+    }
+}
 
 sealed class CoalescingCmsFixture : HttpMessageHandler
 {

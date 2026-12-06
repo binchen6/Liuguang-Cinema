@@ -40,8 +40,12 @@ public sealed partial class PlayerViewModel : ObservableObject, IDisposable
         if (_services.HasCloud) _services.Cloud.AuthenticationRequired -= OnCloudAuthenticationRequired;
         _services.Player.VideoSizeDetected -= OnVideoSizeDetected;
         try { _timer.Stop(); } catch { }
-        try { _loadCts.Cancel(); _loadCts.Dispose(); } catch (ObjectDisposedException) { }
-        try { _cloudSubtitleCts?.Cancel(); _cloudSubtitleCts?.Dispose(); } catch (ObjectDisposedException) { }
+        try { _loadCts.Cancel(); } catch (ObjectDisposedException) { }
+        try { Interlocked.Exchange(ref _qualityCts, null)?.Cancel(); } catch (ObjectDisposedException) { }
+        try { Interlocked.Exchange(ref _cloudSubtitleCts, null)?.Cancel(); } catch (ObjectDisposedException) { }
+        try { Interlocked.Exchange(ref _aiSubtitleCts, null)?.Cancel(); } catch (ObjectDisposedException) { }
+        try { Interlocked.Exchange(ref _subtitleSpeedDebounceCts, null)?.Cancel(); } catch (ObjectDisposedException) { }
+        try { Interlocked.Exchange(ref _castingOperation, null)?.Cancel(); } catch (ObjectDisposedException) { }
         try { _loadGate.Dispose(); } catch (ObjectDisposedException) { }
     }
     private long _loadGeneration;
@@ -68,6 +72,7 @@ public sealed partial class PlayerViewModel : ObservableObject, IDisposable
     private bool _customRenderingActive;
     private bool _pendingClarityRevealAnimation;
     private bool _nativeAdvancedColorFailed;
+    private bool? _displayHdrCached;
 
     internal bool ConsumeClarityRevealAnimation()
     {
@@ -116,7 +121,6 @@ public sealed partial class PlayerViewModel : ObservableObject, IDisposable
     [ObservableProperty] private bool _isBuffering;
     [ObservableProperty] private string _bufferingText = string.Empty;
     [ObservableProperty] private string _playPauseGlyph = "\uE768";
-    [ObservableProperty] private string _volumeGlyph = "\uE767";
     [ObservableProperty] private double _positionMs;
     [ObservableProperty] private double _durationMs;
     [ObservableProperty] private bool _canSeekTimeline;
@@ -182,8 +186,6 @@ public sealed partial class PlayerViewModel : ObservableObject, IDisposable
     internal CloudSubtitleTrack? SelectedCloudSubtitle { get; private set; }
     public IReadOnlyList<PlaybackTrack> AudioTracks => Service.LastSnapshot.AudioTracks;
     public IReadOnlyList<PlaybackTrack> SubtitleTracks => Service.LastSnapshot.SubtitleTracks;
-    public int SelectedAudioTrack => Service.LastSnapshot.AudioTrack;
-    public int SelectedSubtitleTrack => Service.LastSnapshot.SubtitleTrack;
     public event EventHandler<IReadOnlyList<VodItem>>? SourceRecoveryOffered;
     [ObservableProperty] private EpisodeTiming _timing = new();
     [ObservableProperty] private bool _skipEnabled = true;
@@ -225,9 +227,9 @@ public sealed partial class PlayerViewModel : ObservableObject, IDisposable
     internal Action<bool>? CustomClarityChanged { get; set; }
     internal Action<double>? CustomClarityBoostChanged { get; set; }
     internal Action? CustomSeamlessTransitionRequested { get; set; }
+    internal Action? CustomSeamlessTransitionEnded { get; set; }
     internal Func<string?>? CustomTelemetryProvider { get; set; }
     internal Func<Task<bool>>? ColorRestorationPromptRequested { get; set; }
-    internal LibVLCSharp.Platforms.Windows.VideoView? RetainedNativeVideo { get; set; }
     internal TV.Controls.EnhancedVideoRenderer? RetainedEnhancedVideo { get; set; }
     internal event EventHandler<string>? QualityChangeCompleted;
     internal event EventHandler<string>? HlsCleanupNoticeRaised;
@@ -305,9 +307,10 @@ public sealed partial class PlayerViewModel : ObservableObject, IDisposable
         var generation = Interlocked.Increment(ref _loadGeneration);
         var cancellation = new CancellationTokenSource();
         var previous = Interlocked.Exchange(ref _loadCts, cancellation);
-        previous.Cancel();
-        previous.Dispose();
-        _qualityCts?.Cancel();
+        // Cancel without eagerly calling Dispose(): concurrent tick/recovery/quality observers
+        // may still hold a reference to previous.Token and would otherwise throw ObjectDisposedException.
+        try { previous.Cancel(); } catch (ObjectDisposedException) { }
+        try { Interlocked.Exchange(ref _qualityCts, null)?.Cancel(); } catch (ObjectDisposedException) { }
         return (generation, cancellation);
     }
 
@@ -365,9 +368,12 @@ public sealed partial class PlayerViewModel : ObservableObject, IDisposable
         OnPropertyChanged(nameof(IsLivePlayback));
         OnPropertyChanged(nameof(CanReturnToLive));
         _hasPlayedMedia = false;
+        _softwareDecodeFallbackTried = false;
+        _displayHdrCached = null;
         _lineRecoveryAttempted = false;
         _refreshedSource = false;
-        _seek.Reset(PlaybackSeekCoordinator.NowMs());
+        _seek.Reset(PlaybackSeekCoordinator.NowMs(), currentSeekGeneration: _services.Player.LastSnapshot.SeekGeneration);
+        SeekPreviewResetRequested?.Invoke(this, EventArgs.Empty);
         _lastConfirmedPositionMs = _lastConfirmedDurationMs = 0;
         _introSkipped = _outroSkipped = false;
         Timing = new();
@@ -396,13 +402,14 @@ public sealed partial class PlayerViewModel : ObservableObject, IDisposable
             _settingQuality = false;
             _automaticQualityIntent = !defaultQuality.IsSpecific && !defaultQuality.RequestsOriginal;
             _adaptiveController = new();
+            if (_services.HasCloud) _services.Cloud.ResetPlaybackTelemetry();
             _adaptiveDowngradeSteps = 0;
             _lastAdaptiveEvaluationMs = 0;
             _activeMaxBandwidthBps = null;
             _adaptiveTelemetrySummary = string.Empty;
             await ReadStartingPositionAsync(request, token);
             _lastConfirmedPositionMs = Math.Max(0, request.StartPositionMs);
-            _seek.Reset(PlaybackSeekCoordinator.NowMs(), _lastConfirmedPositionMs);
+            _seek.Reset(PlaybackSeekCoordinator.NowMs(), _lastConfirmedPositionMs, currentSeekGeneration: _services.Player.LastSnapshot.SeekGeneration);
             PositionMs = _lastConfirmedPositionMs;
             UpdatePositionText(_lastConfirmedPositionMs);
             _services.Player.HardwareDecoding = !request.ForceSoftwareDecoding &&
@@ -457,9 +464,13 @@ public sealed partial class PlayerViewModel : ObservableObject, IDisposable
                 await ConfigureVideoProcessingAsync(media, token);
                 if (!media.IsMusic && !_customRenderingActive && !_services.Player.IsVideoOutputReady)
                     await EnsureVideoOutputAsync(token);
-                await _services.Player.PlayAsync(media, token);
+                PlaybackTrackSelection? initialTracks = Math.Abs(Rate - 1.0) > 0.001 && Rate > 0
+                    ? new PlaybackTrackSelection(null, null, Paused: false, Rate: (float)Rate)
+                    : null;
+                await _services.Player.PlayAsync(media, initialTracks, token);
                 if (request.StartPositionMs > 0)
-                    _seek.Reset(PlaybackSeekCoordinator.NowMs(), request.StartPositionMs, paused: false, lockWindowMs: _isLocalFile ? 2600 : 9500);
+                    _seek.Reset(PlaybackSeekCoordinator.NowMs(), request.StartPositionMs, paused: false,
+                        lockWindowMs: _isLocalFile ? 2600 : 9500, currentSeekGeneration: _services.Player.LastSnapshot.SeekGeneration);
             }
             if (!IsCurrentLoad(generation, token)) return;
             if (media.Subtitles.FirstOrDefault(u => u.IsFile && File.Exists(u.LocalPath)) is { } sidecarSub)
@@ -503,7 +514,10 @@ public sealed partial class PlayerViewModel : ObservableObject, IDisposable
         {
             if (token.IsCancellationRequested) return;
             Diagnostics.Log("Play failed: " + ex);
-            if (ex is not NotSupportedException && request.Item is not null)
+            var isLocalRequest = _isLocalFile ||
+                string.Equals(request.SiteKey, "local", StringComparison.OrdinalIgnoreCase) ||
+                (Uri.TryCreate(request.Url, UriKind.Absolute, out var failedUri) && failedUri.IsFile);
+            if (!isLocalRequest && ex is not NotSupportedException && request.Item is not null)
             {
                 StatusMessage = "当前来源打开失败，正在尝试恢复…";
                 _ = RecoverPlaybackAsync(PlaybackRecoveryReason.OpenFailure);
@@ -594,6 +608,7 @@ public sealed partial class PlayerViewModel : ObservableObject, IDisposable
         // Optimistic 0ms UI + Danmaku sync before LibVLC native lock finishes
         IsPlaying = desiredPlaying;
         PlayPauseGlyph = desiredPlaying ? "\uE769" : "\uE768";
+        _services.Thumbnails.MainPlaybackActive = desiredPlaying;
         PlaybackStateChanged?.Invoke(this, desiredPlaying);
 
         SetTransportPause(!desiredPlaying);
@@ -646,11 +661,14 @@ public sealed partial class PlayerViewModel : ObservableObject, IDisposable
                 ReleaseMedia(_resolvedMedia);
                 _resolvedMedia = null;
             }
+            _services.Thumbnails.MainPlaybackActive = false;
             _services.Thumbnails.ReleaseSession();
             _nextThumbnailPreparationMs = 0;
-            _seek.Reset(PlaybackSeekCoordinator.NowMs());
+            _seek.Reset(PlaybackSeekCoordinator.NowMs(), currentSeekGeneration: _services.Player.LastSnapshot.SeekGeneration);
             CanSeekTimeline = false;
             _subtitleSpeedDebounceCts?.Cancel();
+            Rate = 1.0;
+            RateText = "1.0x";
             IsPlaying = false;
             _services.KeepAwake.SetActive("player", false);
             PlayPauseGlyph = "\uE768";
@@ -853,9 +871,10 @@ public sealed partial class PlayerViewModel : ObservableObject, IDisposable
         {
             // speed > 1.0 makes subtitles appear earlier (negative delay); speed < 1.0 makes them later (positive delay)
             var driftMs = (long)Math.Round(mediaTimeMs * (1.0 - SubtitleSpeed));
-            effectiveMs = Math.Clamp(SubtitleDelayMs + driftMs, -120_000, 120_000);
+            effectiveMs = Math.Clamp(SubtitleDelayMs + driftMs, -3_600_000, 3_600_000);
         }
-        if (effectiveMs != _lastAppliedDynamicSpuDelay)
+        var isExactReset = effectiveMs == SubtitleDelayMs && _lastAppliedDynamicSpuDelay != effectiveMs;
+        if (_lastAppliedDynamicSpuDelay == long.MinValue || isExactReset || Math.Abs(effectiveMs - _lastAppliedDynamicSpuDelay) >= 50)
         {
             _lastAppliedDynamicSpuDelay = effectiveMs;
             _services.Player.SetSubtitleDelayMs(effectiveMs);
@@ -980,9 +999,11 @@ public sealed partial class PlayerViewModel : ObservableObject, IDisposable
             return;
         }
         _settingQuality = true;
-        _qualityCts?.Cancel();
-        _qualityCts?.Dispose();
-        var switching = _qualityCts = CancellationTokenSource.CreateLinkedTokenSource(_loadCts.Token);
+        CancellationTokenSource switching;
+        try { switching = CancellationTokenSource.CreateLinkedTokenSource(_loadCts.Token); }
+        catch (ObjectDisposedException) { _settingQuality = false; return; }
+        var previousQualityCts = Interlocked.Exchange(ref _qualityCts, switching);
+        try { previousQualityCts?.Cancel(); } catch (ObjectDisposedException) { }
         var token = switching.Token;
         if (automaticNotice is null) QualityMessage = string.Empty;
         PlaybackRequest? media = null;
@@ -1040,7 +1061,8 @@ public sealed partial class PlayerViewModel : ObservableObject, IDisposable
             if (_customRenderingActive) CustomVideoOutputDetached?.Invoke();
             token.ThrowIfCancellationRequested();
             _hasPlayedMedia = false;
-            _seek.Reset(PlaybackSeekCoordinator.NowMs(), media.StartPositionMs, tracks.Paused);
+            _seek.Reset(PlaybackSeekCoordinator.NowMs(), media.StartPositionMs, tracks.Paused,
+                currentSeekGeneration: _services.Player.LastSnapshot.SeekGeneration);
             if (!media.IsMusic) SeekPerformed?.Invoke(this, media.StartPositionMs);
             if (await FollowCastAsync(media, token))
             {
@@ -1061,7 +1083,7 @@ public sealed partial class PlayerViewModel : ObservableObject, IDisposable
             SelectedQuality = DisplayQuality(media, quality);
             if (automaticNotice is { } kind)
             {
-                var toast = FormatAdaptiveNotice(kind, SelectedQuality, targetMaxBandwidthBps, previousBandwidthCap);
+                var toast = AdaptiveQualityLadder.FormatNotice(kind, SelectedQuality, targetMaxBandwidthBps, previousBandwidthCap);
                 QualityMessage = toast;
                 AdaptiveNoticeRaised?.Invoke(this, (kind, toast));
                 Diagnostics.Log($"自适应画质/码率切换完成: kind={kind}, quality={SelectedQuality.Name}, capBps={targetMaxBandwidthBps?.ToString(System.Globalization.CultureInfo.InvariantCulture) ?? "none"}");
@@ -1095,18 +1117,15 @@ public sealed partial class PlayerViewModel : ObservableObject, IDisposable
         finally
         {
             if (entered) _loadGate.Release();
+            if (interrupted && _customRenderingActive) CustomSeamlessTransitionEnded?.Invoke();
             if (!ReferenceEquals(_resolvedMedia, media)) ReleaseMedia(media, _resolvedMedia);
-            if (ReferenceEquals(_qualityCts, switching))
+            if (Interlocked.CompareExchange(ref _qualityCts, null, switching) == switching)
             {
-                _qualityCts = null;
                 _settingQuality = false;
             }
-            switching.Dispose();
+            try { switching.Dispose(); } catch (ObjectDisposedException) { }
         }
     }
-
-    internal static string FormatAdaptiveNotice(AdaptiveNoticeKind kind, QualityOption target, long? newCapBps, long? previousCapBps) =>
-        AdaptiveQualityLadder.FormatNotice(kind, target, newCapBps, previousCapBps);
 
     private static bool IsLoopbackProxyUrl(string? url) =>
         Uri.TryCreate(url, UriKind.Absolute, out var uri) && uri.IsLoopback;
@@ -1183,7 +1202,7 @@ public sealed partial class PlayerViewModel : ObservableObject, IDisposable
             PlaybackFeatures.IsEnabled(db, PlaybackFeatures.ClarityEnhancementKey),
             PlaybackFeatures.IsEnabled(db, PlaybackFeatures.SmartPrefetchKey),
             PlaybackFeatures.IsEnabled(db, PlaybackFeatures.AdaptiveQualityKey));
-        var displayHdr = VideoDisplay.IsHdrActive(App.Window.AppWindow.Id);
+        var displayHdr = _displayHdrCached ??= VideoDisplay.IsHdrActive(App.Window.AppWindow.Id);
         var videoHeight = Math.Max(_services.Player.CurrentVideoHeight, media.ResolvedQuality?.Height ?? 0);
         var isHighRes = videoHeight >= 1440 || VideoColorCompatibility.IsTenBitColor(media.ColorKind);
         var isNetStream = !(Uri.TryCreate(media.Url, UriKind.Absolute, out var u) && u.IsFile);
@@ -1260,6 +1279,11 @@ public sealed partial class PlayerViewModel : ObservableObject, IDisposable
     internal async Task<bool> ToggleClarityEnhancementAsync()
     {
         var enabled = !await PlaybackFeatures.IsEnabledAsync(_services.Database, PlaybackFeatures.ClarityEnhancementKey, CancellationToken.None);
+        return await SetClarityEnhancementAsync(enabled);
+    }
+
+    internal async Task<bool> SetClarityEnhancementAsync(bool enabled)
+    {
         await _services.Database.SetSettingAsync(PlaybackFeatures.ClarityEnhancementKey, enabled ? "true" : "false");
         if (App.Window.ViewModel.TryGetSettings() is { } settings) settings.ClarityEnhancement = enabled;
         if (_customRenderingActive && CustomClarityChanged is not null)
@@ -1312,8 +1336,6 @@ public sealed partial class PlayerViewModel : ObservableObject, IDisposable
     {
         RetainedEnhancedVideo?.Dispose();
         RetainedEnhancedVideo = null;
-        if (RetainedNativeVideo is not null) RetainedNativeVideo.MediaPlayer = null;
-        RetainedNativeVideo = null;
         CustomVideoOutputRequested = null;
         NativeVideoOutputRequested = null;
         CustomVideoOutputDetached = null;
@@ -1324,6 +1346,7 @@ public sealed partial class PlayerViewModel : ObservableObject, IDisposable
         CustomClarityChanged = null;
         CustomClarityBoostChanged = null;
         CustomSeamlessTransitionRequested = null;
+        CustomSeamlessTransitionEnded = null;
         CustomTelemetryProvider = null;
         ColorRestorationPromptRequested = null;
     }
@@ -1824,7 +1847,6 @@ public sealed partial class PlayerViewModel : ObservableObject, IDisposable
     {
         if (_outgoingCast is { Connected: true } cast) cast.SetVolume(value);
         else _services.Player.SetVolume(value);
-        VolumeGlyph = value == 0 ? "\uE74F" : value < 50 ? "\uE993" : "\uE767";
     }
 
     partial void OnRateChanged(double value)
@@ -1996,6 +2018,24 @@ public sealed partial class PlayerViewModel : ObservableObject, IDisposable
                     return;
                 }
                 if (IsCasting) return;
+                if (_isLocalFile)
+                {
+                    if (decoderFailed && !_softwareDecodeFallbackTried && !request.ForceSoftwareDecoding)
+                    {
+                        _softwareDecodeFallbackTried = true;
+                        Diagnostics.Log("本地文件硬解失败，切换软件解码重开");
+                        var software = _request.Copy();
+                        software.StartPositionMs = ResumeCurrentPositionMs();
+                        software.PreserveRequestedPosition = true;
+                        software.ForceSoftwareDecoding = true;
+                        software.Notice = "硬件解码失败，已切换软件解码。";
+                        _ = LoadAsync(software);
+                        return;
+                    }
+                    StatusMessage = "本地媒体解码失败，文件可能已损坏或编码不受支持。";
+                    _timer.Stop();
+                    return;
+                }
                 _ = RecoverPlaybackAsync(decoderFailed ? PlaybackRecoveryReason.DecoderFailure : PlaybackRecoveryReason.MediaError,
                     snapshot.MediaGeneration);
             }
@@ -2005,7 +2045,7 @@ public sealed partial class PlayerViewModel : ObservableObject, IDisposable
                     (remote && (request.Kind == PlaybackKind.Live || !_hasPlayedMedia ||
                         !_outroSkipped && PlaybackRecoveryPolicy.IsPrematureEnd(
                             Math.Max(SavedPositionMs(), snapshot.TimeMs), _lastConfirmedDurationMs)) ||
-                    decoderFailed && !_hasPlayedMedia))
+                    decoderFailed && !_hasPlayedMedia && !_isLocalFile))
                 {
                     if (!_seek.ManualPaused)
                         _ = RecoverPlaybackAsync(decoderFailed && !_hasPlayedMedia
@@ -2024,14 +2064,30 @@ public sealed partial class PlayerViewModel : ObservableObject, IDisposable
                     return;
                 }
                 if (_hasPlayedMedia && CanNext && _autoNext) StepEpisode(1, automatically: true);
-                else if (!_hasPlayedMedia && _autoSwitchLine && TryNextLine()) return;
+                else if (!_hasPlayedMedia && !_isLocalFile && _autoSwitchLine && TryNextLine()) return;
                 else if (_hasPlayedMedia) StatusMessage = "播放完毕";
+                else if (_isLocalFile)
+                {
+                    if (decoderFailed && !_softwareDecodeFallbackTried && !request.ForceSoftwareDecoding)
+                    {
+                        _softwareDecodeFallbackTried = true;
+                        var software = _request.Copy();
+                        software.StartPositionMs = ResumeCurrentPositionMs();
+                        software.PreserveRequestedPosition = true;
+                        software.ForceSoftwareDecoding = true;
+                        software.Notice = "硬件解码失败，已切换软件解码。";
+                        _ = LoadAsync(software);
+                        return;
+                    }
+                    StatusMessage = "本地媒体无法播放，文件可能已损坏或编码不受支持。";
+                    _timer.Stop();
+                }
                 else
                 {
                     _ = RecoverPlaybackAsync(PlaybackRecoveryReason.MediaError, snapshot.MediaGeneration);
                 }
             }
-            else if (clockStalled && !IsCasting && !request.IsIncomingCast && (remote || decoderFailed))
+            else if (clockStalled && !IsCasting && !request.IsIncomingCast && (remote || (decoderFailed && !_isLocalFile)))
             {
                 _ = RecoverPlaybackAsync(decoderFailed ? PlaybackRecoveryReason.DecoderFailure : PlaybackRecoveryReason.StalledClock,
                     snapshot.MediaGeneration);
@@ -2050,17 +2106,6 @@ public sealed partial class PlayerViewModel : ObservableObject, IDisposable
         catch (Exception ex) { Diagnostics.Log($"Player state read failed: {ex.GetType().Name}"); }
         finally { Interlocked.Exchange(ref _tickRunning, 0); }
     }
-
-    internal static IReadOnlyList<QualityOption> OrderQualityLadder(IEnumerable<QualityOption> options) =>
-        AdaptiveQualityLadder.Order(options);
-
-    internal static (QualityOption? Option, bool SameResolution) FindNextLowerLadderStep(
-        IReadOnlyList<QualityOption> ladder, QualityOption? current, int fallbackHeight) =>
-        AdaptiveQualityLadder.FindNextLower(ladder, current, fallbackHeight);
-
-    internal static (QualityOption? Option, bool SameResolution) FindNextHigherLadderStep(
-        IReadOnlyList<QualityOption> ladder, QualityOption? current) =>
-        AdaptiveQualityLadder.FindNextHigher(ladder, current);
 
     private long? FindLowerSameResolutionBitrateCap()
     {
@@ -2091,15 +2136,29 @@ public sealed partial class PlayerViewModel : ObservableObject, IDisposable
         if (nowMs - _lastAdaptiveEvaluationMs < 1000) return;
         _lastAdaptiveEvaluationMs = nowMs;
 
-        var ladder = OrderQualityLadder(QualityOptions);
+        // Keep local and magnet playback completely isolated from online ABR, weak-network states,
+        // and proxy cache budgets — only govern GPU frame-budget enhancement scale if custom rendering is active.
+        if (_isLocalFile || _resolvedMedia?.Magnet is not null)
+        {
+            if (_customRenderingActive)
+            {
+                var localFrame = CustomVideoMetrics?.Invoke() ?? default;
+                var localScale = localFrame.FrameBudgetMs > 1.0 && localFrame.FrameCostMs > localFrame.FrameBudgetMs * 1.05 ? 0.60 : 1.0;
+                CustomEnhancementScaleChanged?.Invoke(localScale);
+            }
+            _adaptiveTelemetrySummary = string.Empty;
+            return;
+        }
+
+        var ladder = AdaptiveQualityLadder.Order(QualityOptions);
         var effectiveCurrent = SelectedQuality.IsSpecific ? SelectedQuality : _resolvedMedia?.ResolvedQuality;
         var lowerSameResBitrate = FindLowerSameResolutionBitrateCap();
-        var (lowerOpt, lowerOptSameRes) = FindNextLowerLadderStep(ladder, effectiveCurrent, _services.Player.CurrentVideoHeight);
+        var (lowerOpt, lowerOptSameRes) = AdaptiveQualityLadder.FindNextLower(ladder, effectiveCurrent, _services.Player.CurrentVideoHeight);
         var hasSameResLower = lowerSameResBitrate.HasValue || (lowerOpt is not null && lowerOptSameRes && CanSelectQuality(lowerOpt));
         var hasLowerQuality = lowerOpt is not null && !lowerOptSameRes && CanSelectQuality(lowerOpt);
 
         var (canRaiseBitrate, _, nextHigherSameResBps) = FindHigherSameResolutionBitrateCap();
-        var (higherOpt, _) = _automaticQualityIntent ? FindNextHigherLadderStep(ladder, effectiveCurrent) : default;
+        var (higherOpt, _) = _automaticQualityIntent ? AdaptiveQualityLadder.FindNextHigher(ladder, effectiveCurrent) : default;
         var hasHigher = _automaticQualityIntent && (canRaiseBitrate || (higherOpt is not null && CanSelectQuality(higherOpt)));
 
         var telemetry = _services.HasCloud ? _services.Cloud.GetPlaybackTelemetry() : default;
@@ -2250,9 +2309,11 @@ public sealed partial class PlayerViewModel : ObservableObject, IDisposable
                     Diagnostics.Log($"重开当前媒体失败: reason={reason}, error={ex.GetType().Name}");
                 }
             }
-            if (request.Item is null)
+            if (_isLocalFile || request.Item is null)
             {
-                StatusMessage = "无法读取可播放的视频。请检查文件或播放地址后重试。";
+                StatusMessage = _isLocalFile
+                    ? "本地媒体无法继续播放，文件可能已损坏或编码不受支持。"
+                    : "无法读取可播放的视频。请检查文件或播放地址后重试。";
                 return;
             }
             if (!_refreshedSource)

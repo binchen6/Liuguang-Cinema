@@ -51,7 +51,10 @@ public sealed class BaiduCloudProvider : ICloudDriveProvider, IDisposable
         var page = await RequestAsync(HttpMethod.Get, link.ToShareUrl(), cookie, null, cancellationToken).ConfigureAwait(false);
         if (page.StatusCode != HttpStatusCode.OK) throw new InvalidDataException($"百度分享页面读取失败（HTTP {(int)page.StatusCode}）。");
         var numericShareId = Number(page.Text, "shareid");
-        var uk = Number(page.Text, "uk");
+        // Logged-in share pages also contain the viewer's generic uk. Directory
+        // and transfer requests must identify the explicitly declared share owner.
+        var uk = Number(page.Text, "share_uk");
+        if (uk.Length == 0) uk = Number(page.Text, "uk");
         if (numericShareId.Length == 0 || uk.Length == 0)
             throw new InvalidDataException("百度分享不存在、已失效或需要重新验证提取码。");
         var context = new ShareContext(numericShareId, uk, Text(page.Text, "sign"), Number(page.Text, "timestamp"),
@@ -199,6 +202,9 @@ public sealed class BaiduCloudProvider : ICloudDriveProvider, IDisposable
     public async Task<CloudDriveListing> ListFolderAsync(string folderId, string path, int page, CancellationToken cancellationToken = default)
     {
         var credential = await RequireCredentialAsync(cancellationToken).ConfigureAwait(false);
+        // Older callers or saved entries may supply an empty root path. Baidu requires
+        // an explicit slash; dir= returns errno 2 even with a valid login session.
+        if (string.IsNullOrWhiteSpace(path)) path = "/";
         page = Math.Max(1, page);
         var response = await RequestAsync(HttpMethod.Get,
             $"https://pan.baidu.com/api/list?dir={Uri.EscapeDataString(path)}&order=name&desc=0&showempty=0&web=1&page={page}&num=100&app_id={AppId}",
@@ -250,12 +256,16 @@ public sealed class BaiduCloudProvider : ICloudDriveProvider, IDisposable
         IEnumerable<KeyValuePair<string, string>>? form, CancellationToken cancellationToken) =>
         _http.SendRawAsync(method, url, Headers(credential), form, cancellationToken);
 
-    private static Dictionary<string, string> Headers(string credential) => new(StringComparer.OrdinalIgnoreCase)
+    private static Dictionary<string, string> Headers(string credential)
     {
-        ["User-Agent"] = "pan.baidu.com",
-        ["Referer"] = "https://pan.baidu.com/",
-        ["Cookie"] = credential
-    };
+        var headers = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase)
+        {
+            ["User-Agent"] = "pan.baidu.com",
+            ["Referer"] = "https://pan.baidu.com/"
+        };
+        if (!string.IsNullOrEmpty(credential)) headers["Cookie"] = credential;
+        return headers;
+    }
 
     private static string MergeShareCookie(string credential, IReadOnlyList<string> cookies)
     {

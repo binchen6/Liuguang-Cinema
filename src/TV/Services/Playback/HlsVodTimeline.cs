@@ -46,17 +46,51 @@ internal sealed class HlsVodClock
     private long _lastRawMs = -1;
     private long _lastMappedMs = -1;
     private long _periodOffsetMs;
+    private long _pendingSeekBoundaryMs;
+    private long _pendingSeekTargetMs = -1;
 
     internal void Reset()
     {
         _lastRawMs = _lastMappedMs = -1;
         _periodOffsetMs = 0;
+        _pendingSeekBoundaryMs = 0;
+        _pendingSeekTargetMs = -1;
+    }
+
+    internal void NotifySeek(HlsVodTimeline? timeline, long targetMs)
+    {
+        Reset();
+        if (timeline is null || timeline.DiscontinuitiesMs.Length == 0 || targetMs <= 0) return;
+        long boundary = 0;
+        foreach (var candidate in timeline.DiscontinuitiesMs)
+        {
+            if (candidate <= targetMs + 500) boundary = candidate;
+            else break;
+        }
+        if (boundary > 0)
+        {
+            _pendingSeekBoundaryMs = boundary;
+            _pendingSeekTargetMs = targetMs;
+        }
     }
 
     internal long Observe(HlsVodTimeline timeline, long rawMs)
     {
         if (rawMs < 0 || timeline.DiscontinuitiesMs.Length == 0) return rawMs;
         const long boundaryToleranceMs = 8000;
+        if (_lastRawMs < 0 && _pendingSeekBoundaryMs > 0)
+        {
+            // After seeking across an #EXT-X-DISCONTINUITY boundary, LibVLC may report either
+            // absolute playlist time or period-relative time starting from zero at the boundary.
+            var expectedRelative = _pendingSeekTargetMs - _pendingSeekBoundaryMs;
+            if (rawMs < _pendingSeekBoundaryMs - 1500 &&
+                Math.Abs(rawMs - expectedRelative) <= 15_000)
+            {
+                _periodOffsetMs = _pendingSeekBoundaryMs;
+            }
+            _pendingSeekBoundaryMs = 0;
+            _pendingSeekTargetMs = -1;
+        }
         if (_lastRawMs - rawMs >= 750)
         {
             // Some VLC 3 HLS demuxers report time from zero again at a new timestamp period.

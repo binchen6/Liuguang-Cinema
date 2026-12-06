@@ -176,6 +176,10 @@ public sealed class CloudDriveService : IDisposable
         _mediaProxy.IsValueCreated ? _mediaProxy.Value.GetVodTimeline(address) : null;
 
     internal ProxyPlaybackTelemetry GetPlaybackTelemetry() => _mediaProxy.IsValueCreated ? _mediaProxy.Value.GetPlaybackTelemetry() : default;
+    internal void ResetPlaybackTelemetry()
+    {
+        if (_mediaProxy.IsValueCreated) _mediaProxy.Value.ResetPlaybackTelemetry();
+    }
     internal void SetTargetBufferSeconds(double seconds)
     {
         if (_mediaProxy.IsValueCreated) _mediaProxy.Value.SetTargetBufferSeconds(seconds);

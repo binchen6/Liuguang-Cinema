@@ -56,7 +56,16 @@ internal static class WebViewRuntime
                 CreateNoWindow = true
             });
             if (process is null) return false;
-            await process.WaitForExitAsync().WaitAsync(TimeSpan.FromMinutes(2)).ConfigureAwait(false);
+            try
+            {
+                await process.WaitForExitAsync().WaitAsync(TimeSpan.FromMinutes(2)).ConfigureAwait(false);
+            }
+            catch (TimeoutException)
+            {
+                try { if (!process.HasExited) process.Kill(entireProcessTree: true); } catch { }
+                Diagnostics.Log("WebView2 bootstrapper timed out and was terminated.");
+                return false;
+            }
             Diagnostics.Log($"WebView2 bootstrapper exit code: {process.ExitCode}");
             return process.ExitCode == 0;
         }

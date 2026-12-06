@@ -270,7 +270,7 @@ internal sealed class VideoColorRestorer
 
         var rawPeak = Math.Pow(2, (percentileBin + 1) / logScale) - 1;
         var floorPeak = isHlg ? 1000d : Math.Clamp(masteringPeakNits ?? 500d, 400d, 1000d);
-        var ceilingPeak = masteringPeakNits is >= 400 and <= 10_000 ? Math.Max(masteringPeakNits.Value, rawPeak) : 10_000d;
+        var ceilingPeak = masteringPeakNits is >= 400 and <= 10_000 ? Math.Max(floorPeak, masteringPeakNits.Value) : 10_000d;
         var measuredPeak = Math.Clamp(Math.Max(rawPeak, floorPeak), floorPeak, ceilingPeak);
         var measuredAverage = Math.Clamp(sum * invTotal, 1, 10_000);
 

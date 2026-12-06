@@ -19,6 +19,8 @@ public sealed class DnsResolverService : IDisposable
     private readonly DatabaseService _database;
     private readonly ConcurrentDictionary<string, Entry> _cache = new();
     private readonly HttpClient _doh = new() { Timeout = TimeSpan.FromSeconds(5) };
+    private int _cachedProvider;
+    private long _providerCachedAtTick;
 
     public DnsResolverService(DatabaseService database) => _database = database;
 
@@ -34,8 +36,9 @@ public sealed class DnsResolverService : IDisposable
                 var addresses = await ResolveAsync(host, provider, token).ConfigureAwait(false);
                 foreach (var item in addresses)
                 {
+                    token.ThrowIfCancellationRequested();
                     try { return await ConnectAsync(item, context.DnsEndPoint.Port, token).ConfigureAwait(false); }
-                    catch (Exception) when (item != addresses[^1]) { }
+                    catch (Exception) when (item != addresses[^1] && !token.IsCancellationRequested) { }
                 }
             }
             catch (Exception ex) when (!token.IsCancellationRequested) { Diagnostics.Log("DNS fallback: " + ex.Message); }
@@ -79,7 +82,18 @@ public sealed class DnsResolverService : IDisposable
         }
     }
 
-    private async Task<int> ProviderAsync(CancellationToken token) => int.TryParse(await _database.GetSettingAsync("network.dns", token).ConfigureAwait(false), out var value) ? Math.Clamp(value, 0, 5) : 0;
+    private async Task<int> ProviderAsync(CancellationToken token)
+    {
+        var now = Environment.TickCount64;
+        var cachedAt = Volatile.Read(ref _providerCachedAtTick);
+        if (cachedAt != 0 && now - cachedAt < 5_000)
+            return Volatile.Read(ref _cachedProvider);
+        var provider = int.TryParse(await _database.GetSettingAsync("network.dns", token).ConfigureAwait(false), out var value)
+            ? Math.Clamp(value, 0, 5) : 0;
+        Volatile.Write(ref _cachedProvider, provider);
+        Volatile.Write(ref _providerCachedAtTick, Environment.TickCount64);
+        return provider;
+    }
 
     private Task<IPAddress[]> ResolveAsync(string host, int provider, CancellationToken token)
     {
@@ -149,7 +163,7 @@ public sealed class DnsResolverService : IDisposable
                 var response = await udp.ReceiveAsync().WaitAsync(TimeSpan.FromSeconds(4)).ConfigureAwait(false);
                 return ParseResponse(response.Buffer, id);
             }
-            catch (TimeoutException) { }
+            catch (Exception ex) when (ex is TimeoutException or SocketException or IOException) { }
         }
         return [];
     }

@@ -284,14 +284,12 @@ public sealed partial class PlayerPage : Page, IDisposable
         if (VideoView is not null || _enhancedVideo is not null) return;
         // Always create a fresh VideoView whenever attaching to the visual tree so WinUI issues a live SwapChainPanel
         // and OnVideoViewInitialized synchronizes LibVLC before NotifyVideoReady() unblocks playback.
-        ViewModel.RetainedNativeVideo = null;
         var view = new LibVLCSharp.Platforms.Windows.VideoView
         {
             HorizontalAlignment = HorizontalAlignment.Stretch,
             VerticalAlignment = VerticalAlignment.Stretch,
             Margin = new Thickness(0)
         };
-        ViewModel.RetainedNativeVideo = view;
         VideoView = view;
         view.Initialized -= OnVideoViewInitialized;
         view.Initialized += OnVideoViewInitialized;
@@ -357,6 +355,7 @@ public sealed partial class PlayerPage : Page, IDisposable
         ViewModel.CustomClarityChanged = enabled => _enhancedVideo?.SetClarity(enabled, animate: true);
         ViewModel.CustomClarityBoostChanged = boost => _enhancedVideo?.SetClarityBoost(boost);
         ViewModel.CustomSeamlessTransitionRequested = () => _enhancedVideo?.BeginSeamlessTransition();
+        ViewModel.CustomSeamlessTransitionEnded = () => _enhancedVideo?.EndSeamlessTransition();
         ViewModel.CustomTelemetryProvider = () => _enhancedVideo?.TelemetrySummary;
         ViewModel.ColorRestorationPromptRequested = ShowColorRestorationPromptAsync;
         ViewModel.QualityChangeCompleted -= OnQualityChangeCompleted;
@@ -490,6 +489,7 @@ public sealed partial class PlayerPage : Page, IDisposable
         ViewModel.CustomClarityChanged = null;
         ViewModel.CustomClarityBoostChanged = null;
         ViewModel.CustomSeamlessTransitionRequested = null;
+        ViewModel.CustomSeamlessTransitionEnded = null;
         ViewModel.CustomTelemetryProvider = null;
         ViewModel.ColorRestorationPromptRequested = null;
         ViewModel.QualityChangeCompleted -= OnQualityChangeCompleted;
@@ -515,7 +515,6 @@ public sealed partial class PlayerPage : Page, IDisposable
             view.MediaPlayer = null;
             VideoStageHost.Children.Remove(view);
             VideoView = null;
-            ViewModel.RetainedNativeVideo = null;
             ViewModel.Service.MarkVideoOutputDetached();
         }
     }
@@ -546,8 +545,8 @@ public sealed partial class PlayerPage : Page, IDisposable
                 fullColorRange: request.FullColorRange,
                 masteringPeakNits: request.MasteringPeakNits,
                 aspectModeIndex: ViewModel.AspectModeIndex,
-                visibleWidth: ViewModel.Service.CurrentVideoWidth,
-                visibleHeight: ViewModel.Service.CurrentVideoHeight,
+                visibleWidth: 0,
+                visibleHeight: 0,
                 animateClarityOnFirstFrame: animateClarity);
             if (VideoView is { } view)
             {
@@ -555,7 +554,6 @@ public sealed partial class PlayerPage : Page, IDisposable
                 view.MediaPlayer = null;
                 VideoStageHost.Children.Remove(view);
                 VideoView = null;
-                ViewModel.RetainedNativeVideo = null;
                 ViewModel.Service.MarkVideoOutputDetached();
             }
             _videoSwapChainPanel = _enhancedVideo.VideoPanel;
@@ -597,8 +595,13 @@ public sealed partial class PlayerPage : Page, IDisposable
     private (double FrameCostMs, double FrameBudgetMs) ReadCustomVideoMetrics()
     {
         if (_enhancedVideo is not { } renderer) return default;
-        var frameRate = ViewModel.Service.LastSnapshot.VideoFormat?.FrameRate ?? 30;
-        return (renderer.FrameCostMs, 1000d / Math.Clamp(frameRate, 1, 240) * 0.9);
+        var snap = ViewModel.Service.LastSnapshot;
+        var baseFps = snap.RawFrameRate > 1.0
+            ? snap.RawFrameRate
+            : (snap.VideoFormat?.FrameRate is > 0 and var high ? high : 30.0);
+        var effectiveRate = snap.Rate is > 1f and <= 4f ? snap.Rate : 1.0;
+        var effectiveFps = Math.Clamp(baseFps * effectiveRate, 1.0, 240.0);
+        return (renderer.FrameCostMs, 1000d / effectiveFps * 0.9);
     }
 
     private void OnQualityChangeCompleted(object? sender, string message) => ShowOsd(message);
@@ -1077,7 +1080,7 @@ public sealed partial class PlayerPage : Page, IDisposable
             ], CancellationToken.None);
 
             if (claritySwitch.IsOn != prevClarity)
-                await ViewModel.ToggleClarityEnhancementAsync();
+                await ViewModel.SetClarityEnhancementAsync(claritySwitch.IsOn);
             if (prevHw != hwSwitch.IsOn || prevRestore != colorRestoreSwitch.IsOn || prevHdr != nativeHdrSwitch.IsOn)
             {
                 var resume = ViewModel.GetResumeRequest();

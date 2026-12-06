@@ -18,6 +18,7 @@ public sealed partial class SniffService : IDisposable
     private static readonly TimeSpan DefaultTimeout = TimeSpan.FromSeconds(22);
     private readonly DispatcherQueue? _dispatcher;
     private readonly SemaphoreSlim _gate = new(1, 1);
+    private int _disposed;
     private Canvas? _host;
     private WebView2? _webView;
     private Task<bool>? _ready;
@@ -30,8 +31,8 @@ public sealed partial class SniffService : IDisposable
 
     public void Dispose()
     {
+        if (Interlocked.Exchange(ref _disposed, 1) != 0) return;
         Detach();
-        _gate.Dispose();
     }
 
     public void Attach(Canvas host) => _host = host;
@@ -68,6 +69,7 @@ public sealed partial class SniffService : IDisposable
     internal async Task<SniffedMedia?> SniffAsync(string pageUrl, string? userAgent = null,
         Func<Uri, bool>? allowMedia = null, bool audioOnly = false, CancellationToken cancellationToken = default)
     {
+        if (Volatile.Read(ref _disposed) != 0) return null;
         if (!Uri.TryCreate(pageUrl, UriKind.Absolute, out var page) || !MediaRequestHeaders.IsHttpAddress(page)) return null;
         await _gate.WaitAsync(cancellationToken).ConfigureAwait(false);
         try
@@ -91,6 +93,7 @@ public sealed partial class SniffService : IDisposable
 
     internal async Task<string?> ReadPageHtmlAsync(Uri page, string readySelector, CancellationToken cancellationToken)
     {
+        if (Volatile.Read(ref _disposed) != 0) return null;
         if (!MediaRequestHeaders.IsHttpAddress(page)) return null;
         using var deadline = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
         deadline.CancelAfter(TimeSpan.FromSeconds(12));
@@ -142,7 +145,8 @@ public sealed partial class SniffService : IDisposable
             while (true)
             {
                 var result = await core.ExecuteScriptAsync(script).AsTask().WaitAsync(token);
-                if (result != "null") return JsonSerializer.Deserialize<string>(result);
+                if (!string.IsNullOrEmpty(result) && result != "null" && result != "undefined")
+                    return JsonSerializer.Deserialize<string>(result);
                 await Task.Delay(180, token);
             }
         }
@@ -179,6 +183,7 @@ public sealed partial class SniffService : IDisposable
                 core.DownloadStarting += (_, args) => args.Cancel = true;
                 core.PermissionRequested += (_, args) => args.State = CoreWebView2PermissionState.Deny;
                 core.LaunchingExternalUriScheme += (_, args) => args.Cancel = true;
+                core.ProcessFailed += (_, _) => ResetAfterCrash(webView);
                 RuntimeIssue = null;
                 return true;
             }
@@ -329,6 +334,17 @@ public sealed partial class SniffService : IDisposable
             }
             catch (System.Runtime.InteropServices.COMException) { }
         }
+    }
+
+    private void ResetAfterCrash(WebView2 crashed)
+    {
+        if (!ReferenceEquals(_webView, crashed)) return;
+        Diagnostics.Log("WebView2 sniffer process failed; resetting instance.");
+        _webView = null;
+        _ready = null;
+        _recent = null;
+        try { crashed.Close(); } catch { }
+        try { _host?.Children.Remove(crashed); } catch { }
     }
 
     internal static int AudioCandidateRank(SniffedMedia media) =>

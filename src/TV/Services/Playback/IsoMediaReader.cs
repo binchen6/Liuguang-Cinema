@@ -264,11 +264,12 @@ internal static class IsoMediaReader
     private static void ReadUdfFiles(Stream stream, List<(string Path, List<IsoExtent> Extents, long Size)> output)
     {
         var sector = new byte[SectorSize];
-        // Anchor Volume Descriptor Pointer (AVDP) at sector 256 (or last sector - 256).
+        // Anchor Volume Descriptor Pointer (AVDP) at sector 256, lastSector - 256, or lastSector.
         if (!ReadSector(stream, 256, sector) || ReadUdfTagId(sector) != 2)
         {
             var lastSector = stream.Length / SectorSize - 1;
-            if (lastSector <= 256 || !ReadSector(stream, lastSector, sector) || ReadUdfTagId(sector) != 2)
+            var foundAtTail = lastSector > 512 && ReadSector(stream, lastSector - 256, sector) && ReadUdfTagId(sector) == 2;
+            if (!foundAtTail && (lastSector <= 256 || !ReadSector(stream, lastSector, sector) || ReadUdfTagId(sector) != 2))
                 return;
         }
 
@@ -332,7 +333,7 @@ internal static class IsoMediaReader
         if (ctx.HasMetadataPartition)
         {
             if (!ctx.ReadLogicalBlock(stream, metadataFileBlock, metadataPartRef, blockBuf)) return;
-            var metaExtents = ReadUdfFileExtents(ctx, blockBuf, metadataPartRef, out _, out _);
+            var metaExtents = ReadUdfFileExtents(stream, ctx, blockBuf, metadataPartRef, out _, out _);
             if (metaExtents.Count == 0) return;
             ctx.MetadataFileExtents = metaExtents;
         }
@@ -389,7 +390,7 @@ internal static class IsoMediaReader
                             if (ctx.ReadLogicalBlock(stream, childBlock, childPart, fileBuf) &&
                                 ReadUdfTagId(fileBuf) is 261 or 266)
                             {
-                                var extents = ReadUdfFileExtents(ctx, fileBuf, childPart, out var infoLen, out _);
+                                var extents = ReadUdfFileExtents(stream, ctx, fileBuf, childPart, out var infoLen, out _);
                                 if (extents.Count > 0 && infoLen > 0)
                                     output.Add((full, extents, infoLen));
                             }
@@ -404,7 +405,7 @@ internal static class IsoMediaReader
 
     private static byte[] ReadUdfDirectoryData(Stream stream, UdfPartitionContext ctx, ReadOnlySpan<byte> fe, ushort icbPart)
     {
-        var extents = ReadUdfFileExtents(ctx, fe, icbPart, out var infoLen, out var inlineData);
+        var extents = ReadUdfFileExtents(stream, ctx, fe, icbPart, out var infoLen, out var inlineData);
         if (inlineData.Length > 0) return inlineData;
         if (extents.Count == 0 || infoLen <= 0) return [];
         var toRead = (int)Math.Min(infoLen, MaxDirectorySectors * SectorSize);
@@ -420,7 +421,7 @@ internal static class IsoMediaReader
         return written == toRead ? result : result[..written];
     }
 
-    private static List<IsoExtent> ReadUdfFileExtents(UdfPartitionContext ctx, ReadOnlySpan<byte> fe,
+    private static List<IsoExtent> ReadUdfFileExtents(Stream stream, UdfPartitionContext ctx, ReadOnlySpan<byte> fe,
         ushort icbPart, out long infoLength, out byte[] inlineData)
     {
         infoLength = 0;
@@ -449,6 +450,28 @@ internal static class IsoMediaReader
         var extents = new List<IsoExtent>();
         var stride = adType switch { 0 => 8, 1 => 16, 2 => 20, _ => 0 };
         if (stride == 0) return extents;
+        AppendUdfAllocationDescriptors(stream, ctx, adSpan, adType, icbPart, extents, maxContinuationHops: 64);
+        if (infoLength > 0 && extents.Count > 0)
+        {
+            long remaining = infoLength;
+            var trimmed = new List<IsoExtent>(extents.Count);
+            foreach (var ext in extents)
+            {
+                if (remaining <= 0) break;
+                var take = Math.Min(ext.Length, remaining);
+                if (take > 0) trimmed.Add(new IsoExtent(ext.Offset, take));
+                remaining -= take;
+            }
+            return trimmed;
+        }
+        return extents;
+    }
+
+    private static void AppendUdfAllocationDescriptors(Stream stream, UdfPartitionContext ctx, ReadOnlySpan<byte> adSpan,
+        int adType, ushort icbPart, List<IsoExtent> extents, int maxContinuationHops)
+    {
+        var stride = adType switch { 0 => 8, 1 => 16, 2 => 20, _ => 0 };
+        if (stride == 0) return;
 
         for (var i = 0; i + stride <= adSpan.Length; i += stride)
         {
@@ -456,7 +479,6 @@ internal static class IsoMediaReader
             var extType = rawLen >> 30;
             var len = rawLen & 0x3FFFFFFF;
             if (len == 0) break;
-            if (extType != 0) continue; // Only recorded & allocated extents
             uint block;
             ushort part = icbPart;
             if (adType == 0)
@@ -473,6 +495,21 @@ internal static class IsoMediaReader
                 block = BinaryPrimitives.ReadUInt32LittleEndian(adSpan.Slice(i + 12, 4));
                 part = BinaryPrimitives.ReadUInt16LittleEndian(adSpan.Slice(i + 16, 2));
             }
+
+            if (extType == 3)
+            {
+                // UDF Allocation Extent Descriptor (Tag 258): continuation chain for fragmented >4 GB streams.
+                if (maxContinuationHops <= 0 || len < 24 || len > 1024 * 1024) break;
+                var aedBuf = new byte[Math.Max((int)len, ctx.BlockSize)];
+                if (!ctx.ReadLogicalBlock(stream, block, part, aedBuf)) break;
+                if (ReadUdfTagId(aedBuf) != 258) break;
+                var aedLen = (int)BinaryPrimitives.ReadUInt32LittleEndian(aedBuf.AsSpan(20, 4));
+                if (aedLen <= 0 || 24 + aedLen > aedBuf.Length) break;
+                AppendUdfAllocationDescriptors(stream, ctx, aedBuf.AsSpan(24, aedLen), adType, icbPart, extents, maxContinuationHops - 1);
+                break;
+            }
+
+            if (extType != 0) continue; // Only recorded & allocated extents
 
             if (ctx.HasMetadataPartition && part == ctx.MetadataPartitionNumber && ctx.MetadataFileExtents.Count > 0)
             {
@@ -499,7 +536,6 @@ internal static class IsoMediaReader
                 extents.Add(new IsoExtent(((long)ctx.PartitionStartSector + block) * ctx.BlockSize, len));
             }
         }
-        return extents;
     }
 
     private static ushort ReadUdfTagId(ReadOnlySpan<byte> data) =>
@@ -644,7 +680,7 @@ internal sealed class IsoExtentMediaInput : MediaInput
 /// </summary>
 internal sealed class HttpRangeIsoStream : Stream
 {
-    private const int ChunkSize = 256 * 1024;
+    private const int ChunkSize = 2 * 1024 * 1024;
     private readonly HttpClient _http;
     private readonly Uri _uri;
     private readonly IReadOnlyDictionary<string, string> _headers;
@@ -672,21 +708,45 @@ internal sealed class HttpRangeIsoStream : Stream
     internal static async Task<HttpRangeIsoStream?> TryOpenAsync(Uri uri, IReadOnlyDictionary<string, string> headers, CancellationToken token)
     {
         if (uri.Scheme is not ("http" or "https")) return null;
-        var http = new HttpClient(new SocketsHttpHandler { AutomaticDecompression = System.Net.DecompressionMethods.None })
+        var http = new HttpClient(new SocketsHttpHandler
+        {
+            AutomaticDecompression = System.Net.DecompressionMethods.None,
+            AllowAutoRedirect = false,
+            PooledConnectionLifetime = TimeSpan.FromMinutes(5)
+        })
         {
             Timeout = TimeSpan.FromSeconds(15)
         };
         try
         {
-            using var req = CreateRequest(uri, headers, 0, 1);
-            using var res = await http.SendAsync(req, HttpCompletionOption.ResponseHeadersRead, token).ConfigureAwait(false);
-            if (res.StatusCode != System.Net.HttpStatusCode.PartialContent ||
-                res.Content.Headers.ContentRange?.Length is not { } totalLength || totalLength < 2048 * 17)
+            var currentUri = uri;
+            var currentHeaders = new Dictionary<string, string>(headers, StringComparer.OrdinalIgnoreCase);
+            HttpResponseMessage? res = null;
+            for (var hop = 0; hop < 5; hop++)
             {
-                http.Dispose();
-                return null;
+                using var req = CreateRequest(currentUri, currentHeaders, 0, 1);
+                res = await http.SendAsync(req, HttpCompletionOption.ResponseHeadersRead, token).ConfigureAwait(false);
+                if ((int)res.StatusCode is 301 or 302 or 303 or 307 or 308 && res.Headers.Location is { } loc &&
+                    Uri.TryCreate(currentUri, loc, out var next) && next.Scheme is "http" or "https" && next.UserInfo.Length == 0)
+                {
+                    res.Dispose();
+                    res = null;
+                    currentHeaders = new Dictionary<string, string>(TV.Services.Http.MediaRequestHeaders.ForTarget(currentHeaders, uri, next), StringComparer.OrdinalIgnoreCase);
+                    currentUri = next;
+                    continue;
+                }
+                break;
             }
-            return new HttpRangeIsoStream(http, uri, new Dictionary<string, string>(headers, StringComparer.OrdinalIgnoreCase), totalLength);
+            using (res)
+            {
+                if (res is null || res.StatusCode != System.Net.HttpStatusCode.PartialContent ||
+                    res.Content.Headers.ContentRange?.Length is not { } totalLength || totalLength < 2048 * 17)
+                {
+                    http.Dispose();
+                    return null;
+                }
+                return new HttpRangeIsoStream(http, currentUri, currentHeaders, totalLength);
+            }
         }
         catch (Exception ex) when (ex is HttpRequestException or TaskCanceledException or IOException)
         {
@@ -733,16 +793,17 @@ internal sealed class HttpRangeIsoStream : Stream
                 if (res.Content.Headers.ContentLength is { } cl && cl > expected + 4096)
                     throw new IOException("HTTP ISO 分段响应超过请求范围。");
                 using var body = res.Content.ReadAsStream(_lifetime.Token);
-                var bytes = new byte[expected];
+                using var cancelReg = _lifetime.Token.Register(() => { try { res.Dispose(); } catch { } });
+                if (_cache.Length < expected) _cache = new byte[Math.Max(expected, ChunkSize)];
                 var filled = 0;
                 while (filled < expected)
                 {
-                    var n = body.Read(bytes, filled, expected - filled);
+                    _lifetime.Token.ThrowIfCancellationRequested();
+                    var n = body.Read(_cache, filled, expected - filled);
                     if (n == 0) break;
                     filled += n;
                 }
                 if (filled == 0) throw new IOException("HTTP ISO 分段响应为空。");
-                _cache = bytes;
                 _cacheStart = fetchStart;
                 _cacheLength = filled;
             }

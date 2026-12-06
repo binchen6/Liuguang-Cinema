@@ -66,13 +66,14 @@ internal sealed class MagnetPlayback : IAsyncDisposable
             }
             if (written >= _file.Length) return;
         }
-        // MonoTorrent StreamProvider allows only one active stream per TorrentManager; serialize access and preserve playback cursor.
+        // MonoTorrent StreamProvider allows only one active stream per TorrentManager; serialize access in
+        // short bounded slices and yield between reads so SaveSelectedFileAsync never starves active playback.
         try
         {
             while (written < _file.Length)
             {
-                deadline.CancelAfter(TimeSpan.FromSeconds(45));
-                var count = (int)Math.Min(buffer.Length, _file.Length - written);
+                deadline.CancelAfter(TimeSpan.FromSeconds(15));
+                var count = (int)Math.Min(Math.Min(buffer.Length, 128 * 1024), _file.Length - written);
                 int length;
                 await _streamGate.WaitAsync(deadline.Token).ConfigureAwait(false);
                 try
@@ -98,6 +99,7 @@ internal sealed class MagnetPlayback : IAsyncDisposable
                 await output.WriteAsync(buffer.AsMemory(0, length), deadline.Token).ConfigureAwait(false);
                 written += length;
                 progress.Report(Math.Min(99, written * 100d / _file.Length));
+                await Task.Yield();
             }
         }
         catch (OperationCanceledException) when (!token.IsCancellationRequested && !_reading.IsCancellationRequested)
@@ -152,9 +154,11 @@ internal sealed class MagnetPlayback : IAsyncDisposable
             using var deadline = CancellationTokenSource.CreateLinkedTokenSource(token);
             deadline.CancelAfter(TimeSpan.FromSeconds(70));
             var torrent = await MagnetMetadataWorker.ReadAsync(address, directory, deadline.Token).ConfigureAwait(false);
+            var resolvedMagnet = await ResolveUdpTrackersAsync(magnet, deadline.Token).ConfigureAwait(false);
             if (torrent.InfoHashes.V1 is { } v1 && magnet.InfoHashes.Contains(v1) ||
                 torrent.InfoHashes.V2 is { } v2 && magnet.InfoHashes.Contains(v2))
-                return await OpenFileAsync(torrent, directory, Settings(directory), CreateFactories(), deadline.Token).ConfigureAwait(false);
+                return await OpenFileAsync(torrent, directory, Settings(directory), CreateFactories(), deadline.Token,
+                    extraTrackers: resolvedMagnet.AnnounceUrls.ToArray()).ConfigureAwait(false);
             throw new InvalidDataException("磁力元数据的哈希与输入链接不匹配。");
         }
         catch (OperationCanceledException) when (!token.IsCancellationRequested)
@@ -170,7 +174,7 @@ internal sealed class MagnetPlayback : IAsyncDisposable
     }
 
     internal static async Task<MagnetPlayback> OpenFileAsync(Torrent torrent, string directory, EngineSettings settings,
-        Factories factories, CancellationToken token, Uri? initialPeer = null)
+        Factories factories, CancellationToken token, Uri? initialPeer = null, IReadOnlyList<string>? extraTrackers = null)
     {
         ValidateFiles(torrent);
         torrent.HttpSeeds.Clear();
@@ -185,6 +189,17 @@ internal sealed class MagnetPlayback : IAsyncDisposable
                 MaximumConnections = 36,
                 AllowInitialSeeding = false
             }.ToSettings()).ConfigureAwait(false);
+            if (extraTrackers is { Count: > 0 })
+            {
+                foreach (var trackerUrl in extraTrackers)
+                {
+                    if (Uri.TryCreate(trackerUrl, UriKind.Absolute, out var trackerUri))
+                    {
+                        try { await manager.TrackerManager.AddTrackerAsync(trackerUri).ConfigureAwait(false); }
+                        catch { }
+                    }
+                }
+            }
             var playable = manager.Files.Where(file => file.Length > 0 && LocalMediaService.IsSupportedMedia(file.Path))
                 .OrderByDescending(file => file.Length).ThenBy(file => file.Path, StringComparer.Ordinal).FirstOrDefault()
                 ?? throw new NotSupportedException("磁力资源没有可播放的音频或视频。");
@@ -340,9 +355,14 @@ internal sealed class MagnetPlayback : IAsyncDisposable
     {
         if (Interlocked.Exchange(ref _disposed, 1) != 0) return;
         CancelReads();
-        _stream.Dispose();
+        var gated = false;
+        try { gated = await _streamGate.WaitAsync(TimeSpan.FromSeconds(2)).ConfigureAwait(false); }
+        catch (ObjectDisposedException) { }
+        try { _stream.Dispose(); }
+        finally { if (gated) _streamGate.Release(); }
         await StopEngineAsync(_engine, _manager).ConfigureAwait(false);
         _reading.Dispose();
+        _streamGate.Dispose();
         TryRemoveCache(_directory);
     }
 

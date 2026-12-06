@@ -31,7 +31,23 @@ public static class GitHubMirrorService
         ("国内加速 E", "https://ghfast.top/")
     ];
 
-    private static readonly ConcurrentDictionary<string, long> MirrorLatencyMs = new(StringComparer.OrdinalIgnoreCase);
+    private readonly record struct MirrorScore(long LatencyMs, long RecordedAtTick);
+    private const long MirrorScoreTtlMs = 15L * 60 * 1000;
+    private static readonly ConcurrentDictionary<string, MirrorScore> MirrorLatencyMs = new(StringComparer.OrdinalIgnoreCase);
+
+    private static long GetMirrorScore(string prefix)
+    {
+        if (!MirrorLatencyMs.TryGetValue(prefix, out var score)) return 5000L;
+        if (Environment.TickCount64 - score.RecordedAtTick > MirrorScoreTtlMs)
+        {
+            MirrorLatencyMs.TryRemove(prefix, out _);
+            return 5000L;
+        }
+        return score.LatencyMs;
+    }
+
+    private static void RecordMirrorScore(string prefix, long latencyMs) =>
+        MirrorLatencyMs[prefix] = new MirrorScore(latencyMs, Environment.TickCount64);
 
     public static bool IsGitHubUrl(string? url)
     {
@@ -57,7 +73,7 @@ public static class GitHubMirrorService
         }
 
         var orderedMirrors = ChinaMirrors
-            .OrderBy(m => MirrorLatencyMs.TryGetValue(m.Prefix, out var ms) ? ms : 5000L)
+            .OrderBy(m => GetMirrorScore(m.Prefix))
             .ToArray();
 
         if (preferMirrorsFirst)
@@ -99,10 +115,10 @@ public static class GitHubMirrorService
                 if ((int)exchange.StatusCode is >= 200 and < 300 && exchange.Payload.Content.Length > 0)
                 {
                     if (route.IsMirror)
-                        MirrorLatencyMs[route.MirrorPrefix] = sw.ElapsedMilliseconds;
+                        RecordMirrorScore(route.MirrorPrefix, sw.ElapsedMilliseconds);
                     return (SourceHttpClient.DecodeText(exchange.Payload.Content), route.Label);
                 }
-                if (route.IsMirror) MirrorLatencyMs[route.MirrorPrefix] = 30_000;
+                if (route.IsMirror) RecordMirrorScore(route.MirrorPrefix, 30_000);
                 lastError = new HttpRequestException($"{route.Label} 返回 HTTP {(int)exchange.StatusCode}", null, exchange.StatusCode);
             }
             catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
@@ -111,7 +127,7 @@ public static class GitHubMirrorService
             }
             catch (Exception ex)
             {
-                if (route.IsMirror) MirrorLatencyMs[route.MirrorPrefix] = 30_000;
+                if (route.IsMirror) RecordMirrorScore(route.MirrorPrefix, 30_000);
                 lastError = ex;
             }
         }
@@ -151,14 +167,14 @@ public static class GitHubMirrorService
                         if (!actual.Equals(expectedSha256.Trim(), StringComparison.OrdinalIgnoreCase))
                         {
                             TryDelete(partial);
-                            if (route.IsMirror) MirrorLatencyMs[route.MirrorPrefix] = 60_000;
+                            if (route.IsMirror) RecordMirrorScore(route.MirrorPrefix, 60_000);
                             lastError = new InvalidDataException($"{route.Label} 校验失败（SHA-256 不匹配）。");
                             Diagnostics.Log($"[GitHubMirror] {route.Label} SHA-256 mismatch, trying next route.");
                             continue;
                         }
                     }
 
-                    if (route.IsMirror) MirrorLatencyMs[route.MirrorPrefix] = sw.ElapsedMilliseconds;
+                    if (route.IsMirror) RecordMirrorScore(route.MirrorPrefix, sw.ElapsedMilliseconds);
                     File.Move(partial, destinationPath, overwrite: true);
                     return route.Label;
                 }
@@ -170,7 +186,7 @@ public static class GitHubMirrorService
                 catch (Exception ex)
                 {
                     TryDelete(partial);
-                    if (route.IsMirror) MirrorLatencyMs[route.MirrorPrefix] = 30_000;
+                    if (route.IsMirror) RecordMirrorScore(route.MirrorPrefix, 30_000);
                     lastError = ex;
                     Diagnostics.Log($"[GitHubMirror] {route.Label} failed: {ex.GetType().Name} - {ex.Message}");
                 }
@@ -211,11 +227,12 @@ public static class GitHubMirrorService
         var sw = Stopwatch.StartNew();
         var lastReport = 0L;
 
+        using var readCts = CancellationTokenSource.CreateLinkedTokenSource(token);
         while (true)
         {
-            using var readCts = CancellationTokenSource.CreateLinkedTokenSource(token);
             readCts.CancelAfter(TimeSpan.FromSeconds(15));
             var read = await source.ReadAsync(buffer.AsMemory(0, buffer.Length), readCts.Token).ConfigureAwait(false);
+            readCts.CancelAfter(Timeout.InfiniteTimeSpan);
             if (read == 0) break;
             downloaded += read;
             if (downloaded > maxBytes)

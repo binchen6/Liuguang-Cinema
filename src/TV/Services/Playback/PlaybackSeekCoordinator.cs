@@ -26,25 +26,23 @@ internal sealed class PlaybackSeekCoordinator
     private bool _seekLockActive;
     private long _seekTargetMs;
     private long _seekGeneration;
+    private long _seekCommittedAtMs;
     private long _seekLockUntilMs;
     private long _postSeekGraceUntilMs;
     private long _bufferingStartedMs = -1;
 
     private long _lastProgressMs = -1;
     private long _lastProgressAtMs;
-    private int _stallEvents;
-    private long _stallWindowStartMs;
     private int _rollingStallCount;
     private long _rollingStallWindowStartMs;
     private bool _stallCountedForCurrentBuffering;
 
     public bool IsDragging => _isDragging;
     public bool ManualPaused => _manualPaused;
-    public bool HasPlayedMedia => _hasPlayedMedia;
     public long ActiveSeekTargetMs => _seekLockActive ? _seekTargetMs : -1;
     public bool IsInSeekGracePeriod(long nowMs) => _isDragging || nowMs < _postSeekGraceUntilMs;
 
-    public void Reset(long nowMs, long startPositionMs = 0, bool paused = false, long lockWindowMs = SeekCommitWindowMs)
+    public void Reset(long nowMs, long startPositionMs = 0, bool paused = false, long lockWindowMs = SeekCommitWindowMs, long currentSeekGeneration = 0)
     {
         var effectiveLock = Math.Max(SeekCommitWindowMs, lockWindowMs);
         _isDragging = false;
@@ -55,17 +53,22 @@ internal sealed class PlaybackSeekCoordinator
         _pauseOverrideUntilMs = 0;
         _seekLockActive = startPositionMs > 0;
         _seekTargetMs = Math.Max(0, startPositionMs);
-        _seekGeneration = 0;
+        _seekGeneration = Math.Max(0, currentSeekGeneration);
+        _seekCommittedAtMs = nowMs;
         _seekLockUntilMs = startPositionMs > 0 ? nowMs + effectiveLock : 0;
         _postSeekGraceUntilMs = nowMs + Math.Max(PostSeekStallGraceMs, effectiveLock);
         _bufferingStartedMs = -1;
         _lastProgressMs = Math.Max(0, startPositionMs);
         _lastProgressAtMs = nowMs;
-        _stallEvents = 0;
-        _stallWindowStartMs = 0;
         _rollingStallCount = 0;
         _rollingStallWindowStartMs = 0;
         _stallCountedForCurrentBuffering = false;
+    }
+
+    public void SyncPauseIntent(bool paused)
+    {
+        _manualPaused = paused;
+        _pauseOverrideActive = false;
     }
 
     public void BeginDrag() => _isDragging = true;
@@ -79,6 +82,7 @@ internal sealed class PlaybackSeekCoordinator
         _seekLockActive = true;
         _seekTargetMs = clamped;
         _seekGeneration = seekGeneration;
+        _seekCommittedAtMs = nowMs;
         _seekLockUntilMs = nowMs + effectiveLock;
         _postSeekGraceUntilMs = nowMs + Math.Max(PostSeekStallGraceMs, effectiveLock);
         // Reset progress baseline immediately so backward seeks NEVER look like a stall!
@@ -117,7 +121,6 @@ internal sealed class PlaybackSeekCoordinator
         bool ShowBuffering,
         long DisplayPositionMs,
         bool ShouldUpdatePosition,
-        bool SuggestLowerQuality,
         int StallEventsInWindow = 0);
 
     public TickDecision EvaluateTick(PlayerSnapshot snapshot, long currentUiPositionMs, long nowMs, bool isLocalFile)
@@ -151,7 +154,14 @@ internal sealed class PlaybackSeekCoordinator
             if (_seekLockActive)
             {
                 var generationCaughtUp = snapshot.SeekGeneration >= _seekGeneration;
-                var nearTarget = Math.Abs(snapshot.TimeMs - _seekTargetMs) <= SeekMatchToleranceMs;
+                // Scale forward landing tolerance with playback speed so 1.5x-2.0x seeks never stay locked
+                // after PlaybackPositionSync has already settled on the new clock.
+                var effectiveRate = snapshot.Rate is > 1f and <= 4f ? snapshot.Rate : 1f;
+                var elapsedSinceCommit = Math.Max(0, nowMs - _seekCommittedAtMs);
+                var forwardToleranceMs = Math.Max(SeekMatchToleranceMs,
+                    (long)Math.Round(SeekMatchToleranceMs + elapsedSinceCommit * effectiveRate));
+                var nearTarget = snapshot.TimeMs >= _seekTargetMs - SeekMatchToleranceMs &&
+                                 snapshot.TimeMs <= _seekTargetMs + forwardToleranceMs;
                 if ((generationCaughtUp && nearTarget && !snapshot.PositionPending && snapshot.State is VLCState.Playing or VLCState.Paused) ||
                     nowMs >= _seekLockUntilMs && !snapshot.PositionPending)
                 {
@@ -205,7 +215,6 @@ internal sealed class PlaybackSeekCoordinator
         }
 
         // 5. Non-invasive stall telemetry (fed to unified AdaptivePlaybackController; NEVER forces SetPause!)
-        var suggestLowerQuality = false;
         if (_rollingStallWindowStartMs > 0 && nowMs - _rollingStallWindowStartMs > 60_000)
         {
             _rollingStallCount = 0;
@@ -227,24 +236,9 @@ internal sealed class PlaybackSeekCoordinator
             {
                 _rollingStallCount++;
             }
-
-            if (nowMs - _stallWindowStartMs > 90_000)
-            {
-                _stallEvents = 1;
-                _stallWindowStartMs = nowMs;
-            }
-            else
-            {
-                _stallEvents++;
-            }
-            if (_stallEvents >= 3)
-            {
-                _stallEvents = 0;
-                suggestLowerQuality = true;
-            }
         }
 
-        return new TickDecision(effectivePlaying, showBuffering, displayPos, shouldUpdatePos, suggestLowerQuality, _rollingStallCount);
+        return new TickDecision(effectivePlaying, showBuffering, displayPos, shouldUpdatePos, _rollingStallCount);
     }
 
     public static long NowMs() => Stopwatch.GetTimestamp() * 1000L / Stopwatch.Frequency;

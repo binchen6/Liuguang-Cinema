@@ -258,9 +258,12 @@ internal static class MediaColorProbe
         int? dolbyBlCompat = null;
 
         // Scan bounded EBML header/Tracks window for Matroska Colour (0x55B0) and Dolby dvcC/dvvC extra data.
+        // Stop immediately at the first Cluster (0x1F43B675) so compressed media payloads never trigger false positives.
         var pos = 0;
         while (pos + 4 < data.Length)
         {
+            if (data[pos] == 0x1F && data[pos + 1] == 0x43 && data[pos + 2] == 0xB6 && data[pos + 3] == 0x75)
+                break;
             if (data[pos] == 0x55 && data[pos + 1] == 0xB0) // Colour element
             {
                 var p = pos + 2;

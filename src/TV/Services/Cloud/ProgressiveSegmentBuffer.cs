@@ -130,6 +130,34 @@ internal sealed class ProgressiveSegmentBuffer : IDisposable
 
     internal Stream OpenStream() => new Reader(this);
 
+    /// <summary>
+    /// Non-destructively copies a completed, error-free segment into a standalone byte array so
+    /// preview requests can borrow already-prefetched HLS segments without consuming or racing
+    /// the main playback reader.
+    /// </summary>
+    internal bool TryCopyCompleted(out byte[] data, out string contentType)
+    {
+        lock (_sync)
+        {
+            if (_disposed || !_completed || _error is not null || _length <= 0)
+            {
+                data = [];
+                contentType = ContentType;
+                return false;
+            }
+            data = GC.AllocateUninitializedArray<byte>(_length);
+            var copied = 0;
+            for (var i = 0; i < _chunks.Count && copied < _length; i++)
+            {
+                var part = Math.Min(ChunkSize, _length - copied);
+                _chunks[i].AsSpan(0, part).CopyTo(data.AsSpan(copied, part));
+                copied += part;
+            }
+            contentType = ContentType;
+            return true;
+        }
+    }
+
     public void Dispose()
     {
         lock (_sync)

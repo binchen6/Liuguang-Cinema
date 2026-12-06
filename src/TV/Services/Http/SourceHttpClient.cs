@@ -206,11 +206,8 @@ public sealed class SourceHttpClient : IDisposable
         timeout.CancelAfter(requestTimeout ?? TimeSpan.FromMilliseconds(1200));
         try
         {
-            var scopedHeaders = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
-            if (headers is not null)
-                foreach (var (k, v) in headers) scopedHeaders[k] = v;
-            scopedHeaders["Range"] = $"bytes=0-{maxBytes - 1}";
-            using var response = await SendFollowingAsync(HttpMethod.Get, uri, scopedHeaders, null, true, timeout.Token).ConfigureAwait(false);
+            using var response = await SendFollowingAsync(HttpMethod.Get, uri, headers, null, true, timeout.Token,
+                range: new RangeHeaderValue(0, maxBytes - 1)).ConfigureAwait(false);
             if (!response.IsSuccessStatusCode) return null;
             await using var stream = await response.Content.ReadAsStreamAsync(timeout.Token).ConfigureAwait(false);
             var buffer = new byte[maxBytes];
@@ -259,7 +256,7 @@ public sealed class SourceHttpClient : IDisposable
             using (var head = await SendFollowingAsync(HttpMethod.Head, uri, headers, null, true, timeout.Token).ConfigureAwait(false))
             {
                 if (head.IsSuccessStatusCode && !IsGenericMediaType(head.Content.Headers.ContentType?.MediaType))
-                    return HlsManifest.RecognizeResponse(uri.AbsoluteUri, head.Content.Headers.ContentType?.MediaType);
+                    return HlsManifest.RecognizeResponse((head.RequestMessage?.RequestUri ?? uri).AbsoluteUri, head.Content.Headers.ContentType?.MediaType);
                 if (head.StatusCode is HttpStatusCode.NotFound or HttpStatusCode.Gone) return null;
             }
 

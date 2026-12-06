@@ -90,7 +90,7 @@ internal static class HlsPlaylistCleaner
                 omit[i] = true;
                 if (scteLine >= 0) omit[scteLine] = true;
             }
-            else if (line == "#EXT-X-CUE-IN" || line == "#EXT-X-CUE-IN:")
+            else if (line == "#EXT-X-CUE-IN" || line.StartsWith("#EXT-X-CUE-IN:", StringComparison.Ordinal))
             {
                 if (ended || cueStart < 0 || cueStart == segments.Count || durationLine >= 0) return new(manifest);
                 cueRanges.Add((cueStart, segments.Count));

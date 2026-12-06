@@ -63,6 +63,7 @@ public sealed record SiteSession(
 public sealed class SiteSessionStore
 {
     private static readonly TimeSpan DefaultTtl = TimeSpan.FromHours(12);
+    private const int MaxCacheEntries = 256;
     private readonly DatabaseService _database;
     private readonly ConcurrentDictionary<string, SiteSession?> _cache = new(StringComparer.OrdinalIgnoreCase);
 
@@ -89,28 +90,28 @@ public sealed class SiteSessionStore
             var raw = await _database.GetSettingAsync(SettingKey(origin), token).ConfigureAwait(false);
             if (string.IsNullOrWhiteSpace(raw))
             {
-                _cache[origin] = null;
+                CacheValue(origin, null);
                 return null;
             }
             var plain = SecretStore.Unprotect(raw);
             if (string.IsNullOrWhiteSpace(plain))
             {
-                _cache[origin] = null;
+                CacheValue(origin, null);
                 return null;
             }
             var session = JsonSerializer.Deserialize<SiteSession>(plain);
             if (session is null || session.IsExpired || string.IsNullOrWhiteSpace(session.CookieHeader))
             {
-                _cache[origin] = null;
+                CacheValue(origin, null);
                 return null;
             }
-            _cache[origin] = session;
+            CacheValue(origin, session);
             return session;
         }
         catch (Exception ex) when (ex is not OperationCanceledException)
         {
             Diagnostics.Log($"读取站点验证会话失败 ({origin}): {ex.GetType().Name}");
-            _cache[origin] = null;
+            CacheValue(origin, null);
             return null;
         }
     }
@@ -121,7 +122,7 @@ public sealed class SiteSessionStore
         var origin = NormalizeOrigin(uri);
         var now = DateTimeOffset.UtcNow;
         var session = new SiteSession(origin, cookieHeader.Trim(), userAgent.Trim(), now, now.Add(ttl ?? DefaultTtl));
-        _cache[origin] = session;
+        CacheValue(origin, session);
         try
         {
             var json = JsonSerializer.Serialize(session);
@@ -136,7 +137,7 @@ public sealed class SiteSessionStore
     public async Task ClearAsync(Uri uri, CancellationToken token = default)
     {
         var origin = NormalizeOrigin(uri);
-        _cache[origin] = null;
+        _cache.TryRemove(origin, out _);
         try
         {
             await _database.SetSettingAsync(SettingKey(origin), string.Empty, token).ConfigureAwait(false);
@@ -172,6 +173,25 @@ public sealed class SiteSessionStore
             }
         }
         return string.Join("; ", map.Select(pair => $"{pair.Key}={pair.Value}"));
+    }
+
+    private void CacheValue(string origin, SiteSession? session)
+    {
+        if (_cache.Count >= MaxCacheEntries)
+        {
+            foreach (var pair in _cache)
+            {
+                if (pair.Value is null || pair.Value.IsExpired)
+                    _cache.TryRemove(pair.Key, out _);
+            }
+            if (_cache.Count >= MaxCacheEntries)
+            {
+                foreach (var pair in _cache.OrderBy(p => p.Value?.SavedAt ?? DateTimeOffset.MinValue).Take(_cache.Count - (MaxCacheEntries - 64)))
+                    _cache.TryRemove(pair.Key, out _);
+            }
+        }
+        if (session is null && _cache.Count >= MaxCacheEntries) return;
+        _cache[origin] = session;
     }
 
     private static string SettingKey(string origin) =>

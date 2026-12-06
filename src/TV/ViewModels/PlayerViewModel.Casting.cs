@@ -147,10 +147,12 @@ public sealed partial class PlayerViewModel
         NotifyCastChanged();
         await cast.DisposeAsync();
         if (!resume || !active || _followingCast || generation != _loadGeneration || _request is not { } current) return;
-        if (_services.Player.CurrentRequest is not null)
+        if (_services.Player.CurrentRequest is { } loaded &&
+            string.Equals(loaded.Url, _resolvedMedia?.Url, StringComparison.Ordinal))
         {
             var now = PlaybackSeekCoordinator.NowMs();
-            _seek.Reset(now, position);
+            var gen = _services.Player.LastSnapshot.SeekGeneration;
+            _seek.Reset(now, position, currentSeekGeneration: gen);
             var seek = _services.Player.Seek(position);
             _seek.CommitSeek(position, (long)DurationMs, seek, now);
             _services.Player.SetVolume(Volume);
@@ -181,5 +183,9 @@ public sealed partial class PlayerViewModel
     private PlayerSnapshot CurrentTransportSnapshot() =>
         _outgoingCast is { Connected: true } cast ? cast.Snapshot() : _services.Player.LastSnapshot;
 
-    internal void SetReceivedCastPause(bool paused) => SetTransportPause(paused);
+    internal void SetReceivedCastPause(bool paused)
+    {
+        _seek.SyncPauseIntent(paused);
+        SetTransportPause(paused);
+    }
 }

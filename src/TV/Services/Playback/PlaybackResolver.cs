@@ -355,7 +355,6 @@ public sealed class PlaybackResolver(AppServices services)
                         request.Url = services.Cloud.ProxyMedia(new CloudPlayResult(payload.FinalUri.AbsoluteUri, headers,
                             DashManifest.ContentType), selected);
                         request.Headers.Clear();
-                        foreach (var (name, value) in headers) request.Headers[name] = value;
                         return request;
                     }
                 }

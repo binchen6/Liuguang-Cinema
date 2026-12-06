@@ -18,7 +18,10 @@ internal static class MagnetMetadataWorker
     internal static async Task<Torrent> ReadAsync(string address, string directory, CancellationToken token)
     {
         using var job = CreateLimitedJob();
-        var start = new ProcessStartInfo(Path.Combine(AppContext.BaseDirectory, "TV.exe"))
+        var exePath = Environment.ProcessPath;
+        if (string.IsNullOrWhiteSpace(exePath) || !File.Exists(exePath))
+            exePath = Path.Combine(AppContext.BaseDirectory, "TV.exe");
+        var start = new ProcessStartInfo(exePath)
         {
             WorkingDirectory = directory,
             UseShellExecute = false,

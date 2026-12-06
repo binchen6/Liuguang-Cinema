@@ -76,6 +76,20 @@ internal sealed class CloudBlockCache : IDisposable
             }
         }
 
+        public bool TryShareAvailable(int offset, int maxLength, out ReadOnlyMemory<byte> bytes)
+        {
+            lock (_sync)
+            {
+                bytes = default;
+                if (_recycled || _error is not null || offset < 0 || maxLength <= 0) return false;
+                var available = Math.Min(maxLength, _written - offset);
+                if (available <= 0) return false;
+                _sharedWithClient = true;
+                bytes = Buffer.AsMemory(offset, available);
+                return true;
+            }
+        }
+
         public void Append(ReadOnlySpan<byte> data)
         {
             List<TaskCompletionSource<bool>>? toNotify = null;
@@ -426,6 +440,34 @@ internal sealed class CloudBlockCache : IDisposable
         return chunks;
     }
 
+    /// <summary>
+    /// Returns a contiguous resident cached prefix starting at <paramref name="start"/> (capped by
+    /// <paramref name="maxEndInclusive"/> and <paramref name="maxBytes"/>) without triggering any upstream I/O
+    /// or evicting playback blocks. Allows preview decoders issuing open-ended Range: bytes=X- requests
+    /// to reuse already-buffered bytes cleanly.
+    /// </summary>
+    internal List<ReadOnlyMemory<byte>>? TryGetCachedPrefix(long start, long maxEndInclusive, long maxBytes, out long actualEndInclusive)
+    {
+        actualEndInclusive = start - 1;
+        if (IsDisposed || start < 0 || maxEndInclusive < start || start >= _totalLength || maxBytes <= 0) return null;
+        var limitEnd = Math.Min(Math.Min(maxEndInclusive, _totalLength - 1), start + maxBytes - 1);
+        var chunks = new List<ReadOnlyMemory<byte>>();
+        var cursor = start;
+        while (cursor <= limitEnd)
+        {
+            var index = cursor / _blockSize;
+            var offset = (int)(cursor % _blockSize);
+            var length = (int)Math.Min(_blockSize - offset, limitEnd - cursor + 1);
+            if (!_blocks.TryGetValue(index, out var block) || !block.TryShareAvailable(offset, length, out var bytes))
+                break;
+            chunks.Add(bytes);
+            cursor += bytes.Length;
+            actualEndInclusive = cursor - 1;
+            if (bytes.Length < length) break;
+        }
+        return chunks.Count > 0 ? chunks : null;
+    }
+
     public Stream OpenRangeStream(long start, long endInclusive) => new RangeReaderStream(this, start, endInclusive);
 
     internal void NotifyDemandBlock(long blockIndex, int offsetInBlock = 0)
@@ -577,11 +619,14 @@ internal sealed class CloudBlockCache : IDisposable
         if (!isDemand) Interlocked.Increment(ref _inflightPrefetches);
         try
         {
-            await _providerGate.WaitAsync(token).ConfigureAwait(false);
-            acquired = true;
             var maxAttempts = isDemand ? 4 : 3;
             for (var attempt = 0; attempt < maxAttempts; attempt++)
             {
+                if (!acquired)
+                {
+                    await _providerGate.WaitAsync(token).ConfigureAwait(false);
+                    acquired = true;
+                }
                 try
                 {
                     token.ThrowIfCancellationRequested();
@@ -623,6 +668,8 @@ internal sealed class CloudBlockCache : IDisposable
 
                     if (_refresh is not null && (int)response.StatusCode is 401 or 403 or 412)
                     {
+                        acquired = false;
+                        try { _providerGate.Release(); } catch (ObjectDisposedException) { }
                         await RefreshUpstreamAsync(currentUri, token).ConfigureAwait(false);
                         continue;
                     }
@@ -630,7 +677,10 @@ internal sealed class CloudBlockCache : IDisposable
                     if (response.StatusCode == HttpStatusCode.TooManyRequests || (int)response.StatusCode >= 500)
                     {
                         ThrottleDown();
-                        await Task.Delay(RetryDelay(attempt, response.Headers.RetryAfter?.Delta), token).ConfigureAwait(false);
+                        var delay = RetryDelay(attempt, response.Headers.RetryAfter?.Delta);
+                        acquired = false;
+                        try { _providerGate.Release(); } catch (ObjectDisposedException) { }
+                        await Task.Delay(delay, token).ConfigureAwait(false);
                         continue;
                     }
 
@@ -651,6 +701,11 @@ internal sealed class CloudBlockCache : IDisposable
                 catch (Exception ex) when (attempt + 1 < maxAttempts && !token.IsCancellationRequested &&
                     ex is IOException or HttpRequestException or OperationCanceledException)
                 {
+                    if (acquired)
+                    {
+                        acquired = false;
+                        try { _providerGate.Release(); } catch (ObjectDisposedException) { }
+                    }
                     await Task.Delay(RetryDelay(attempt, null), token).ConfigureAwait(false);
                 }
             }
@@ -663,7 +718,10 @@ internal sealed class CloudBlockCache : IDisposable
         }
         finally
         {
-            if (acquired) _providerGate.Release();
+            if (acquired)
+            {
+                try { _providerGate.Release(); } catch (ObjectDisposedException) { }
+            }
             if (!isDemand)
             {
                 Interlocked.Decrement(ref _inflightPrefetches);
