@@ -18,6 +18,7 @@ public abstract class Spider {
 
     public void init(Context context) throws Exception { }
     public void init(Context context, String extend) throws Exception { init(context); }
+    public void initApi(SpiderApi api) { }
     public String homeContent(boolean filter) throws Exception { return ""; }
     public String homeVideoContent() throws Exception { return ""; }
     public String categoryContent(String tid, String pg, boolean filter, HashMap<String, String> extend) throws Exception { return ""; }

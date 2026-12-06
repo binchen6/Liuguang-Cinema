@@ -18,4 +18,11 @@ public class KeyEvent {
     public int getMetaState() {return metaState;}
     public long getDownTime() {return downTime;}
     public long getEventTime() {return eventTime;}
+
+    public interface Callback {
+        boolean onKeyDown(int keyCode, KeyEvent event);
+        boolean onKeyLongPress(int keyCode, KeyEvent event);
+        boolean onKeyUp(int keyCode, KeyEvent event);
+        boolean onKeyMultiple(int keyCode, int count, KeyEvent event);
+    }
 }

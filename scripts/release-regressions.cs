@@ -4419,6 +4419,25 @@ await RepositoryAdaptationRegressions.RunAsync(args[0], Check);
           updateIss.Contains(".opus", StringComparison.OrdinalIgnoreCase) &&
           updateIss.Contains(".mp3", StringComparison.OrdinalIgnoreCase),
         "installer/TV-Update.iss registers ISO and lossless/compressed audio associations matching TV.iss");
+
+    // 7. 7-repo live sweep fixes: GuaziVodProvider csp_Gz360, JsSpiderClient base64-zlib drpy rule inflation, Bilibili WBI/buvid3 detail/search
+    Check(GuaziVodProvider.Supports(new SourceSite { Type = 3, Api = "csp_Gz360" }),
+        "GuaziVodProvider natively supports csp_Gz360 sites from Feimao and Xiaosa");
+
+    using (var zlibBuf = new MemoryStream())
+    {
+        using (var zs = new System.IO.Compression.ZLibStream(zlibBuf, System.IO.Compression.CompressionLevel.Fastest, leaveOpen: true))
+            zs.Write(Encoding.UTF8.GetBytes("var rule = { title: '静月', host: 'https://example.invalid' };"));
+        var b64Zlib = Convert.ToBase64String(zlibBuf.ToArray());
+        var inflatedRule = JsSpiderClient.TryDecompressDrpyScript(b64Zlib);
+        Check(inflatedRule.Contains("title: '静月'", StringComparison.Ordinal),
+            "JsSpiderClient.TryDecompressDrpyScript transparently inflates base64-zlib drpy2 rule payloads");
+    }
+
+    var biliProviderSrc = File.ReadAllText(Path.Combine(Directory.GetCurrentDirectory(), "src", "TV", "Services", "Vod", "Native", "BilibiliVodProvider.cs"));
+    Check(biliProviderSrc.Contains("ReadWbiApiAsync(site, \"/x/web-interface/view\"", StringComparison.Ordinal) &&
+          biliProviderSrc.Contains("ReadWbiApiAsync(site, \"/x/web-interface/wbi/search/type\"", StringComparison.Ordinal),
+        "BilibiliVodProvider signs public search and detail requests with buvid3 and WBI to prevent HTTP 412");
 }
 
 Console.WriteLine($"{checks} checks passed");

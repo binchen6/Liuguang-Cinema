@@ -11,4 +11,8 @@ public class Paint {
     public void setStyle(Style style) {}
     public void setStrokeWidth(float width) {}
     public void setTextSize(float textSize) {}
+    private Shader shader;
+    public Shader setShader(Shader shader) { this.shader = shader; return shader; }
+    public Shader getShader() { return shader; }
+    public float measureText(String text) { return text == null ? 0f : text.length() * 12f; }
 }

@@ -1,5 +1,6 @@
 using System.Collections.Concurrent;
 using System.Globalization;
+using System.IO.Compression;
 using System.Security.Cryptography;
 using System.Text;
 using System.Text.Json;
@@ -186,10 +187,21 @@ public sealed partial class JsSpiderClient
     private async Task<(string Key, string Source)> LoadScriptAsync(SourceSite site, CancellationToken token)
     {
         var ext = ExtractExtString(site.Ext);
-        var target = site.Api.Contains("drpy", StringComparison.OrdinalIgnoreCase) && !string.IsNullOrWhiteSpace(ext)
-            ? ext
-            : site.Api.Trim();
+        var preferExt = !string.IsNullOrWhiteSpace(ext) &&
+            (site.Api.Contains("drpy", StringComparison.OrdinalIgnoreCase) ||
+             (IsJsAddress(site.Api) && IsJsAddress(ext)));
+        var target = preferExt ? ext : site.Api.Trim();
 
+        var loaded = await LoadRawScriptTargetAsync(site, target, token).ConfigureAwait(false);
+        if (!preferExt && !string.IsNullOrWhiteSpace(ext) && LooksLikeDrpyRuntime(loaded.Source))
+        {
+            return await LoadRawScriptTargetAsync(site, ext, token).ConfigureAwait(false);
+        }
+        return loaded;
+    }
+
+    private async Task<(string Key, string Source)> LoadRawScriptTargetAsync(SourceSite site, string target, CancellationToken token)
+    {
         // Inline rule script directly in ext
         if (target.Contains("var rule", StringComparison.Ordinal) || target.TrimStart().StartsWith('{'))
             return (site.Key, target);
@@ -224,6 +236,7 @@ public sealed partial class JsSpiderClient
                 try
                 {
                     text = await DownloadScriptWithMirrorsAsync(uri.AbsoluteUri, token).ConfigureAwait(false);
+                    text = TryDecompressDrpyScript(text);
                     ValidateScript(text, target);
                     Directory.CreateDirectory(Path.GetDirectoryName(cacheFile)!);
                     await File.WriteAllTextAsync(cacheFile, text, Encoding.UTF8, token).ConfigureAwait(false);
@@ -239,10 +252,52 @@ public sealed partial class JsSpiderClient
             throw new InvalidDataException($"不支持的 JS 爬虫地址：{target}");
         }
 
+        text = TryDecompressDrpyScript(text);
         ValidateScript(text, target);
         var hash = Convert.ToHexString(SHA256.HashData(Encoding.UTF8.GetBytes(text)))[..16];
         _scriptCache[target] = new CachedScript(text, hash, DateTimeOffset.UtcNow);
         return (target, text);
+    }
+
+    private static bool LooksLikeDrpyRuntime(string source)
+    {
+        if (string.IsNullOrWhiteSpace(source)) return false;
+        var head = source.Length > 2048 ? source[..2048] : source;
+        return head.Contains("drpy-core", StringComparison.OrdinalIgnoreCase) ||
+               head.Contains("drpy2", StringComparison.OrdinalIgnoreCase) ||
+               (head.Contains("cheerio.min.js", StringComparison.OrdinalIgnoreCase) &&
+                head.Contains("crypto-js.js", StringComparison.OrdinalIgnoreCase));
+    }
+
+    internal static string TryDecompressDrpyScript(string raw)
+    {
+        var trimmed = raw.TrimStart('\uFEFF').Trim();
+        // Zlib streams start with 0x78 (0x01/0x5E/0x9C/0xDA), whose Base64 prefix is eA/eF/eJ/eN.
+        if (trimmed.Length < 16 || trimmed.Length > 4 * 1024 * 1024 ||
+            trimmed[0] != 'e' || trimmed[1] is not ('A' or 'F' or 'J' or 'N') ||
+            trimmed.Contains('\n') || trimmed.Contains(' '))
+            return raw;
+        try
+        {
+            var compressed = Convert.FromBase64String(trimmed);
+            if (compressed.Length < 6 || compressed[0] != 0x78) return raw;
+            using var input = new MemoryStream(compressed, writable: false);
+            using var zlib = new ZLibStream(input, CompressionMode.Decompress);
+            using var output = new MemoryStream();
+            var buffer = new byte[16384];
+            int read;
+            while ((read = zlib.Read(buffer, 0, buffer.Length)) > 0)
+            {
+                if (output.Length + read > 4 * 1024 * 1024) return raw;
+                output.Write(buffer, 0, read);
+            }
+            var inflated = Encoding.UTF8.GetString(output.ToArray());
+            return string.IsNullOrWhiteSpace(inflated) ? raw : inflated;
+        }
+        catch (Exception)
+        {
+            return raw;
+        }
     }
 
     private async Task<string> DownloadScriptWithMirrorsAsync(string url, CancellationToken token)

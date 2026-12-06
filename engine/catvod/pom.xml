@@ -64,7 +64,7 @@
             <include>com/github/catvod/bean/**/*.java</include><include>com/github/catvod/crawler/**/*.java</include>
             <include>com/github/catvod/net/**/*.java</include><include>com/github/catvod/spider/**/*.java</include>
             <include>com/github/catvod/utils/**/*.java</include><include>com/github/catvod/api/AliYun.java</include><include>com/github/catvod/api/QuarkApi.java</include><include>com/github/catvod/api/UCApi.java</include>
-            <include>tv/engine/**/*.java</include><include>android/**/*.java</include>
+            <include>tv/engine/**/*.java</include><include>android/**/*.java</include><include>dalvik/**/*.java</include>
           </includes>
           <excludes>
             <exclude>**/JSDemo.java</exclude><exclude>**/WebDAV.java</exclude><exclude>**/Market.java</exclude>

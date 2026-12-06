@@ -629,7 +629,7 @@ final class ExternalJarLoader {
         private static final String[] PARENT_FIRST_PREFIXES = {
             "java.", "javax.", "jdk.", "sun.", "com.sun.",
             "org.w3c.", "org.xml.", "org.ietf.", "org.jcp.",
-            "android.", "androidx.",
+            "android.", "androidx.", "dalvik.",
             "okhttp3.", "okio.",
             "com.google.gson.", "org.json.",
             "org.jsoup.", "cn.wanghaomiao.",

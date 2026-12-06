@@ -10,7 +10,9 @@ import java.util.zip.ZipEntry;
 import java.util.zip.ZipFile;
 import java.util.zip.ZipOutputStream;
 import org.objectweb.asm.ClassReader;
+import org.objectweb.asm.ClassVisitor;
 import org.objectweb.asm.ClassWriter;
+import org.objectweb.asm.MethodVisitor;
 import org.objectweb.asm.Opcodes;
 
 /** Rebuilds JVM verification frames using class metadata, without loading source classes. */
@@ -82,10 +84,66 @@ final class JvmFrameRepair {
     }
 
     private byte[] frames(byte[] bytes) {
+        var reader = new ClassReader(bytes);
+        var privateMethods = new HashSet<String>();
+        var needsV18 = new boolean[]{false};
+        var isIface = (reader.getAccess() & Opcodes.ACC_INTERFACE) != 0;
+        reader.accept(new ClassVisitor(Opcodes.ASM9) {
+            @Override
+            public MethodVisitor visitMethod(int access, String name, String descriptor, String signature, String[] exceptions) {
+                if ((access & Opcodes.ACC_PRIVATE) != 0) privateMethods.add(name + descriptor);
+                if (isIface && !"<clinit>".equals(name) && (access & Opcodes.ACC_ABSTRACT) == 0) needsV18[0] = true;
+                return new MethodVisitor(Opcodes.ASM9) {
+                    @Override
+                    public void visitMethodInsn(int opcode, String owner, String mName, String mDesc, boolean isInterface) {
+                        if ((opcode == Opcodes.INVOKESTATIC || opcode == Opcodes.INVOKESPECIAL) &&
+                                !isInterface && owner != null && !array(owner) && type(owner).isInterface) {
+                            needsV18[0] = true;
+                        }
+                    }
+                };
+            }
+        }, ClassReader.SKIP_DEBUG | ClassReader.SKIP_FRAMES);
+
         var writer = new ClassWriter(ClassWriter.COMPUTE_FRAMES | ClassWriter.COMPUTE_MAXS) {
             @Override protected String getCommonSuperClass(String first, String second) { return common(first, second); }
         };
-        new ClassReader(bytes).accept(writer, ClassReader.SKIP_FRAMES);
+        var className = reader.getClassName();
+        var superName = reader.getSuperName();
+        var repair = new ClassVisitor(Opcodes.ASM9, writer) {
+            @Override
+            public void visit(int version, int access, String name, String signature, String sup, String[] interfaces) {
+                int major = version & 0xFFFF;
+                int effective = needsV18[0] && major < Opcodes.V1_8 ? Opcodes.V1_8 : version;
+                super.visit(effective, access, name, signature, sup, interfaces);
+            }
+
+            @Override
+            public MethodVisitor visitMethod(int access, String name, String descriptor, String signature, String[] exceptions) {
+                var next = super.visitMethod(access, name, descriptor, signature, exceptions);
+                return new MethodVisitor(Opcodes.ASM9, next) {
+                    @Override
+                    public void visitMethodInsn(int opcode, String owner, String mName, String mDesc, boolean isInterface) {
+                        String targetOwner = owner;
+                        boolean targetInterface = isInterface;
+                        // DEX invoke-super may name the subclass itself; JVM invokespecial requires the superclass to avoid self-recursion.
+                        if (opcode == Opcodes.INVOKESPECIAL && superName != null && !isIface &&
+                                className.equals(targetOwner) && !"<init>".equals(mName) &&
+                                !privateMethods.contains(mName + mDesc)) {
+                            targetOwner = superName;
+                        }
+                        // DEX invoke-static/invoke-super does not tag interface owners; JVM 8+ requires InterfaceMethodref.
+                        if ((opcode == Opcodes.INVOKESTATIC || opcode == Opcodes.INVOKESPECIAL) &&
+                                !targetInterface && targetOwner != null && !array(targetOwner) &&
+                                type(targetOwner).isInterface) {
+                            targetInterface = true;
+                        }
+                        super.visitMethodInsn(opcode, targetOwner, mName, mDesc, targetInterface);
+                    }
+                };
+            }
+        };
+        reader.accept(repair, ClassReader.SKIP_FRAMES);
         return writer.toByteArray();
     }
 

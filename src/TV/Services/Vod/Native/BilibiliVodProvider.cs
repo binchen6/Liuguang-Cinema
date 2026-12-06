@@ -98,7 +98,7 @@ public sealed partial class BilibiliVodProvider(SourceHttpClient http, CloudDriv
         {
             try
             {
-                var popular = await ReadApiAsync(site, "/x/web-interface/popular", cancellationToken, ("ps", "20"), ("pn", "1"))
+                var popular = await ReadWbiApiAsync(site, "/x/web-interface/popular", cancellationToken, ("ps", "20"), ("pn", "1"))
                     .ConfigureAwait(false);
                 response.List = Videos(site, popular, "list");
             }
@@ -133,7 +133,7 @@ public sealed partial class BilibiliVodProvider(SourceHttpClient http, CloudDriv
 
     private async Task<CmsResponse> ReadSearchAsync(SourceSite site, string keyword, int page, string order, string duration, CancellationToken token)
     {
-        var data = await ReadApiAsync(site, "/x/web-interface/wbi/search/type", token, ("search_type", "video"),
+        var data = await ReadWbiApiAsync(site, "/x/web-interface/wbi/search/type", token, ("search_type", "video"),
             ("keyword", keyword), ("page", page.ToString(CultureInfo.InvariantCulture)), ("order", order), ("duration", duration))
             .ConfigureAwait(false);
         var items = Videos(site, data, "result");
@@ -143,11 +143,9 @@ public sealed partial class BilibiliVodProvider(SourceHttpClient http, CloudDriv
     private async Task<CmsResponse> ReadUploaderAsync(SourceSite site, string uploader, int page, CancellationToken token)
     {
         const int pageSize = 30;
-        var nav = await ReadApiAsync(site, "/x/web-interface/nav", token).ConfigureAwait(false);
-        var images = Value(nav, "wbi_img");
-        var query = BilibiliWebQuery.Create(Text(images, "img_url"), Text(images, "sub_url"),
-            ("mid", uploader), ("pn", page.ToString(CultureInfo.InvariantCulture)), ("ps", pageSize.ToString(CultureInfo.InvariantCulture)));
-        var data = await ReadApiQueryAsync(site, "/x/space/wbi/arc/search", query, token).ConfigureAwait(false);
+        var data = await ReadWbiApiAsync(site, "/x/space/wbi/arc/search", token,
+            ("mid", uploader), ("pn", page.ToString(CultureInfo.InvariantCulture)), ("ps", pageSize.ToString(CultureInfo.InvariantCulture)))
+            .ConfigureAwait(false);
         var total = Int(Value(data, "page"), "count");
         return new CmsResponse { List = Videos(site, Value(data, "list"), "vlist"), Page = page, PageCount = (int)Math.Ceiling(total / (double)pageSize),
             Total = total, Limit = pageSize };
@@ -159,7 +157,7 @@ public sealed partial class BilibiliVodProvider(SourceHttpClient http, CloudDriv
         var useBvid = IsBvid(keys[0]);
         var submittedId = useBvid ? keys[0] : keys[^1];
         if (!useBvid && !NumericId(submittedId)) throw new InvalidDataException("哔哩视频编号无效。");
-        var data = await ReadApiAsync(site, "/x/web-interface/view", cancellationToken,
+        var data = await ReadWbiApiAsync(site, "/x/web-interface/view", cancellationToken,
             (useBvid ? "bvid" : "aid", submittedId)).ConfigureAwait(false);
         var item = Item(site, data) ?? throw new InvalidDataException("哔哩哔哩没有返回视频详情。");
         item.Id = id;
@@ -174,7 +172,7 @@ public sealed partial class BilibiliVodProvider(SourceHttpClient http, CloudDriv
         budget.CancelAfter(TimeSpan.FromMilliseconds(1400));
         try
         {
-            var related = await ReadApiAsync(site, "/x/web-interface/archive/related", budget.Token, ("bvid", Text(data, "bvid")))
+            var related = await ReadWbiApiAsync(site, "/x/web-interface/archive/related", budget.Token, ("bvid", Text(data, "bvid")))
                 .ConfigureAwait(false);
             if (related.ValueKind == JsonValueKind.Array)
             {
@@ -212,6 +210,15 @@ public sealed partial class BilibiliVodProvider(SourceHttpClient http, CloudDriv
         var requested = quality.ProviderId ?? (quality.Height > 0 ? DefaultQualityIds.GetValueOrDefault(quality.Height) : HighestQuality);
         if (requested <= 0) throw new NotSupportedException($"该线路未提供 {quality.Name}。");
         var cookie = account is null ? null : await account.GetPlaybackCookieAsync(token).ConfigureAwait(false);
+        if (string.IsNullOrWhiteSpace(cookie))
+        {
+            var explicitSiteCookie = site.GetHeaders().GetValueOrDefault("Cookie") ?? Text(site.Ext, "cookie");
+            if (string.IsNullOrWhiteSpace(explicitSiteCookie))
+            {
+                var (buvid3, _, _) = await EnsurePublicWbiContextAsync(site, token).ConfigureAwait(false);
+                if (buvid3.Length > 0) cookie = $"buvid3={buvid3}";
+            }
+        }
         var danmaku = new Uri($"{Api}/x/v1/dm/list.so?oid={ids[1]}");
         var headers = new Dictionary<string, string>(PublicHeaders, StringComparer.OrdinalIgnoreCase)
         {
@@ -478,7 +485,15 @@ public sealed partial class BilibiliVodProvider(SourceHttpClient http, CloudDriv
     private async Task<JsonElement> ReadWbiApiAsync(SourceSite site, string path, CancellationToken token, params (string Key, string Value)[] parameters)
     {
         var (buvid3, img, sub) = await EnsurePublicWbiContextAsync(site, token).ConfigureAwait(false);
-        string? sessionCookie = string.IsNullOrWhiteSpace(buvid3) ? null : $"buvid3={buvid3}";
+        var existingCookie = site.GetHeaders().GetValueOrDefault("Cookie") ?? Text(site.Ext, "cookie");
+        string? sessionCookie = existingCookie;
+        if (!string.IsNullOrWhiteSpace(buvid3) &&
+            (string.IsNullOrWhiteSpace(existingCookie) || !existingCookie.Contains("buvid3=", StringComparison.OrdinalIgnoreCase)))
+        {
+            sessionCookie = string.IsNullOrWhiteSpace(existingCookie)
+                ? $"buvid3={buvid3}"
+                : $"{existingCookie.TrimEnd(';', ' ')}; buvid3={buvid3}";
+        }
         if (img.Length > 0 && sub.Length > 0)
         {
             var signedQuery = BilibiliWebQuery.Create(img, sub, parameters);
