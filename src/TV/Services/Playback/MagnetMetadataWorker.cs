@@ -19,7 +19,9 @@ internal static class MagnetMetadataWorker
     {
         using var job = CreateLimitedJob();
         var exePath = Environment.ProcessPath;
-        if (string.IsNullOrWhiteSpace(exePath) || !File.Exists(exePath))
+        // Hosts such as `dotnet exec` (regression harness) must not receive the worker argument.
+        if (string.IsNullOrWhiteSpace(exePath) || !File.Exists(exePath) ||
+            !string.Equals(Path.GetFileName(exePath), "TV.exe", StringComparison.OrdinalIgnoreCase))
             exePath = Path.Combine(AppContext.BaseDirectory, "TV.exe");
         var start = new ProcessStartInfo(exePath)
         {

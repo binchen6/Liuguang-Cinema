@@ -645,12 +645,12 @@ public sealed partial class CloudMediaProxy : IDisposable
                 ? RewriteDashManifest(master, new Uri(session.Result.Url), session)
                 : RewritePlaylist(master, new Uri(session.Result.Url), session, out cleanup, skipColdStart: head || isPreviewRequest);
             var bytes = Encoding.UTF8.GetBytes(bodyText);
+            if (!head && cleanup is not null) Interlocked.CompareExchange(ref session.Cleanup.Report, cleanup, null);
             await WriteResponseHeadAsync(stream, 200, "OK", dash ? DashManifest.ContentType : "application/vnd.apple.mpegurl",
                 bytes.Length, keepAlive: allowKeepAlive).ConfigureAwait(false);
             if (!head)
             {
                 await stream.WriteAsync(bytes, _cts.Token).ConfigureAwait(false);
-                if (cleanup is not null) Interlocked.CompareExchange(ref session.Cleanup.Report, cleanup, null);
             }
             return allowKeepAlive;
         }
@@ -915,9 +915,9 @@ public sealed partial class CloudMediaProxy : IDisposable
                 }
                 var bytes = Encoding.UTF8.GetBytes(RewritePlaylist(text, upstream.FinalUri, session, out var cleanup,
                     skipColdStart: isPreviewRequest));
+                if (cleanup is not null) Interlocked.CompareExchange(ref session.Cleanup.Report, cleanup, null);
                 await WriteResponseHeadAsync(stream, 200, "OK", "application/vnd.apple.mpegurl", bytes.Length, keepAlive: allowKeepAlive).ConfigureAwait(false);
                 await stream.WriteAsync(bytes, _cts.Token).ConfigureAwait(false);
-                if (cleanup is not null) Interlocked.CompareExchange(ref session.Cleanup.Report, cleanup, null);
                 return allowKeepAlive;
             }
 
