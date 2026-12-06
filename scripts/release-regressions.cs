@@ -3821,18 +3821,20 @@ await RepositoryAdaptationRegressions.RunAsync(args[0], Check);
         var heavy4k = new PlaybackRequest { Kind = PlaybackKind.Vod, Url = new Uri(thumbnailVideo).AbsoluteUri, MainVideoHeight = 2160 };
         gated.MainPlaybackActive = true;
         await gated.PrepareAsync(heavy4k, 2000, 12000, gateDeadline.Token);
+        var preparedWhilePlaying = gated.TryPeekCached(heavy4k, 2000, 12000, out _);
         var during4kPlayback = await gated.CaptureAsync(heavy4k, 2000, 12000, gateDeadline.Token);
-        var cachedDuring4kPlayback = gated.TryPeekCached(heavy4k, 2000, 12000, out _);
+        var distant4kPlayback = await gated.CaptureAsync(heavy4k, 9000, 12000, gateDeadline.Token);
         var pressured = new PlaybackRequest { Kind = PlaybackKind.Vod, Url = new Uri(thumbnailVideo).AbsoluteUri };
         gated.AudioPipelineUnderPressure = true;
-        var duringAudioPressure = await gated.CaptureAsync(pressured, 2000, 12000, gateDeadline.Token);
+        var duringAudioPressure = await gated.CaptureAsync(pressured, 6000, 12000, gateDeadline.Token);
         gated.AudioPipelineUnderPressure = false;
         var duringHealthyPlayback = await gated.CaptureAsync(pressured, 8000, 12000, gateDeadline.Token);
         gated.MainPlaybackActive = false;
-        var afterPause = await gated.CaptureAsync(heavy4k, 2000, 12000, gateDeadline.Token);
-        Check(during4kPlayback is null && !cachedDuring4kPlayback && duringAudioPressure is null &&
-              duringHealthyPlayback is not null && afterPause is not null,
-            "Heavy 4K and audio-pressured playback stay cache-only while playing and resume on pause, while healthy streams decode on hover during playback");
+        var afterPause = await gated.CaptureAsync(heavy4k, 4000, 12000, gateDeadline.Token);
+        Check(!preparedWhilePlaying && gated.IsHeavySingleRendition(heavy4k) &&
+              during4kPlayback is not null && distant4kPlayback is not null &&
+              duringAudioPressure is null && duringHealthyPlayback is not null && afterPause is not null,
+            "Heavy 4K streams decode full-timeline hover thumbnails in eco-mode while keeping PrepareAsync paused-only and deferring under active audio pressure");
     }
 
     Check(windowSource218.Contains("Shutdown watchdog", StringComparison.Ordinal) &&
@@ -4438,6 +4440,159 @@ await RepositoryAdaptationRegressions.RunAsync(args[0], Check);
     Check(biliProviderSrc.Contains("ReadWbiApiAsync(site, \"/x/web-interface/view\"", StringComparison.Ordinal) &&
           biliProviderSrc.Contains("ReadWbiApiAsync(site, \"/x/web-interface/wbi/search/type\"", StringComparison.Ordinal),
         "BilibiliVodProvider signs public search and detail requests with buvid3 and WBI to prevent HTTP 412");
+
+    // 8. Req 0 / 0b / 1 / 3 / 4 regressions: audio stability, diagnostic bundle export, legacy pack upgrade, special-site jump, and adapter polish
+    {
+        var rebindMethod = typeof(PlayerService).GetMethod("ShouldRebindDroppedAudioTrack", BindingFlags.NonPublic | BindingFlags.Static)!;
+        var audioTrackFixture = new PlaybackTrack(1, "Chinese");
+        object?[] args1 = [VLCState.Playing, false, -1, audioTrackFixture, 1, false, 0, 1000L, 0L, 0L, false];
+        var r1 = (bool)rebindMethod.Invoke(null, args1)!;
+        var lostSince = (long)args1[8]!;
+        object?[] args2 = [VLCState.Playing, false, -1, audioTrackFixture, 1, false, 0, 1900L, lostSince, 0L, false];
+        var r2 = (bool)rebindMethod.Invoke(null, args2)!;
+        object?[] args2Fast = [VLCState.Playing, false, -1, audioTrackFixture, 1, false, 0, 1900L, lostSince, 0L, true];
+        var r2Fast = (bool)rebindMethod.Invoke(null, args2Fast)!;
+        object?[] args3 = [VLCState.Playing, false, -1, audioTrackFixture, 1, false, 0, 3100L, lostSince, 0L, false];
+        var r3 = (bool)rebindMethod.Invoke(null, args3)!;
+        object?[] argsDisabled = [VLCState.Playing, true, -1, audioTrackFixture, 1, false, 0, 5000L, lostSince, 0L, true];
+        var rDisabled = (bool)rebindMethod.Invoke(null, argsDisabled)!;
+        Check(!r1 && lostSince == 1000L && !r2 && r2Fast && r3 && !rDisabled,
+            "PlayerService.ShouldRebindDroppedAudioTrack uses 800ms fast recovery after pause/device disconnect, 2000ms normally, and respects user mute/disable");
+
+        var deviceErrMethod = typeof(PlayerService).GetMethod("IsAudioDeviceDisconnectLog", BindingFlags.NonPublic | BindingFlags.Static)!;
+        Check((bool)deviceErrMethod.Invoke(null, ["mmdevice", "session disconnected: device removed"])! &&
+              (bool)deviceErrMethod.Invoke(null, ["wasapi", "cannot get current padding (error 0x88890004)"])! &&
+              !(bool)deviceErrMethod.Invoke(null, ["main", "normal playback"])!,
+            "PlayerService detects WASAPI/MMDevice audio output disconnects (0x88890004)");
+
+        var tenBitMethod = typeof(TV.Controls.EnhancedVideoRenderer).GetMethod("IsTenBitFourCc", BindingFlags.NonPublic | BindingFlags.Static)!;
+        Check((bool)tenBitMethod.Invoke(null, ["P010"])! &&
+              (bool)tenBitMethod.Invoke(null, ["I0AL"])! &&
+              (bool)tenBitMethod.Invoke(null, ["DX10"])! &&
+              !(bool)tenBitMethod.Invoke(null, ["NV12"])!,
+            "EnhancedVideoRenderer.IsTenBitFourCc detects 10-bit FourCCs to avoid 8-bit swscale recursion");
+
+        using var diagPlayer = new PlayerService { AudioOutputMode = 1 };
+        var diagSnap = diagPlayer.CaptureDiagnosticsSnapshot();
+        Check(diagSnap.AudioBackend == "DirectSound (mmdevice)",
+            "PlayerService.CaptureDiagnosticsSnapshot reports configured audio output backend");
+    }
+
+    {
+        // DiagnosticBundleService export + strict secret redaction (works while Diagnostics writer holds diagnostic.log open!)
+        Diagnostics.Log("LibVLC Warning main: playback way too early (-219001): playing silence");
+        Diagnostics.Log("LibVLC Error main: option quiet does not exist");
+        var logFile = Path.Combine(AppPaths.Root, "diagnostic.log");
+        using (var appendStream = new FileStream(logFile, FileMode.Append, FileAccess.Write, FileShare.ReadWrite | FileShare.Delete))
+        using (var sw = new StreamWriter(appendStream, new UTF8Encoding(false)))
+        {
+            await sw.WriteLineAsync("[2026-12-06T19:28:30+08:00] LeakProbe sk-SecretKey1234567890 Bearer SecretJwtToken999 SESSDATA=BiliSecretCookie https://alice:SuperPass@example.invalid/x?token=QuerySecret");
+        }
+        var bundlePath = Path.Combine(args[0], "exported-diagnostics.zip");
+        using var diagServices = new AppServices(playerOnly: true);
+        var bundle = await DiagnosticBundleService.ExportAsync(diagServices, bundlePath);
+        Check(File.Exists(bundle.OutputPath) && bundle.FileCount >= 3 && bundle.LogErrorLines >= 1 && bundle.LogWarningLines >= 1,
+            "DiagnosticBundleService exports a valid ZIP bundle with parsed error and audio warning counts");
+        using (var zip = ZipFile.OpenRead(bundlePath))
+        {
+            var entryNames = zip.Entries.Select(e => e.FullName).ToHashSet(StringComparer.OrdinalIgnoreCase);
+            Check(entryNames.Contains("summary.txt") && entryNames.Contains("diagnostics.json") &&
+                  entryNames.Contains("logs/diagnostic.log") && !entryNames.Any(n => n.EndsWith(".db", StringComparison.OrdinalIgnoreCase)),
+                "Diagnostic bundle includes summary.txt, diagnostics.json, and diagnostic.log while excluding database files");
+            foreach (var entry in zip.Entries)
+            {
+                using var reader = new StreamReader(entry.Open(), Encoding.UTF8);
+                var body = await reader.ReadToEndAsync();
+                Check(!body.Contains("SecretKey1234567890", StringComparison.Ordinal) &&
+                      !body.Contains("SecretJwtToken999", StringComparison.Ordinal) &&
+                      !body.Contains("BiliSecretCookie", StringComparison.Ordinal) &&
+                      !body.Contains("SuperPass", StringComparison.Ordinal) &&
+                      !body.Contains("QuerySecret", StringComparison.Ordinal),
+                    "Diagnostic bundle entry " + entry.FullName + " strictly redacts API keys, tokens, cookies, and URL secrets");
+            }
+        }
+    }
+
+    {
+        // Unified special-site classification across all 7 repos
+        var classify = typeof(SourceSite).GetMethod("ClassifyTool", BindingFlags.NonPublic | BindingFlags.Static)!;
+        Check(classify.Invoke(null, [new SourceSite { Type = 3, Api = "csp_FishConfig" }])!.ToString() == "Settings" &&
+              classify.Invoke(null, [new SourceSite { Type = 3, Api = "csp_AAConfigAmns" }])!.ToString() == "Settings" &&
+              classify.Invoke(null, [new SourceSite { Type = 3, Api = "csp_MyPanAmns" }])!.ToString() == "CloudDrive" &&
+              classify.Invoke(null, [new SourceSite { Type = 3, Api = "csp_MyAllAmns" }])!.ToString() == "CloudDrive" &&
+              classify.Invoke(null, [new SourceSite { Type = 3, Api = "csp_PanQuark" }])!.ToString() == "CloudDrive" &&
+              classify.Invoke(null, [new SourceSite { Type = 3, Api = "csp_Emby" }])!.ToString() == "Files" &&
+              classify.Invoke(null, [new SourceSite { Type = 3, Api = "csp_PushCAT" }])!.ToString() == "Push" &&
+              classify.Invoke(null, [new SourceSite { Type = 3, Api = "csp_MarketCAT" }])!.ToString() == "Market" &&
+              classify.Invoke(null, [new SourceSite { Type = 3, Api = "csp_Store" }])!.ToString() == "Market" &&
+              classify.Invoke(null, [new SourceSite { Type = 3, Api = "csp_Guazi" }])!.ToString() == "None",
+            "SourceSite.ClassifyTool maps Settings/CloudDrive/Files/Push/Market special sites across all repos without catching normal VOD sites");
+
+        // ImageCacheService inline header suffix unwrapping
+        var unwrapMethod = typeof(TV.Services.Imaging.ImageCacheService).GetMethod("Unwrap", BindingFlags.NonPublic | BindingFlags.Static)!;
+        Check((string?)unwrapMethod.Invoke(null, ["https://img3.doubanio.com/p1.jpg@Referer=https://api.douban.com/@User-Agent=Mozilla"]) == "https://img3.doubanio.com/p1.jpg" &&
+              (string?)unwrapMethod.Invoke(null, ["https://img3.doubanio.com/p2.jpg@Headers={\"Referer\":\"https://www.douban.com/\"}"]) == "https://img3.doubanio.com/p2.jpg",
+            "ImageCacheService.Unwrap strips TVBox inline @Referer/@User-Agent/@Headers suffixes");
+
+        // BilibiliVodProvider gzip decompression + expanded native provider routing
+        using (var gzBuf = new MemoryStream())
+        {
+            using (var gz = new GZipStream(gzBuf, CompressionLevel.Fastest, leaveOpen: true))
+                gz.Write(Encoding.UTF8.GetBytes("{\"class\":[{\"type_id\":\"1\",\"type_name\":\"测试\"}]}"));
+            var gunzipMethod = typeof(BilibiliVodProvider).GetMethod("MaybeGunzip", BindingFlags.NonPublic | BindingFlags.Static)!;
+            var plain = Encoding.UTF8.GetString((byte[])gunzipMethod.Invoke(null, [gzBuf.ToArray()])!);
+            Check(plain.Contains("\"type_name\":\"测试\"", StringComparison.Ordinal),
+                "BilibiliVodProvider.MaybeGunzip transparently inflates gzip-compressed Bilibili category configs");
+        }
+
+        using var extDoc = JsonDocument.Parse("{\"site\":\"https://example.invalid\"}");
+        Check(WoggNativeProvider.Supports(new SourceSite { Type = 3, Api = "csp_PanWebShare", Ext = extDoc.RootElement }) &&
+              WoggNativeProvider.Supports(new SourceSite { Type = 3, Api = "csp_MoggCAT", Ext = extDoc.RootElement }) &&
+              WoggNativeProvider.Supports(new SourceSite { Type = 3, Api = "csp_WobgAmns", Ext = extDoc.RootElement }) &&
+              WoggNativeProvider.Supports(new SourceSite { Type = 3, Api = "csp_AiNewWoggGuard", Ext = extDoc.RootElement }) &&
+              GuaziVodProvider.Supports(new SourceSite { Type = 3, Api = "csp_GuaziAmns" }) &&
+              GuaziVodProvider.Supports(new SourceSite { Type = 3, Api = "csp_WexAiGuaZiGuard" }) &&
+              DoubanVodProvider.Supports(new SourceSite { Type = 3, Api = "csp_NewDouBanGuard" }) &&
+              DoubanVodProvider.Supports(new SourceSite { Type = 3, Api = "csp_Douban2" }) &&
+              BilibiliVodProvider.Supports(new SourceSite { Type = 3, Api = "csp_BiliAmns" }) &&
+              BilibiliVodProvider.Supports(new SourceSite { Type = 3, Api = "csp_BiliYS" }),
+            "Native VOD providers support expanded 7-repo aliases (PanWebShare/MoggCAT/WobgAmns/AiNewWoggGuard/GuaziAmns/NewDouBanGuard/Douban2/BiliAmns/BiliYS)");
+
+        // Phase 1 & 3 regressions: XbpqVodProvider, CMS10 HttpSpiderProvider, Rebo AppRJ, and smart desktop-first recovery priority
+        using var xbpqExt = JsonDocument.Parse("{\"分类\":\"电影$1#剧集$2\",\"分类url\":\"https://example.invalid/list/{cateId}-{catePg}.html\"}");
+        Check(XbpqVodProvider.Supports(new SourceSite { Type = 3, Api = "csp_XBPQ", Ext = xbpqExt.RootElement }) &&
+              XbpqVodProvider.Supports(new SourceSite { Type = 3, Api = "csp_HBPQCAT", Ext = xbpqExt.RootElement }),
+            "XbpqVodProvider supports csp_XBPQ and csp_HBPQCAT rules natively");
+
+        var xbpqSample = "<div class=\"card\"><a href=\"/v/1\" title=\"三体\"></a></div><div class=\"card\"><a href=\"/v/2\" title=\"流浪地球\"></a></div>";
+        var xbpqBlocks = XbpqVodProvider.ExtractAll(xbpqSample, "<div class=\"card\">&&</div>");
+        Check(xbpqBlocks.Count == 2 &&
+              XbpqVodProvider.ExtractFirst(xbpqBlocks[0], "title=\"&&\"") == "三体" &&
+              XbpqVodProvider.ExtractFirst(xbpqBlocks[1], "missing&&x||href=\"&&\"") == "/v/2",
+            "XbpqVodProvider rule extractor handles && slicing and || branch fallbacks accurately");
+
+        using var cms10Ext = JsonDocument.Parse("\"https://vs.okcdn100.top/api.php/provide/vod/\"");
+        Check(HttpSpiderProvider.Supports(new SourceSite { Type = 3, Api = "csp_HBcms10CAT", Ext = cms10Ext.RootElement }),
+            "HttpSpiderProvider natively supports csp_HBcms10CAT standard MacCMS v10 JSON endpoints");
+
+        using var reboRjExt = JsonDocument.Parse("{\"url\":\"http://v.rbotv.cn\"}");
+        using var otherRjExt = JsonDocument.Parse("{\"url\":\"http://other.example.invalid\"}");
+        Check(ReboVodProvider.Supports(new SourceSite { Type = 3, Api = "csp_AppRJ", Ext = reboRjExt.RootElement }) &&
+              !ReboVodProvider.Supports(new SourceSite { Type = 3, Api = "csp_AppRJ", Ext = otherRjExt.RootElement }),
+            "ReboVodProvider handles csp_AppRJ endpoints pointing to rbotv/rebozj without hijacking unrelated AppRJ URLs");
+
+        var slowJavaSite = new SourceSite { Type = 3, Key = "so-first", Api = "csp_UnknownSo", Jar = "https://example.invalid/spider.jar" };
+        var fastNativeSite = new SourceSite { Type = 3, Key = "guazi-native", Api = "csp_GuaziAmns" };
+        var xbpqSite = new SourceSite { Type = 3, Key = "xbpq-native", Api = "csp_XBPQ", Ext = xbpqExt.RootElement };
+        var ranked = SourceRecoveryService.SelectCandidateSites([slowJavaSite, xbpqSite, fastNativeSite], "current", 3);
+        Check(ranked.Count == 3 && ranked[0].Key != "so-first" && ranked[^1].Key == "so-first",
+            "SourceRecoveryService prioritizes fast desktop-native/XBPQ sites ahead of generic Java spiders");
+        using var recServices = new AppServices(playerOnly: true);
+        recServices.SourceRecovery.MarkUnsupportedNativeSite(slowJavaSite);
+        var filtered = SourceRecoveryService.SelectCandidateSites([slowJavaSite, fastNativeSite], "current", 3, recServices.SourceRecovery.IsUnsupportedNativeSite);
+        Check(filtered.Count == 1 && filtered[0].Key == "guazi-native",
+            "SourceRecoveryService excludes session-recorded unsupported Android-native (.so) sites from subsequent auto-recovery");
+    }
 }
 
 Console.WriteLine($"{checks} checks passed");

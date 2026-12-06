@@ -160,7 +160,118 @@ public sealed class RepoPackService : IDisposable
 
     public IReadOnlyList<RepoPackManifestEntry> GetAvailableOnlineUpdates(RepoPackManifest manifest) => manifest.Packs.Where(entry =>
         FindInstalledForCatalog(entry, manifest) is { Origin: RepoPackInstallOrigin.Online } installed &&
-        installed.ManifestUrl == _manifestUrl && IsNewerVersion(entry.Version, installed.Definition.Version)).ToArray();
+        installed.ManifestUrl == _manifestUrl &&
+        (IsNewerVersion(entry.Version, installed.Definition.Version) ||
+         !installed.Definition.Id.Equals(entry.Id, StringComparison.OrdinalIgnoreCase))).ToArray();
+
+    /// <summary>
+    /// Merges an online/cached manifest with newer bundled entries (only for the default official catalog)
+    /// so upgrading the app to 2.2.2 immediately surfaces newer bundled packs alongside any newer online releases.
+    /// </summary>
+    internal RepoPackManifest MergeWithBundledNewer(RepoPackManifest manifest)
+    {
+        if (!_useBundledCatalog) return manifest;
+        var bundled = DefaultCatalog.Value;
+        var merged = new RepoPackManifest
+        {
+            SchemaVersion = manifest.SchemaVersion,
+            UpdatedAt = string.CompareOrdinal(bundled.UpdatedAt, manifest.UpdatedAt) > 0 ? bundled.UpdatedAt : manifest.UpdatedAt,
+            Aliases = new Dictionary<string, string>(bundled.Aliases, StringComparer.OrdinalIgnoreCase),
+            Packs = new List<RepoPackManifestEntry>(manifest.Packs.Count)
+        };
+        foreach (var kv in manifest.Aliases)
+            merged.Aliases[kv.Key] = kv.Value;
+
+        var byId = new Dictionary<string, RepoPackManifestEntry>(StringComparer.OrdinalIgnoreCase);
+        foreach (var entry in manifest.Packs)
+            byId[entry.Id] = entry;
+        foreach (var bundledEntry in bundled.Packs)
+        {
+            if (!byId.TryGetValue(bundledEntry.Id, out var existing) || IsNewerVersion(bundledEntry.Version, existing.Version))
+                byId[bundledEntry.Id] = bundledEntry;
+        }
+        foreach (var entry in byId.Values)
+            merged.Packs.Add(entry);
+        return merged;
+    }
+
+    internal async Task<RepoPackCatalog> GetCatalogForUpdatesAsync(bool forceRefresh = false, bool includeBundledNewer = true, CancellationToken token = default)
+    {
+        var catalog = await GetCatalogAsync(forceRefresh, token).ConfigureAwait(false);
+        return includeBundledNewer
+            ? catalog with { Manifest = MergeWithBundledNewer(catalog.Manifest) }
+            : catalog;
+    }
+
+    public async Task<RepoPackUpgradeSummary> UpgradeInstalledPacksAsync(
+        bool forceRefresh = false,
+        bool includeBundledNewer = true,
+        IProgress<(int Current, int Total, string PackName, GitHubDownloadProgress? Download)>? progress = null,
+        CancellationToken token = default)
+    {
+        RepoPackCatalog catalog;
+        try
+        {
+            catalog = await GetCatalogForUpdatesAsync(forceRefresh, includeBundledNewer, token).ConfigureAwait(false);
+        }
+        catch (InvalidOperationException) when (includeBundledNewer && _useBundledCatalog)
+        {
+            catalog = BundledCatalog()!;
+        }
+
+        var updates = GetAvailableOnlineUpdates(catalog.Manifest);
+        if (updates.Count == 0)
+            return new RepoPackUpgradeSummary(0, 0, 0, [], []);
+
+        var upgraded = new List<string>(updates.Count);
+        var failed = new List<string>();
+        for (var i = 0; i < updates.Count; i++)
+        {
+            token.ThrowIfCancellationRequested();
+            var entry = updates[i];
+            var index = i + 1;
+            var total = updates.Count;
+            progress?.Report((index, total, entry.Name, null));
+            IProgress<GitHubDownloadProgress>? dlProgress = progress is null
+                ? null
+                : new Progress<GitHubDownloadProgress>(p => progress.Report((index, total, entry.Name, p)));
+            try
+            {
+                var route = await InstallPackAsync(entry, dlProgress, token).ConfigureAwait(false);
+                upgraded.Add($"{entry.Name} v{entry.Version}");
+                Diagnostics.Log($"[RepoPack] Upgraded '{entry.Id}' to v{entry.Version} via {route}");
+            }
+            catch (Exception ex) when (ex is not OperationCanceledException)
+            {
+                failed.Add(entry.Name);
+                Diagnostics.Log($"[RepoPack] Upgrade failed for '{entry.Id}': {ex.Message}");
+            }
+        }
+        return new RepoPackUpgradeSummary(updates.Count, upgraded.Count, failed.Count, upgraded, failed);
+    }
+
+    public async Task<RepoPackUpgradeSummary> AutoUpgradeOnAppUpdateAsync(
+        DatabaseService database,
+        string currentAppVersion,
+        CancellationToken token = default)
+    {
+        const string settingKey = "packs.lastAutoUpgradeVersion";
+        var previousVersion = await database.GetSettingAsync(settingKey, token).ConfigureAwait(false);
+        var appUpgraded = !string.Equals(previousVersion, currentAppVersion, StringComparison.OrdinalIgnoreCase);
+        var hasLegacyPacks = _installed.Values.Any(p =>
+            p.Origin == RepoPackInstallOrigin.Online &&
+            (p.IsLegacyUnstamped || (_useBundledCatalog && DefaultCatalog.Value.Aliases.ContainsKey(p.Definition.Id))));
+
+        if (!appUpgraded && !hasLegacyPacks)
+            return new RepoPackUpgradeSummary(0, 0, 0, [], []);
+
+        var summary = await UpgradeInstalledPacksAsync(forceRefresh: appUpgraded, includeBundledNewer: true, progress: null, token: token).ConfigureAwait(false);
+        if (summary.FailedCount == 0 && !string.IsNullOrWhiteSpace(currentAppVersion))
+        {
+            await database.SetSettingAsync(settingKey, currentAppVersion, token).ConfigureAwait(false);
+        }
+        return summary;
+    }
 
     public bool TryFindRule(SourceSite site, bool overrideUniversalOnly, out InstalledRepoPack pack, out RepoPackSiteRule rule)
     {
@@ -592,6 +703,8 @@ public sealed class RepoPackService : IDisposable
                 throw;
             }
             TryDeleteDirectory(backupDir);
+            if (entry is not null)
+                CleanupSupersededAliasDirectories(def.Id);
             ReloadInstalledPacks();
             Changed?.Invoke(this, EventArgs.Empty);
             return def;
@@ -635,6 +748,40 @@ public sealed class RepoPackService : IDisposable
                     throw new InvalidDataException("资源包包含不支持的规则类型。");
             }
         }
+    }
+
+    private void CleanupSupersededAliasDirectories(string canonicalId)
+    {
+        var aliases = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        if (_catalog?.Manifest.Aliases is { Count: > 0 } currentAliases)
+        {
+            foreach (var kv in currentAliases)
+                if (kv.Value.Equals(canonicalId, StringComparison.OrdinalIgnoreCase)) aliases.Add(kv.Key);
+        }
+        if (_useBundledCatalog)
+        {
+            foreach (var kv in DefaultCatalog.Value.Aliases)
+                if (kv.Value.Equals(canonicalId, StringComparison.OrdinalIgnoreCase)) aliases.Add(kv.Key);
+        }
+        foreach (var legacyId in aliases)
+        {
+            if (legacyId.Equals(canonicalId, StringComparison.OrdinalIgnoreCase)) continue;
+            if (!_installed.TryGetValue(legacyId, out var legacy) || legacy.Origin != RepoPackInstallOrigin.Online) continue;
+            var legacyDir = Path.Combine(_packsRoot, legacyId);
+            if (Directory.Exists(legacyDir))
+            {
+                TryDeleteDirectory(legacyDir);
+                Diagnostics.Log($"[RepoPack] Removed superseded legacy pack directory '{legacyId}' after upgrading to '{canonicalId}'");
+            }
+        }
+    }
+
+    private bool IsKnownOfficialPackOrAlias(string packId)
+    {
+        if (!_useBundledCatalog || string.IsNullOrWhiteSpace(packId)) return false;
+        var bundled = DefaultCatalog.Value;
+        return bundled.Aliases.ContainsKey(packId) ||
+               bundled.Packs.Any(p => p.Id.Equals(packId, StringComparison.OrdinalIgnoreCase));
     }
 
     private static void TryDeleteFile(string path)
@@ -684,19 +831,31 @@ public sealed class RepoPackService : IDisposable
                     {
                         var origin = RepoPackInstallOrigin.Local;
                         string? manifestUrl = null;
+                        var legacyUnstamped = false;
                         var metadataPath = Path.Combine(dir, ".installation.json");
-                        if (File.Exists(metadataPath) && new FileInfo(metadataPath).Length < 16 * 1024)
+                        if (File.Exists(metadataPath))
                         {
-                            try
+                            if (new FileInfo(metadataPath).Length < 16 * 1024)
                             {
-                                using var metadata = JsonDocument.Parse(File.ReadAllText(metadataPath));
-                                if (metadata.RootElement.ValueKind == JsonValueKind.Object && metadata.RootElement.TryGetProperty("origin", out var kind) && kind.ValueKind == JsonValueKind.String && kind.ValueEquals("online") &&
-                                    metadata.RootElement.TryGetProperty("manifestUrl", out var address) && address.ValueKind == JsonValueKind.String)
-                                { origin = RepoPackInstallOrigin.Online; manifestUrl = address.GetString(); }
+                                try
+                                {
+                                    using var metadata = JsonDocument.Parse(File.ReadAllText(metadataPath));
+                                    if (metadata.RootElement.ValueKind == JsonValueKind.Object && metadata.RootElement.TryGetProperty("origin", out var kind) && kind.ValueKind == JsonValueKind.String && kind.ValueEquals("online") &&
+                                        metadata.RootElement.TryGetProperty("manifestUrl", out var address) && address.ValueKind == JsonValueKind.String)
+                                    { origin = RepoPackInstallOrigin.Online; manifestUrl = address.GetString(); }
+                                }
+                                catch (JsonException) { /* Unknown provenance stays local; valid rules remain usable. */ }
                             }
-                            catch (JsonException) { /* Unknown provenance stays local; valid rules remain usable. */ }
                         }
-                        loaded[def.Id] = new InstalledRepoPack(def, dir, File.GetLastWriteTimeUtc(jsonPath), origin, manifestUrl);
+                        else if (IsKnownOfficialPackOrAlias(def.Id))
+                        {
+                            // Packs installed by pre-2.2.2 releases did not write .installation.json.
+                            // Recognize known official pack IDs and legacy aliases (e.g. y456y, fantaitang) as online-updatable.
+                            origin = RepoPackInstallOrigin.Online;
+                            manifestUrl = _manifestUrl;
+                            legacyUnstamped = true;
+                        }
+                        loaded[def.Id] = new InstalledRepoPack(def, dir, File.GetLastWriteTimeUtc(jsonPath), origin, manifestUrl, legacyUnstamped);
                     }
                 }
                 catch (Exception ex)

@@ -227,6 +227,11 @@ internal sealed class SeekThumbnailService : IDisposable
         return true;
     }
 
+    internal bool IsHeavySingleRendition(PlaybackRequest request) =>
+        string.IsNullOrWhiteSpace(request.PreviewUrl) &&
+        (Math.Max(request.MainVideoHeight, ActiveMainVideoHeight) >= 1440 ||
+         request.CurrentStreamBandwidthBps >= 12_000_000);
+
     internal bool IsLiveDecodeAllowed(PlaybackRequest request)
     {
         if (_disposed || _disabled || !IsSupported(request)) return false;
@@ -234,16 +239,9 @@ internal sealed class SeekThumbnailService : IDisposable
         var isLocal = Uri.TryCreate(captureUrl, UriKind.Absolute, out var uri) && uri.IsFile;
         if (SuspendRemoteCapture && !isLocal) return false;
         if (!MainPlaybackActive) return true;
-        // Preserve 2.1.8/beta.2 Bluetooth & WASAPI audio protection: never open a second decoder
-        // while the main audio pipeline is experiencing starvation/drift or decoding a heavy single-rendition 4K stream.
+        // Brief protection only while audio is actively flushing/stalling; 2K/4K single-rendition
+        // streams remain enabled using 1-thread non-ref-skipping eco decode + higher dwell delay.
         if (AudioPipelineUnderPressure) return false;
-        var hasLightweightPreview = !string.IsNullOrWhiteSpace(request.PreviewUrl);
-        if (!hasLightweightPreview)
-        {
-            var effectiveHeight = Math.Max(request.MainVideoHeight, ActiveMainVideoHeight);
-            if (effectiveHeight >= 1440 || request.CurrentStreamBandwidthBps >= 12_000_000)
-                return false;
-        }
         return true;
     }
 
@@ -430,7 +428,12 @@ internal sealed class SeekThumbnailService : IDisposable
     private static Dictionary<string, string> ResolveCaptureHeaders(PlaybackRequest request) =>
         !string.IsNullOrWhiteSpace(request.PreviewUrl) ? (request.PreviewHeaders ?? EmptyHeaders) : request.Headers;
 
-    private async Task<SeekThumbnail?> CaptureCoreAsync(PlaybackRequest request, long targetMs, long toleranceMs, CancellationToken token)
+    private async Task<SeekThumbnail?> CaptureCoreAsync(
+        PlaybackRequest request,
+        long targetMs,
+        long toleranceMs,
+        CancellationToken token,
+        bool allowWarmRetry = true)
     {
         EnsureCore();
         var core = _core;
@@ -440,8 +443,10 @@ internal sealed class SeekThumbnailService : IDisposable
         var captureHeaders = ResolveCaptureHeaders(request);
         var isLocal = Uri.TryCreate(captureUrl, UriKind.Absolute, out var uri) && uri.IsFile;
         var playingNow = MainPlaybackActive;
-        var wantNonRefSkip = playingNow && !isLocal && string.IsNullOrWhiteSpace(request.PreviewUrl);
-        var reuseWarm = string.Equals(_activeCaptureUrl, captureUrl, StringComparison.Ordinal) &&
+        var heavySingle = IsHeavySingleRendition(request);
+        var wantNonRefSkip = playingNow && (!isLocal || heavySingle) && string.IsNullOrWhiteSpace(request.PreviewUrl);
+        var reuseWarm = allowWarmRetry &&
+            string.Equals(_activeCaptureUrl, captureUrl, StringComparison.Ordinal) &&
             core.ActiveMedia is not null &&
             (!_activeKeyframeOnly || playingNow) &&
             player.State is VLCState.Playing or VLCState.Paused;
@@ -450,14 +455,15 @@ internal sealed class SeekThumbnailService : IDisposable
         if (_core is not { } active) return null;
         core = active;
         player = core.Player;
-        var warmTimeoutMs = isLocal ? 2600 : 4500;
-        var coldTimeoutMs = isLocal ? 3500 : 6500;
+        var warmTimeoutMs = isLocal ? 2600 : 6500;
+        var coldTimeoutMs = isLocal ? 3500 : 9000;
         var previousMs = reuseWarm ? Volatile.Read(ref core.TimeMs) : -1;
         if (reuseWarm && previousMs < 0) previousMs = player.Time;
         var mediaEpoch = reuseWarm ? Volatile.Read(ref core.MediaEpoch) : Interlocked.Increment(ref core.MediaEpoch);
         if (!reuseWarm) Volatile.Write(ref core.TimeMs, -1);
         var capture = new Capture(targetMs, toleranceMs, reuseWarm, previousMs, mediaEpoch);
         _capture = capture;
+        var retryColdAfterWarmFailure = false;
         try
         {
             if (reuseWarm)
@@ -481,7 +487,7 @@ internal sealed class SeekThumbnailService : IDisposable
             media.AddOption(":adaptive-logic=lowest");
             media.AddOption(":adaptive-maxwidth=480");
             media.AddOption(":adaptive-maxheight=360");
-            media.AddOption(":avcodec-threads=2");
+            media.AddOption(playingNow && heavySingle ? ":avcodec-threads=1" : ":avcodec-threads=2");
             // AVDISCARD_NONREF (=1) skips only non-reference B-frames (~40-50% decode reduction)
             // without breaking H.264/HEVC reference chains or triggering LibVLC buffer deadlocks.
             if (wantNonRefSkip) media.AddOption(":avcodec-skip-frame=1");
@@ -520,17 +526,24 @@ internal sealed class SeekThumbnailService : IDisposable
         }
         catch (Exception ex)
         {
-            Diagnostics.Log($"缩略图捕获失败: {ex.GetType().Name}");
+            Diagnostics.Log($"缩略图捕获失败: {ex.GetType().Name} (warm={reuseWarm}, target={targetMs}ms)");
             if (ReferenceEquals(_core, core)) await StopActiveMediaAsync().ConfigureAwait(false);
-            return null;
+            if (reuseWarm && allowWarmRetry && !token.IsCancellationRequested && !_disposed && !_disabled)
+                retryColdAfterWarmFailure = true;
+            else
+                return null;
         }
         finally
         {
             _capture = null;
             // Display callbacks can precede IsPlaying becoming true. Pausing
             // unconditionally also prevents the warm decoder running unseen.
-            if (ReferenceEquals(_core, core)) { try { player.SetPause(true); } catch { } }
+            if (!retryColdAfterWarmFailure && ReferenceEquals(_core, core)) { try { player.SetPause(true); } catch { } }
         }
+
+        if (retryColdAfterWarmFailure)
+            return await CaptureCoreAsync(request, targetMs, toleranceMs, token, allowWarmRetry: false).ConfigureAwait(false);
+        return null;
     }
 
     /// <summary>
@@ -692,7 +705,7 @@ internal sealed class SeekThumbnailService : IDisposable
             {
                 return;
             }
-            var withinKeyframeWindow = decodedMs <= capture.TargetMs + 1500 && decodedMs >= capture.TargetMs - 10_000;
+            var withinKeyframeWindow = decodedMs <= capture.TargetMs + 3_000 && decodedMs >= capture.TargetMs - 16_000;
             if (!withinKeyframeWindow) return;
             var afterSeekFrames = Interlocked.Increment(ref capture.DecodedAfterSeek);
             if (capture.Warm)

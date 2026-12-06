@@ -252,7 +252,11 @@ public sealed partial class PlayerViewModel : ObservableObject, IDisposable
     internal bool IsSeekThumbnailDecodeDeferred() =>
         !IsSeekThumbnailEligible() || _resolvedMedia is not { } media || !_services.Thumbnails.IsLiveDecodeAllowed(media);
 
-    internal int GetSeekThumbnailDwellMs() => _services.Thumbnails.MainPlaybackActive ? 75 : 0;
+    internal int GetSeekThumbnailDwellMs()
+    {
+        if (!_services.Thumbnails.MainPlaybackActive) return 0;
+        return _resolvedMedia is { } media && _services.Thumbnails.IsHeavySingleRendition(media) ? 160 : 75;
+    }
 
     internal void TryHarvestPassiveThumbnail(long positionMs, long durationMs, Func<byte[], int, int, bool> copyBgra)
     {
@@ -430,6 +434,8 @@ public sealed partial class PlayerViewModel : ObservableObject, IDisposable
                 !string.Equals(await settings.GetSettingAsync("playback.hardware", token), "false", StringComparison.OrdinalIgnoreCase);
             _services.Player.NetworkCachingMs = await ReadIntAsync("playback.networkCache", 2000, 800, 12000);
             _services.Player.LiveCachingMs = await ReadIntAsync("playback.liveCache", 1500, 500, 8000);
+            var audioOutputMode = await ReadIntAsync("playback.audioOutput", 0, 0, 1);
+            await _services.Player.EnsureAudioOutputModeAppliedAsync(audioOutputMode, token);
             _adaptiveQuality = await PlaybackFeatures.IsEnabledAsync(settings, PlaybackFeatures.AdaptiveQualityKey, token);
             if (_lastSaved == DateTime.MinValue) Volume = await ReadIntAsync("playback.volume", 85, 0, 100);
 
@@ -1261,8 +1267,10 @@ public sealed partial class PlayerViewModel : ObservableObject, IDisposable
         if (media.IsMusic) return;
         var plan = EvaluateSmartPlan(media, default);
         ApplySmartPlanResources(in plan);
-        var wantsCustom = (media.UseCustomColorRendering ||
-            await PlaybackFeatures.IsEnabledAsync(_services.Database, PlaybackFeatures.ClarityEnhancementKey, token)) &&
+        var clarityRequested = await PlaybackFeatures.IsEnabledAsync(_services.Database, PlaybackFeatures.ClarityEnhancementKey, token);
+        // When hardware decoding is unavailable (e.g., 4K 10-bit HEVC software decode), bypass optional vmem custom
+        // rendering so zero-copy native direct3d11 avoids CPU double-copy frame drops and audio thread starvation.
+        var wantsCustom = (media.UseCustomColorRendering || (clarityRequested && !media.ForceSoftwareDecoding)) &&
             !_customRenderingFailed && CustomVideoOutputRequested is not null;
         if (wantsCustom)
         {

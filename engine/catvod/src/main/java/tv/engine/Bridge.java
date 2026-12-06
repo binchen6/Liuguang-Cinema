@@ -22,6 +22,8 @@ import java.io.StringWriter;
 import java.io.UncheckedIOException;
 import java.net.URLDecoder;
 import java.nio.charset.StandardCharsets;
+import java.security.Security;
+import org.bouncycastle.jce.provider.BouncyCastleProvider;
 import java.util.ArrayList;
 import java.util.Comparator;
 import java.util.HashMap;
@@ -59,7 +61,21 @@ public final class Bridge {
     private static final int MAX_SPIDERS = 64;
     private static final ConcurrentHashMap<SpiderKey, CompletableFuture<SpiderEntry>> SPIDERS = new ConcurrentHashMap<>();
 
+    static {
+        registerStandardJcaProviders();
+    }
+
+    public static void registerStandardJcaProviders() {
+        try {
+            if (Security.getProvider(BouncyCastleProvider.PROVIDER_NAME) == null) {
+                Security.addProvider(new BouncyCastleProvider());
+            }
+        } catch (Throwable ignored) {
+        }
+    }
+
     public static void main(String[] args) throws Exception {
+        registerStandardJcaProviders();
         PrintWriter ipc = new PrintWriter(new FileOutputStream(FileDescriptor.out), true, StandardCharsets.UTF_8);
         System.setOut(new PrintStream(new FileOutputStream(FileDescriptor.err), true, StandardCharsets.UTF_8));
         DesktopApplication app = new DesktopApplication();

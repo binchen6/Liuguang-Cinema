@@ -1115,6 +1115,39 @@ public sealed partial class JsSpiderClient
             .CancellationToken(token));
 
         engine.SetValue("__tv_skey", site.Key);
+        engine.Execute("""
+            var $js = {
+                toString: function(fn) {
+                    if (typeof fn !== 'function') return String(fn || '');
+                    var s = fn.toString();
+                    var i = s.indexOf('{');
+                    var j = s.lastIndexOf('}');
+                    return 'js:' + (i >= 0 && j > i ? s.slice(i + 1, j) : s);
+                }
+            };
+            var MOBILE_UA = 'Mozilla/5.0 (Linux; Android 13; Pixel 7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Mobile Safari/537.36';
+            var PC_UA = 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/134.0.0.0 Safari/537.36';
+            var UC_UA = MOBILE_UA;
+            var IOS_UA = 'Mozilla/5.0 (iPhone; CPU iPhone OS 17_0 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/17.0 Mobile/15E148 Safari/604.1';
+            var RKEY = __tv_skey;
+            function getHome(u) {
+                if (!u) return '';
+                var m = String(u).match(/^https?:\/\/[^\/]+/i);
+                return m ? m[0] : String(u);
+            }
+            function urljoin(base, rel) {
+                if (!rel) return '';
+                rel = String(rel).trim();
+                if (/^https?:\/\//i.test(rel)) return rel;
+                if (rel.indexOf('//') === 0) return 'https:' + rel;
+                base = String(base || '').trim();
+                if (!base) return rel;
+                var origin = getHome(base);
+                if (rel.charAt(0) === '/') return origin + rel;
+                var slash = base.lastIndexOf('/');
+                return (slash > 8 ? base.slice(0, slash + 1) : origin + '/') + rel;
+            }
+            """);
         engine.SetValue("log", new Action<object?>(msg => Diagnostics.Log($"[JS:{site.Key}] {msg}")));
         engine.SetValue("console", new { log = new Action<object?>(msg => Diagnostics.Log($"[JS:{site.Key}] {msg}")), error = new Action<object?>(msg => Diagnostics.Log($"[JS:{site.Key}:ERR] {msg}")) });
 
@@ -1213,6 +1246,13 @@ public sealed partial class JsSpiderClient
             dynamic res = reqBridge(url, opts);
             return (string)res.content;
         }));
+        engine.Execute("""
+            function post(url, opts) {
+                opts = opts || {};
+                opts.method = 'POST';
+                return request(url, opts);
+            }
+            """);
 
         // drpy2 DOM selector helpers exposed to JS scripts
         engine.SetValue("pdfh", new Func<string, string, string>((html, expr) =>
@@ -1231,6 +1271,7 @@ public sealed partial class JsSpiderClient
             Uri.TryCreate(baseUrl, UriKind.Absolute, out var uri);
             return QueryDrpyText(doc, expr, uri, true);
         }));
+        engine.Execute("var jsp = { pdfa: pdfa, pdfh: pdfh, pd: pd };");
 
         // Persistent local storage matching CatVod-JS `local.get/set/delete`
         engine.SetValue("local", new

@@ -7,6 +7,38 @@ namespace TV.Services.Vod;
 
 public sealed class SourceRecoveryService(AppServices services)
 {
+    private readonly ConcurrentDictionary<string, byte> _unsupportedNativeSites = new(StringComparer.OrdinalIgnoreCase);
+
+    private static string SiteHealthKey(SourceSite site) =>
+        $"{site.RepositoryFingerprint}|{site.Key}|{site.Api}";
+
+    internal void MarkUnsupportedNativeSite(SourceSite site) =>
+        _unsupportedNativeSites[SiteHealthKey(site)] = 1;
+
+    internal bool IsUnsupportedNativeSite(SourceSite site) =>
+        _unsupportedNativeSites.ContainsKey(SiteHealthKey(site));
+
+    internal static int ComputeSitePriority(SourceSite site)
+    {
+        if (site.Type is 0 or 1 or 4) return 0;
+        if (Native.HttpSpiderProvider.Supports(site) ||
+            Native.WoggNativeProvider.Supports(site) ||
+            Native.GuaziVodProvider.Supports(site) ||
+            Native.ReboVodProvider.Supports(site) ||
+            Native.XbpqVodProvider.Supports(site) ||
+            Native.ChangZhangVodProvider.Supports(site) ||
+            Native.LibvioVodProvider.Supports(site) ||
+            Native.SeedhubVodProvider.Supports(site) ||
+            Native.ShortDramaVodProvider.Supports(site) ||
+            Native.HtmlVodProvider.Supports(site) ||
+            Native.BilibiliVodProvider.Supports(site) ||
+            Native.UniversalProtocolVodProvider.Supports(site))
+            return 0;
+        if (Spider.JsSpiderClient.Supports(site) || Spider.PySpiderClient.Supports(site))
+            return 1;
+        return 2;
+    }
+
     public Task<IReadOnlyList<VodItem>> FindAsync(VodItem source, CancellationToken token, int limit = 6) =>
         FindAsync(source, limit, onCandidateFound: null, token);
 
@@ -21,7 +53,20 @@ public sealed class SourceRecoveryService(AppServices services)
         if (wanted.Length == 0) return [];
 
         var concurrency = await ReadConcurrencyAsync(token).ConfigureAwait(false);
-        var sites = SelectCandidateSites(config.Sites, source.SiteKey, maxSites: Math.Max(14, limit * 3));
+        var activeBudget = Math.Max(14, limit * 3);
+        var sites = SelectCandidateSites(config.Sites, source.SiteKey, maxSites: activeBudget, IsUnsupportedNativeSite);
+        // If the active repo has few fast desktop-native candidates (e.g. heavily .so-gated repos),
+        // append top desktop-native sites from the user's other imported repositories as seamless fallback.
+        var activeNativeCount = sites.Count(s => ComputeSitePriority(s) <= 1);
+        if (activeNativeCount < limit * 2 && services.Config.Repositories.Count > 1)
+        {
+            var seenKeys = new HashSet<string>(config.Sites.Select(s => s.Key), StringComparer.OrdinalIgnoreCase) { source.SiteKey };
+            var extraSites = services.Config.Repositories
+                .Where(r => !string.Equals(r.Id, services.Config.ActiveRepositoryId, StringComparison.OrdinalIgnoreCase))
+                .SelectMany(r => r.Document.Sites)
+                .Where(s => ComputeSitePriority(s) == 0 && !IsUnsupportedNativeSite(s) && seenKeys.Add(s.Key));
+            sites.AddRange(SelectCandidateSites(extraSites, source.SiteKey, maxSites: Math.Max(6, limit * 2), IsUnsupportedNativeSite));
+        }
         if (sites.Count == 0) return [];
 
         using var earlyStop = CancellationTokenSource.CreateLinkedTokenSource(token);
@@ -61,6 +106,11 @@ public sealed class SourceRecoveryService(AppServices services)
                         }
                     }
                     catch (OperationCanceledException) when (earlyStop.IsCancellationRequested) { }
+                    catch (NotSupportedException) when (!cancellationToken.IsCancellationRequested)
+                    {
+                        MarkUnsupportedNativeSite(site);
+                        Diagnostics.Log($"换源跳过需原生库站点 ({site.Key})");
+                    }
                     catch (Exception ex) when (!cancellationToken.IsCancellationRequested)
                     {
                         Diagnostics.Log($"换源检索失败 ({site.Key}): {ex.GetType().Name}");
@@ -76,7 +126,11 @@ public sealed class SourceRecoveryService(AppServices services)
             .DistinctBy(item => item.SiteKey, StringComparer.OrdinalIgnoreCase).Take(limit).ToArray();
     }
 
-    internal static List<SourceSite> SelectCandidateSites(IEnumerable<SourceSite> allSites, string excludeSiteKey, int maxSites) =>
+    internal static List<SourceSite> SelectCandidateSites(
+        IEnumerable<SourceSite> allSites,
+        string excludeSiteKey,
+        int maxSites,
+        Func<SourceSite, bool>? isUnsupported = null) =>
         allSites
             .Where(site => site.IsSupported && site.Searchable != 0 &&
                 !string.Equals(site.Key, excludeSiteKey, StringComparison.OrdinalIgnoreCase) &&
@@ -84,7 +138,9 @@ public sealed class SourceRecoveryService(AppServices services)
                 !Native.MyDriveVodProvider.Supports(site) &&
                 !Native.PushVodProvider.Supports(site) &&
                 !site.Api.Contains("Douban", StringComparison.OrdinalIgnoreCase) &&
-                !site.Api.Contains("DouDou", StringComparison.OrdinalIgnoreCase))
+                !site.Api.Contains("DouDou", StringComparison.OrdinalIgnoreCase) &&
+                (isUnsupported is null || !isUnsupported(site)))
+            .OrderBy(ComputeSitePriority)
             .Take(maxSites)
             .ToList();
 

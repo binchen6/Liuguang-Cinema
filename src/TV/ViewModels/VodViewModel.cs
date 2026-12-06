@@ -101,16 +101,67 @@ public sealed partial class VodViewModel : ObservableObject, IDisposable
     [ObservableProperty, NotifyPropertyChangedFor(nameof(HasPendingVerification))]
     private SiteVerificationRequiredException? _pendingVerification;
     public bool HasPendingVerification => PendingVerification is not null;
-    public bool HasSiteTool => SelectedSite?.Tool is SourceTool.Settings or SourceTool.Files or SourceTool.Market or SourceTool.Push;
+    public bool HasSiteTool => SelectedSite?.Tool is not (null or SourceTool.None);
     public bool IsPushSite => SelectedSite?.Tool == SourceTool.Push;
-    public string SiteToolAction => SelectedSite?.Tool switch
+    public bool ShowSpecialSiteJumpPage => SelectedSite?.Tool is not (null or SourceTool.None) && Items.Count == 0 && !IsLoading;
+
+    public string SpecialSiteEyebrow => SelectedSite?.Tool switch
     {
-        SourceTool.Settings => "打开应用设置",
-        SourceTool.Files => "打开本地媒体",
-        SourceTool.Market => "管理网盘账户",
-        SourceTool.Push => "播放链接",
-        _ => ""
+        SourceTool.Settings => "SETTINGS · 应用设置与配置",
+        SourceTool.CloudDrive => "CLOUD DRIVE · 网盘资源中心",
+        SourceTool.Files => "LIBRARY · 本地与自建媒体库",
+        SourceTool.Push => "PUSH & CAST · 推送与投屏接收",
+        SourceTool.Market => "HUB · 网盘市场与扩展中心",
+        _ => string.Empty
     };
+
+    public string SpecialSiteTitle => SelectedSite?.Tool switch
+    {
+        SourceTool.Settings => "应用设置与配置中心",
+        SourceTool.CloudDrive => "个人网盘与云端媒体",
+        SourceTool.Files => "本地文件与自建影视库",
+        SourceTool.Push => "推送直链与投屏接收",
+        SourceTool.Market => "网盘资源与应用扩展",
+        _ => string.Empty
+    };
+
+    public string SpecialSiteSubtitle => SelectedSite?.Tool switch
+    {
+        SourceTool.Settings => "此站点是片源仓库的 Android 配置入口。桌面端已统一整合至「设置」，可直接管理片源仓库、适配包、网盘账号、弹幕与播放参数。",
+        SourceTool.CloudDrive => "此站点对应个人云盘浏览与授权配置。请前往「网盘」页面扫码登录或浏览夸克、阿里、UC、百度等云端资源，支持原画直播与多清晰度切换。",
+        SourceTool.Files => "此站点对应本地文件、WebDAV、AList 或自建媒体库入口。请前往「自建影视库 / 本地媒体」页面统一管理与播放。",
+        SourceTool.Push => "此站点用于接收外部视频直链、网盘分享链接或手机端投屏。可直接粘贴链接立即播放，或前往「投屏」开启局域网接收。",
+        SourceTool.Market => "此站点是仓库内置的网盘合集、壁纸或应用工具入口。可直接前往「网盘」浏览云端资源，或在「设置」检查适配包与应用更新。",
+        _ => string.Empty
+    };
+
+    public string SpecialSiteOriginLabel => SelectedSite is { } site
+        ? $"来源站点：{site.Name}（{site.Api}）"
+        : string.Empty;
+
+    public string SpecialSitePrimaryAction => SelectedSite?.Tool switch
+    {
+        SourceTool.Settings => "前往应用设置",
+        SourceTool.CloudDrive => "打开网盘页面",
+        SourceTool.Files => "打开自建影视库",
+        SourceTool.Push => "粘贴并播放链接",
+        SourceTool.Market => "打开网盘页面",
+        _ => string.Empty
+    };
+
+    public string SpecialSiteSecondaryAction => SelectedSite?.Tool switch
+    {
+        SourceTool.Settings => "打开网盘账号",
+        SourceTool.CloudDrive => "前往应用设置",
+        SourceTool.Files => "前往应用设置",
+        SourceTool.Push => "打开投屏接收",
+        SourceTool.Market => "管理资源包与更新",
+        _ => string.Empty
+    };
+
+    public bool HasSpecialSiteSecondaryAction => !string.IsNullOrEmpty(SpecialSiteSecondaryAction);
+
+    public string SiteToolAction => SpecialSitePrimaryAction;
     [ObservableProperty] private string _detailStatus = string.Empty;
     [ObservableProperty] private bool _isFavorite;
     [ObservableProperty] private string _typeFilter = "全部";
@@ -355,8 +406,9 @@ public sealed partial class VodViewModel : ObservableObject, IDisposable
             _suppressSelection = true;
             Sites.Clear();
             foreach (var site in config.Sites) Sites.Add(site);
-            SelectedSite = Sites.FirstOrDefault(site => site.Key == homeSite && site.IsSupported && !Services.Vod.Native.MyDriveVodProvider.Supports(site))
+            SelectedSite = Sites.FirstOrDefault(site => site.Key == homeSite && site.IsSupported && site.Tool == SourceTool.None && !Services.Vod.Native.MyDriveVodProvider.Supports(site))
                 ?? AlternateHomeSites().FirstOrDefault()
+                ?? Sites.FirstOrDefault(site => site.IsSupported && site.Tool == SourceTool.None)
                 ?? Sites.FirstOrDefault(site => site.IsSupported) ?? Sites.FirstOrDefault();
             _suppressSelection = false;
             if (SelectedSite is null)
@@ -391,19 +443,27 @@ public sealed partial class VodViewModel : ObservableObject, IDisposable
         StatusMessage = $"正在读取 {site.Name}…";
         try
         {
-            if (site.Tool is SourceTool.Settings or SourceTool.Push)
+            if (site.Tool is SourceTool.Settings or SourceTool.CloudDrive or SourceTool.Push)
             {
                 DisplayHome(site, new CmsResponse());
-                StatusMessage = site.Tool == SourceTool.Settings
-                    ? "可在应用设置中管理片源、播放和网盘账号。"
-                    : "粘贴媒体链接，也可以打开投屏接收。";
+                StatusMessage = SpecialSiteTitle;
                 return;
             }
             if (site.Tool is SourceTool.Files or SourceTool.Market)
             {
-                var result = await _services.Vod.GetHomeAsync(site, token);
-                token.ThrowIfCancellationRequested();
-                DisplayHome(site, result);
+                try
+                {
+                    var result = await _services.Vod.GetHomeAsync(site, token);
+                    token.ThrowIfCancellationRequested();
+                    DisplayHome(site, result);
+                    if (result.List.Count == 0) StatusMessage = SpecialSiteTitle;
+                }
+                catch (Exception ex) when (!token.IsCancellationRequested)
+                {
+                    Diagnostics.Log($"特殊工具站点加载回退至功能跳转页 ({site.Key}): {ex.GetType().Name}");
+                    DisplayHome(site, new CmsResponse());
+                    StatusMessage = SpecialSiteTitle;
+                }
                 return;
             }
             var siteTask = ReadHomeResultAsync(site, allowFallback, token);
@@ -1055,25 +1115,34 @@ public sealed partial class VodViewModel : ObservableObject, IDisposable
         });
     }
 
-    partial void OnSelectedSiteChanged(SourceSite? value)
+    private void NotifySpecialSiteProperties()
     {
         OnPropertyChanged(nameof(HasSiteTool));
         OnPropertyChanged(nameof(IsPushSite));
+        OnPropertyChanged(nameof(ShowSpecialSiteJumpPage));
+        OnPropertyChanged(nameof(SpecialSiteEyebrow));
+        OnPropertyChanged(nameof(SpecialSiteTitle));
+        OnPropertyChanged(nameof(SpecialSiteSubtitle));
+        OnPropertyChanged(nameof(SpecialSiteOriginLabel));
+        OnPropertyChanged(nameof(SpecialSitePrimaryAction));
+        OnPropertyChanged(nameof(SpecialSiteSecondaryAction));
+        OnPropertyChanged(nameof(HasSpecialSiteSecondaryAction));
         OnPropertyChanged(nameof(SiteToolAction));
+    }
+
+    partial void OnIsLoadingChanged(bool value) => OnPropertyChanged(nameof(ShowSpecialSiteJumpPage));
+
+    partial void OnSelectedSiteChanged(SourceSite? value)
+    {
+        NotifySpecialSiteProperties();
         if (_initialized && !_suppressSelection && value is not null)
         {
-            if (Services.Vod.Native.MyDriveVodProvider.Supports(value))
-            {
-                _suppressSelection = true;
-                SelectedSite = _lastContentSite is { } previous && Sites.Contains(previous) ? previous : AlternateHomeSites().FirstOrDefault();
-                _suppressSelection = false;
-                App.Window.Navigate("cloud");
-                return;
-            }
-            _lastContentSite = value;
+            if (value.Tool == SourceTool.None)
+                _lastContentSite = value;
             _siteFilters = default;
             UpdateCategoryFilters(null);
-            _ = _services.Database.SetSettingAsync(HomeSiteSettingKey(_services.Config.ActiveRepositoryId), value.Key);
+            if (value.Tool == SourceTool.None)
+                _ = _services.Database.SetSettingAsync(HomeSiteSettingKey(_services.Config.ActiveRepositoryId), value.Key);
             _ = LoadHomeAsync();
         }
     }
@@ -1359,8 +1428,9 @@ public sealed partial class VodViewModel : ObservableObject, IDisposable
                 _suppressSelection = true;
                 Sites.Clear();
                 foreach (var site in config.Sites) Sites.Add(site);
-                SelectedSite = Sites.FirstOrDefault(site => site.Key == savedSiteKey && site.IsSupported && !Services.Vod.Native.MyDriveVodProvider.Supports(site))
+                SelectedSite = Sites.FirstOrDefault(site => site.Key == savedSiteKey && site.IsSupported && site.Tool == SourceTool.None && !Services.Vod.Native.MyDriveVodProvider.Supports(site))
                     ?? AlternateHomeSites().FirstOrDefault()
+                    ?? Sites.FirstOrDefault(site => site.IsSupported && site.Tool == SourceTool.None)
                     ?? Sites.FirstOrDefault(site => site.IsSupported)
                     ?? Sites.FirstOrDefault();
                 _suppressSelection = false;
@@ -1406,6 +1476,7 @@ public sealed partial class VodViewModel : ObservableObject, IDisposable
         foreach (var card in cards) Items.Add(card);
         foreach (var card in Items.Take(8)) GalleryItems.Add(card);
         OnPropertyChanged(nameof(ShowGallery));
+        OnPropertyChanged(nameof(ShowSpecialSiteJumpPage));
         if (Items.Count > 0)
             _services.Images.Prefetch(Items.Select(c => c.Item.BestPicture), maxCount: 20);
     }

@@ -31,13 +31,13 @@
     <Content Include="Assets\App.ico" CopyToOutputDirectory="PreserveNewest" />
     <EmbeddedResource Include="Assets\RepoPacks\manifest.json" LogicalName="TV.RepoPacks.Manifest" />
     <EmbeddedResource Include="Assets\Shaders\EnhancedVideo.hlsl" LogicalName="TV.Assets.Shaders.EnhancedVideo.hlsl" />
-    <EmbeddedResource Include="Assets\RepoPacks\feimao-desktop-v1.0.2.zip" LogicalName="TV.RepoPacks.feimao-desktop" />
-    <EmbeddedResource Include="Assets\RepoPacks\moyu-desktop-v1.0.2.zip" LogicalName="TV.RepoPacks.moyu-desktop" />
-    <EmbeddedResource Include="Assets\RepoPacks\xiaosa-desktop-v1.0.2.zip" LogicalName="TV.RepoPacks.xiaosa-desktop" />
-    <EmbeddedResource Include="Assets\RepoPacks\xiaohuban-desktop-v1.0.2.zip" LogicalName="TV.RepoPacks.xiaohuban-desktop" />
-    <EmbeddedResource Include="Assets\RepoPacks\fantaitang-v1.0.2.zip" LogicalName="TV.RepoPacks.fantaitang" />
-    <EmbeddedResource Include="Assets\RepoPacks\aowu-desktop-v1.0.2.zip" LogicalName="TV.RepoPacks.aowu-desktop" />
-    <EmbeddedResource Include="Assets\RepoPacks\wangerxiao-desktop-v1.0.2.zip" LogicalName="TV.RepoPacks.wangerxiao-desktop" />
+    <EmbeddedResource Include="Assets\RepoPacks\feimao-desktop-v1.0.3.zip" LogicalName="TV.RepoPacks.feimao-desktop" />
+    <EmbeddedResource Include="Assets\RepoPacks\moyu-desktop-v1.0.3.zip" LogicalName="TV.RepoPacks.moyu-desktop" />
+    <EmbeddedResource Include="Assets\RepoPacks\xiaosa-desktop-v1.0.3.zip" LogicalName="TV.RepoPacks.xiaosa-desktop" />
+    <EmbeddedResource Include="Assets\RepoPacks\xiaohuban-desktop-v1.0.3.zip" LogicalName="TV.RepoPacks.xiaohuban-desktop" />
+    <EmbeddedResource Include="Assets\RepoPacks\fantaitang-v1.0.3.zip" LogicalName="TV.RepoPacks.fantaitang" />
+    <EmbeddedResource Include="Assets\RepoPacks\aowu-desktop-v1.0.3.zip" LogicalName="TV.RepoPacks.aowu-desktop" />
+    <EmbeddedResource Include="Assets\RepoPacks\wangerxiao-desktop-v1.0.3.zip" LogicalName="TV.RepoPacks.wangerxiao-desktop" />
     <InternalsVisibleTo Include="TV.ReleaseRegression" />
     <AssemblyMetadata Include="DanDanPlayRelayUrl" Value="$(DanDanPlayRelayUrl)" Condition="'$(DanDanPlayRelayUrl)' != ''" />
   </ItemGroup>

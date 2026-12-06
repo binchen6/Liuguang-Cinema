@@ -12,6 +12,7 @@
 | [动效工程规范](motion-spec.md) | WinUI Composition 物理弹簧、玻璃光学交互动效参数与零空闲开销约束 |
 | [开发指南](development.md) | 构建环境、隔离运行、渲染/色彩/弱网/自建库/数据管理代码结构、打包自愈与卸载选项 |
 | [代码书写规范](coding-standards.md) | 模块化反重复、C#/WinUI 3 工程规范、控件居中与双主题光学边界 |
+| [仓库接口制作与安卓源移植指南](repo-author-guide.md) | 面向仓库作者的零门槛实战手册：从零制作 Windows 原生源、XBPQ/JS/适配包模板与安卓源 5 步移植验收 |
 | [仓库与站点适配规范](repository-site-adaptation.md) | 原生、通用与单独适配包的选型，仓库配置、资源包格式及提交验收 |
 | [适配扩展与能力协商](repository-adaptation-2026-12-03.md) | 本地仓库 ZIP 导入、扩展适配包、声明式 HTTP/AES 协议、仓库指纹与择优复用 |
 | [站点适配与验收](site-verification.md) | 三层适配架构基线、分级标准与回归命令 |
@@ -31,6 +32,7 @@
 
 ## 发行说明
 
+- [2.2.2-beta.4](releases/release-2.2.2-beta.4.md) · 根治在线音频消失/跳帧与暂停后跳音、修复全进度条缩略图预览（含 2K/4K 单码率流）、新增一键导出脱敏诊断包、支持旧版适配包自动在线升级与特殊站点统一跳转页、新增原生 C# XBPQ 引擎与 Java BouncyCastle JCA 兼容、升级七仓 1.0.3 适配包及桌面优先跨仓换源。
 - [2.2.2-beta.3](releases/release-2.2.2-beta.3.md) · 十域全量深度治理：播放/渲染/流协议修复、播放态进度条缩略图、片头片尾分层重构、六大弹幕源与中继加固、详情页自动跨站整合、Java 引擎并发与字节码修复、七仓 1.0.2 随包资源及高对比度 1:1 补齐。
 - [2.2.2-beta.2](releases/release-2.2.2-beta.2.md) · 合入 2.1.8 音频与关闭修复；跨站搜索并发上限提升到 36；Android 宿主、可移植 DEX 与原生加密转换加固。
 - [2.2.2-beta.1](releases/release-2.2.2-beta.1.md) · 本地仓库 ZIP 导入、扩展适配包能力、GetApp/QiJi 原生协议与 beta 升级保护。

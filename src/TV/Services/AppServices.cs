@@ -218,6 +218,9 @@ public sealed class AppServices : IDisposable
 
     internal bool HasCloud => _cloud.IsValueCreated;
     internal bool HasImages => _images.IsValueCreated;
+    internal bool HasPlayer => _player.IsValueCreated;
+    internal bool HasConfig => _config.IsValueCreated;
+    internal bool HasRepoPacks => _repoPacks.IsValueCreated;
 
     public Task StopPlayerAsync() => _player.IsValueCreated ? _player.Value.StopAsync() : Task.CompletedTask;
 

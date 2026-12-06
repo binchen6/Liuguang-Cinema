@@ -70,6 +70,16 @@ public static partial class Diagnostics
         _size = 0;
     }
 
+    /// <summary>Flushes buffered diagnostic log lines to disk without closing the active writer.</summary>
+    public static void Flush()
+    {
+        lock (Sync)
+        {
+            try { _writer?.Flush(); }
+            catch { }
+        }
+    }
+
     /// <summary>Closes the active log writer so a subsequent log write creates a fresh file after cleanup.</summary>
     public static void ResetWriter()
     {

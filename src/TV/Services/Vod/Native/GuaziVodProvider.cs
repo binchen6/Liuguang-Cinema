@@ -26,7 +26,10 @@ public sealed class GuaziVodProvider(SourceHttpClient http) : INativePlaybackPro
          site.Api.Equals("csp_Appgz", StringComparison.OrdinalIgnoreCase) ||
          site.Api.Equals("csp_Gz360", StringComparison.OrdinalIgnoreCase) ||
          site.Api.Equals("csp_Guazi", StringComparison.OrdinalIgnoreCase) ||
-         site.Api.Equals("csp_GuaziGuard", StringComparison.OrdinalIgnoreCase));
+         site.Api.Equals("csp_GuaziGuard", StringComparison.OrdinalIgnoreCase) ||
+         site.Api.Equals("csp_GuaziAmns", StringComparison.OrdinalIgnoreCase) ||
+         site.Api.Equals("csp_WexAiGuaZiGuard", StringComparison.OrdinalIgnoreCase) ||
+         site.Api.Equals("csp_HBGuaZiCAT", StringComparison.OrdinalIgnoreCase));
 
     public bool CanHandle(SourceSite site) => Supports(site);
 

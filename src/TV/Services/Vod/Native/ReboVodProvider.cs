@@ -33,7 +33,21 @@ public sealed partial class ReboVodProvider(SourceHttpClient http, CloudDriveSer
         (site.Api.Equals("csp_AppTTGuard", StringComparison.OrdinalIgnoreCase) ||
          site.Api.Equals("csp_AppTT", StringComparison.OrdinalIgnoreCase) ||
          site.Api.Equals("csp_Rebo", StringComparison.OrdinalIgnoreCase) ||
-         site.Api.Equals("csp_ReboGuard", StringComparison.OrdinalIgnoreCase));
+         site.Api.Equals("csp_ReboGuard", StringComparison.OrdinalIgnoreCase) ||
+         ((site.Api.Equals("csp_AppRJ", StringComparison.OrdinalIgnoreCase) ||
+           site.Api.Equals("csp_AppRJGuard", StringComparison.OrdinalIgnoreCase)) &&
+          IsReboEndpoint(site)));
+
+    private static bool IsReboEndpoint(SourceSite site)
+    {
+        var raw = site.Ext.ValueKind == System.Text.Json.JsonValueKind.String
+            ? site.Ext.GetString() ?? string.Empty
+            : site.Ext.ValueKind == System.Text.Json.JsonValueKind.Object
+                ? site.Ext.GetRawText()
+                : string.Empty;
+        return raw.Contains("rbotv", StringComparison.OrdinalIgnoreCase) ||
+               raw.Contains("rebozj", StringComparison.OrdinalIgnoreCase);
+    }
 
     public bool CanHandle(SourceSite site) => Supports(site);
 

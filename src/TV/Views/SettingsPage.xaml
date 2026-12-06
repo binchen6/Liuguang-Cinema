@@ -271,6 +271,10 @@
                                                        Style="{StaticResource MetaText}" TextWrapping="Wrap" />
                                         </StackPanel>
                                         <StackPanel Grid.Column="1" Orientation="Horizontal" Spacing="8" VerticalAlignment="Center">
+                                            <Button Content="{Binding UpdateAllRepoPacksLabel}" Command="{Binding UpdateAllRepoPacksCommand}"
+                                                    Style="{StaticResource PrimaryButtonStyle}"
+                                                    Visibility="{Binding HasRepoPackUpdates, Converter={StaticResource BoolToVisibility}}"
+                                                    AutomationProperties.Name="更新全部仓库资源包" />
                                             <Button Content="导入 ZIP" Click="OnImportRepoPackClick" Style="{StaticResource SecondaryButtonStyle}"
                                                     AutomationProperties.Name="导入本地资源包" />
                                             <Button Content="刷新清单" Command="{Binding RefreshRepoPacksCommand}"
@@ -381,6 +385,19 @@
                                         <Grid.ColumnDefinitions><ColumnDefinition Width="*" /><ColumnDefinition Width="Auto" /></Grid.ColumnDefinitions>
                                         <TextBlock Text="硬件解码" Style="{StaticResource LabelText}" VerticalAlignment="Center" />
                                         <ToggleSwitch Grid.Column="1" IsOn="{Binding HardwareDecoding, Mode=TwoWay}" OnContent="" OffContent="" MinWidth="0" HorizontalAlignment="Right" VerticalAlignment="Center" />
+                                    </Grid>
+                                    <Border Height="1" Background="{ThemeResource DividerBrush}" />
+                                    <Grid MinHeight="{StaticResource SettingsRowMinHeight}" ColumnSpacing="{StaticResource SpaceLarge}">
+                                        <Grid.ColumnDefinitions><ColumnDefinition Width="*" /><ColumnDefinition Width="Auto" /></Grid.ColumnDefinitions>
+                                        <StackPanel Spacing="2" VerticalAlignment="Center">
+                                            <TextBlock Text="音频输出引擎" Style="{StaticResource LabelText}" />
+                                            <TextBlock Text="默认使用 WASAPI；若蓝牙耳机或 HDMI 音频在暂停恢复后出现跳音/卡顿，可切换为 DirectSound 兼容模式" Style="{StaticResource MetaText}" TextWrapping="Wrap" />
+                                        </StackPanel>
+                                        <controls:AnchoredChoice Grid.Column="1" Header="音频输出" MinWidth="188"
+                                                                 MinHeight="{StaticResource SecondaryButtonHeight}"
+                                                                 HorizontalAlignment="Right" VerticalAlignment="Center"
+                                                                 SelectedIndex="{Binding AudioOutputIndex, Mode=TwoWay}"
+                                                                 Options="自动 (WASAPI)|兼容模式 (DirectSound)" />
                                     </Grid>
                                     <Border Height="1" Background="{ThemeResource DividerBrush}" />
                                     <Grid MinHeight="{StaticResource SettingsRowMinHeight}" ColumnSpacing="{StaticResource SpaceLarge}">
@@ -1233,6 +1250,7 @@
                                             <DropDownButton.Flyout>
                                                 <MenuFlyout Placement="BottomEdgeAlignedRight">
                                                     <MenuFlyoutItem Text="打开用户数据目录" Command="{Binding OpenDataFolderCommand}" />
+                                                    <MenuFlyoutItem Text="导出诊断包…" Click="OnExportDiagnosticsClick" />
                                                     <MenuFlyoutItem Text="导出数据备份…" Click="OnExportBackupClick" />
                                                     <MenuFlyoutItem Text="从备份恢复…" Click="OnImportBackupClick" />
                                                     <MenuFlyoutItem Text="压缩优化数据库" Command="{Binding CompactDatabaseCommand}" />
@@ -1440,10 +1458,24 @@
                                     <TextBlock Text="{Binding UpdateStatus}" Style="{StaticResource MetaText}" TextWrapping="Wrap" />
                                 </StackPanel>
                             </Border>
-                            <StackPanel Orientation="Horizontal" Spacing="{StaticResource SpaceMini}">
-                                <Button Content="打开数据目录" Command="{Binding OpenDataFolderCommand}" Style="{StaticResource SecondaryButtonStyle}" />
-                                <Button Content="查看诊断日志" Command="{Binding OpenDiagnosticsCommand}" Style="{StaticResource SecondaryButtonStyle}" AutomationProperties.Name="查看诊断日志" />
-                            </StackPanel>
+                            <Border Style="{StaticResource SettingsCardStyle}">
+                                <StackPanel Spacing="10">
+                                    <StackPanel Spacing="{StaticResource SpaceTiny}">
+                                        <TextBlock Text="诊断与问题排查" Style="{StaticResource LabelText}" />
+                                        <TextBlock Text="一键导出包含脱敏日志、音频与渲染状态、适配包与片源概览的 ZIP 诊断包，便于快速定位卡顿、跳音或适配问题（自动排除全部 Cookie、API Key 与凭据）。"
+                                                   Style="{StaticResource MetaText}" TextWrapping="Wrap" />
+                                    </StackPanel>
+                                    <controls:WrapPanel HorizontalSpacing="{StaticResource SpaceMini}" VerticalSpacing="{StaticResource SpaceMini}">
+                                        <Button Content="导出诊断包" Click="OnExportDiagnosticsClick" Style="{StaticResource PrimaryButtonStyle}"
+                                                AutomationProperties.Name="导出诊断包" />
+                                        <Button Content="查看诊断日志" Command="{Binding OpenDiagnosticsCommand}" Style="{StaticResource SecondaryButtonStyle}"
+                                                Height="{StaticResource PrimaryButtonHeight}" MinHeight="{StaticResource PrimaryButtonHeight}"
+                                                AutomationProperties.Name="查看诊断日志" />
+                                        <Button Content="打开数据目录" Command="{Binding OpenDataFolderCommand}" Style="{StaticResource SecondaryButtonStyle}"
+                                                Height="{StaticResource PrimaryButtonHeight}" MinHeight="{StaticResource PrimaryButtonHeight}" />
+                                    </controls:WrapPanel>
+                                </StackPanel>
+                            </Border>
                         </StackPanel>
                     </Grid>
                 </ScrollViewer>

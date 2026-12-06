@@ -17,7 +17,8 @@ public sealed record RepoPackItemViewModel(
     {
         if (installed?.Origin == RepoPackInstallOrigin.Local) return FromInstalledOnly(installed);
         var isInstalled = installed is not null;
-        var hasUpdate = isInstalled && RepoPackService.IsNewerVersion(entry.Version, installed!.Definition.Version);
+        var hasUpdate = isInstalled && (RepoPackService.IsNewerVersion(entry.Version, installed!.Definition.Version) ||
+            !installed.Definition.Id.Equals(entry.Id, StringComparison.OrdinalIgnoreCase));
         var versionBadge = isInstalled
             ? (hasUpdate ? $"已安装 v{installed!.Definition.Version} → 可更新 v{entry.Version}" : $"已启用 v{installed!.Definition.Version}")
             : $"v{entry.Version}";

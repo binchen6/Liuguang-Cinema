@@ -85,9 +85,17 @@ public sealed class SourceSite
 
     [JsonIgnore] public bool IsSupported => Type is 0 or 1 or 4 || Tool != SourceTool.None
         || Services.Vod.Native.HttpSpiderProvider.Supports(this)
+        || Services.Vod.Native.XbpqVodProvider.Supports(this)
         || Services.Vod.Native.HtmlVodProvider.Supports(this)
         || Services.Vod.Native.WoggNativeProvider.Supports(this)
         || Services.Vod.Native.BilibiliVodProvider.Supports(this)
+        || Services.Vod.Native.GuaziVodProvider.Supports(this)
+        || Services.Vod.Native.ReboVodProvider.Supports(this)
+        || Services.Vod.Native.DoubanVodProvider.Supports(this)
+        || Services.Vod.Native.ChangZhangVodProvider.Supports(this)
+        || Services.Vod.Native.LibvioVodProvider.Supports(this)
+        || Services.Vod.Native.SeedhubVodProvider.Supports(this)
+        || Services.Vod.Native.ShortDramaVodProvider.Supports(this)
         || Services.Vod.Native.UniversalProtocolVodProvider.Supports(this)
         || Services.Vod.Native.AndroidAppVodProvider.Supports(this)
         || Services.Vod.Native.UniversalAutoHtmlVodProvider.Supports(this)
@@ -98,28 +106,71 @@ public sealed class SourceSite
         || Services.Spider.PySpiderClient.Supports(this)
         || Type == 3 && Services.Spider.SpiderCatalog.IsAvailable(Api, Ext, EffectiveJar);
 
-    [JsonIgnore] internal SourceTool Tool => Type == 3 ? Api.ToUpperInvariant() switch
+    [JsonIgnore] internal SourceTool Tool => ClassifyTool(this);
+
+    internal static SourceTool ClassifyTool(SourceSite site)
     {
-        "CSP_FISHCONFIG" => SourceTool.Settings,
-        "CSP_LOCAL" => SourceTool.Files,
-        "CSP_MARKET" => SourceTool.Market,
-        "CSP_PUSH" or "CSP_PUSHGUARD" or "CSP_PUSHAGENT" => SourceTool.Push,
-        _ => SourceTool.None
-    } : SourceTool.None;
+        if (site.Type != 3) return SourceTool.None;
+        var api = site.Api.Trim().ToUpperInvariant();
+        if (api.Length == 0) return SourceTool.None;
+
+        // 1. Push / Cast receiver sites across all repos (csp_Push, csp_PushGuard, csp_PushAmns, csp_PushCAT, etc.)
+        if (api is "CSP_PUSH" or "CSP_PUSHGUARD" or "CSP_PUSHAGENT" or "CSP_PUSHAMNS" or "CSP_PUSHCAT" ||
+            api.StartsWith("CSP_PUSH", StringComparison.Ordinal))
+            return SourceTool.Push;
+
+        // 2. Settings / Config center sites across all repos (csp_Config, csp_FishConfig, csp_ConfigCAT, csp_AAConfigAmns, csp_PanConfigGuard, etc.)
+        if (api is "CSP_CONFIG" or "CSP_FISHCONFIG" or "CSP_CONFIGCAT" or "CSP_AACONFIGAMNS" or "CSP_PANCONFIGGUARD" or "CSP_CONFIGCENTER" ||
+            (api.StartsWith("CSP_", StringComparison.Ordinal) &&
+             (api.Contains("CONFIG", StringComparison.Ordinal) || api.Contains("SETTING", StringComparison.Ordinal))))
+            return SourceTool.Settings;
+
+        // 3. Personal Cloud Drive sites across all repos (csp_MyDrive*, csp_MyCloud*, csp_MyPan*, csp_MyAll*, csp_PanAli/123/UC/Quark/Baidu/Tianyi/Xunlei/Guangya, etc.)
+        if (api is "CSP_MYDRIVE" or "CSP_MYDRIVEGUARD" or "CSP_MYCLOUDCAT" or "CSP_MYCLOUD" or
+            "CSP_PANALI" or "CSP_PANQUARK" or "CSP_PANUC" or "CSP_PANBAIDU" or "CSP_PAN123" or
+            "CSP_PANTIANYI" or "CSP_PANXUNLEI" or "CSP_PANGUANGYA" or "CSP_KKPAN" or "CSP_ALIPAN" ||
+            api.StartsWith("CSP_MYDRIVE", StringComparison.Ordinal) ||
+            api.StartsWith("CSP_MYCLOUD", StringComparison.Ordinal) ||
+            api.StartsWith("CSP_MYPAN", StringComparison.Ordinal) ||
+            api.StartsWith("CSP_MYALL", StringComparison.Ordinal) ||
+            api.StartsWith("CSP_YUNDRIVE", StringComparison.Ordinal) ||
+            api.StartsWith("CSP_CLOUDDRIVE", StringComparison.Ordinal))
+            return SourceTool.CloudDrive;
+
+        // 4. Local files / AList / WebDAV / Emby / self-hosted media library sites
+        if (api is "CSP_LOCAL" or "CSP_LOCALFILE" or "CSP_ALIST" or "CSP_ALISTGUARD" or
+            "CSP_WEBDAV" or "CSP_WEBDAVGUARD" or "CSP_FISHDRIVE" ||
+            api.StartsWith("CSP_LOCAL", StringComparison.Ordinal) ||
+            api.StartsWith("CSP_ALIST", StringComparison.Ordinal) ||
+            api.StartsWith("CSP_WEBDAV", StringComparison.Ordinal) ||
+            api.StartsWith("CSP_EMBY", StringComparison.Ordinal))
+            return SourceTool.Files;
+
+        // 5. Cloud market / app store / wallpaper utility sites
+        if (api is "CSP_MARKET" or "CSP_MARKETCAT" or "CSP_PANMARKET" or "CSP_WALLPAPER" or "CSP_WPBZMAMNS" ||
+            api.StartsWith("CSP_MARKET", StringComparison.Ordinal) ||
+            api.StartsWith("CSP_PANMARKET", StringComparison.Ordinal) ||
+            api.StartsWith("CSP_STORE", StringComparison.Ordinal) ||
+            api.StartsWith("CSP_WALLPAPER", StringComparison.Ordinal))
+            return SourceTool.Market;
+
+        return SourceTool.None;
+    }
 
     [JsonIgnore] public string DisplayName => Tool switch
     {
-        SourceTool.Settings => "设置中心",
-        SourceTool.Files => "文件浏览",
-        SourceTool.Market => "网盘市场",
-        SourceTool.Push => "推送接收",
+        SourceTool.Settings => string.IsNullOrWhiteSpace(Name) ? "设置中心" : Name,
+        SourceTool.CloudDrive => string.IsNullOrWhiteSpace(Name) ? "我的网盘" : Name,
+        SourceTool.Files => string.IsNullOrWhiteSpace(Name) ? "文件浏览" : Name,
+        SourceTool.Market => string.IsNullOrWhiteSpace(Name) ? "网盘市场" : Name,
+        SourceTool.Push => string.IsNullOrWhiteSpace(Name) ? "推送接收" : Name,
         _ => IsSupported ? Name : $"{Name}（无公开实现）"
     };
 
     public IReadOnlyDictionary<string, string> GetHeaders() => HeaderValueParser.Parse(Header);
 }
 
-internal enum SourceTool { None, Settings, Files, Market, Push }
+internal enum SourceTool { None, Settings, CloudDrive, Files, Market, Push }
 
 public sealed class LiveSource
 {

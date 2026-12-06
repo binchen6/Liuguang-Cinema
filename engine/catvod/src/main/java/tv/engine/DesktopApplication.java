@@ -31,7 +31,12 @@ public final class DesktopApplication extends Application {
     @Override public String getPackageName() { return "tv.desktop"; }
     @Override public File getFilesDir() { data.mkdirs(); return data; }
     @Override public File getCacheDir() { File dir = new File(data, "cache"); dir.mkdirs(); return dir; }
-    @Override public File getExternalFilesDir(String type) { return super.getExternalFilesDir(type); }
+    @Override public File getExternalFilesDir(String type) {
+        String sub = (type == null || type.isBlank()) ? "external" : "external/" + type.replace("..", "").replace('\\', '/');
+        File dir = new File(data, sub);
+        dir.mkdirs();
+        return dir;
+    }
     @Override public Context getApplicationContext() { return this; }
     @Override public Object getSystemService(String name) { return CLIPBOARD_SERVICE.equals(name) ? clipboard : super.getSystemService(name); }
 }

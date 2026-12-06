@@ -540,11 +540,12 @@ public sealed partial class PlayerPage : Page, IDisposable
                 VideoStageHost.Children.Insert(0, renderer);
             }
             _enhancedVideo.SetClarity(clarity, animate: false);
+            var player = ViewModel.Service.MediaPlayer;
             ViewModel.Service.MarkCustomCallbackRuntime();
             var outputHdr = request.NativeHdrOutput && VideoDisplay.IsHdrActive(App.Window.AppWindow.Id);
             var animateClarity = clarity && ViewModel.ConsumeClarityRevealAnimation();
             _enhancedVideo.Attach(
-                ViewModel.Service.MediaPlayer,
+                player,
                 request.ColorKind,
                 clarity,
                 outputHdr: outputHdr,

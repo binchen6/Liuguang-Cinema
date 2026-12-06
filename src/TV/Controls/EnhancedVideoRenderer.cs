@@ -19,11 +19,15 @@ namespace TV.Controls;
 
 public sealed class EnhancedVideoRenderer : UserControl, IDisposable
 {
-    private const int InitialPoolFrames = 4;
+    private const int InitialPoolFrames = 6;
+    internal static string LastDetectedGpuAdapter { get; private set; } = string.Empty;
+    internal static string LastTelemetrySummary { get; private set; } = string.Empty;
     private const double ClarityTransitionDurationMs = 650.0;
     private const int HrDeviceRemoved = unchecked((int)0x887A0005);
     private const int HrDeviceReset = unchecked((int)0x887A0007);
     private const int HrDeviceHung = unchecked((int)0x887A0006);
+    // DXGI_SWAP_CHAIN_FLAG_FRAME_LATENCY_WAITABLE_OBJECT (0x40), required before setting SwapChain2.MaximumFrameLatency.
+    private const SwapChainFlags FrameLatencyWaitableFlag = (SwapChainFlags)0x40;
 
     private enum InputPixelFormat
     {
@@ -101,6 +105,7 @@ public sealed class EnhancedVideoRenderer : UserControl, IDisposable
     private volatile bool _outputHdrRequested;
     private bool _swapChainIsHdr;
     private int _swapChainBufferCount = 3;
+    private SwapChainFlags _swapChainFlags = SwapChainFlags.None;
     private bool? _knownFullRange;
     private double? _masteringPeakNits;
     private double _enhancementScale = 1;
@@ -477,7 +482,8 @@ public sealed class EnhancedVideoRenderer : UserControl, IDisposable
             width = Math.Max(2, (width + 1) & ~1u);
             height = Math.Max(2, (height + 1) & ~1u);
 
-            var useP010 = VideoColorCompatibility.IsTenBitColor(_color);
+            var incomingFourCc = ReadFourCc(chroma);
+            var useP010 = VideoColorCompatibility.IsTenBitColor(_color) || IsTenBitFourCc(incomingFourCc);
             var format = useP010 ? InputPixelFormat.P010 : InputPixelFormat.Nv12;
 
             lock (_frameSync)
@@ -519,7 +525,7 @@ public sealed class EnhancedVideoRenderer : UserControl, IDisposable
                 }
             }
 
-            Diagnostics.Log($"增强视频格式: input={width}x{height}, format={format}, color={_color}, pitchY={_pitchY}, pitchUv={_pitchUv}, lines={_linesY}/{_linesUv}");
+            Diagnostics.Log($"增强视频格式: input={width}x{height}, src={incomingFourCc}, format={format}, color={_color}, pitchY={_pitchY}, pitchUv={_pitchUv}, lines={_linesY}/{_linesUv}");
             opaque = GCHandle.ToIntPtr(_opaque);
             AllocateFrames();
             return 1;
@@ -532,6 +538,26 @@ public sealed class EnhancedVideoRenderer : UserControl, IDisposable
     }
 
     private static int Align(int value) => (value + 63) & ~63;
+
+    private static string ReadFourCc(nint source)
+    {
+        if (source == 0) return string.Empty;
+        Span<byte> bytes = stackalloc byte[4];
+        for (var i = 0; i < 4; i++) bytes[i] = Marshal.ReadByte(source, i);
+        Span<char> chars = stackalloc char[4];
+        for (var i = 0; i < 4; i++)
+        {
+            var b = bytes[i];
+            chars[i] = b is >= 0x20 and <= 0x7E ? (char)b : '?';
+        }
+        return new string(chars);
+    }
+
+    internal static bool IsTenBitFourCc(string fourCc) => fourCc switch
+    {
+        "P010" or "P016" or "I0AL" or "I0AB" or "I2AL" or "I2AB" or "I4AL" or "I4AB" or "Y210" or "Y410" or "DX10" => true,
+        _ => false
+    };
 
     private static void WriteFourCc(nint destination, string value)
     {
@@ -950,6 +976,7 @@ public sealed class EnhancedVideoRenderer : UserControl, IDisposable
             if (Interlocked.Increment(ref _presentedFrames) == 1)
             {
                 Volatile.Write(ref _seamlessTransition, 0);
+                LastTelemetrySummary = TelemetrySummary;
                 Diagnostics.Log($"增强视频首帧已提交: {visW}x{visH} (coded {width}x{height}) -> {outputWidth}x{outputHeight}, " +
                     $"mode={inputFormat}, color={color}(mode={colorMode}), hdrOut={_swapChainIsHdr}, cost={costMs:0.00}ms");
             }
@@ -1159,21 +1186,26 @@ public sealed class EnhancedVideoRenderer : UserControl, IDisposable
 
         using var dxgiDevice = _device.QueryInterface<SharpDX.DXGI.Device>();
         using var adapter = dxgiDevice.Adapter;
+        try { LastDetectedGpuAdapter = adapter.Description.Description?.Trim('\0', ' ') ?? string.Empty; }
+        catch { }
         using var factory = adapter.GetParent<Factory2>();
 
         SwapChain1? swapChain = null;
         var isHdr = false;
         var bufferCount = 3;
+        var flags = SwapChainFlags.None;
 
         if (_outputHdrRequested)
         {
-            if (TryCreateCompositionSwapChain(factory, dxgiDevice, width, height, Format.R10G10B10A2_UNorm, 3, SwapEffect.FlipDiscard, AlphaMode.Ignore) is { } hdrSc)
+            var (hdrSc, hdrFlags) = TryCreateCompositionSwapChainWithLatency(factory, dxgiDevice, width, height, Format.R10G10B10A2_UNorm, 3, SwapEffect.FlipDiscard, AlphaMode.Ignore);
+            if (hdrSc is not null)
             {
                 if (TryEnablePqColorSpace(hdrSc))
                 {
                     swapChain = hdrSc;
                     isHdr = true;
                     bufferCount = 3;
+                    flags = hdrFlags;
                 }
                 else
                 {
@@ -1184,36 +1216,56 @@ public sealed class EnhancedVideoRenderer : UserControl, IDisposable
 
         if (swapChain is null)
         {
-            swapChain = TryCreateCompositionSwapChain(factory, dxgiDevice, width, height, Format.B8G8R8A8_UNorm, 3, SwapEffect.FlipDiscard, AlphaMode.Ignore);
+            (swapChain, flags) = TryCreateCompositionSwapChainWithLatency(factory, dxgiDevice, width, height, Format.B8G8R8A8_UNorm, 3, SwapEffect.FlipDiscard, AlphaMode.Ignore);
             bufferCount = 3;
         }
         if (swapChain is null)
         {
-            swapChain = TryCreateCompositionSwapChain(factory, dxgiDevice, width, height, Format.B8G8R8A8_UNorm, 2, SwapEffect.FlipSequential, AlphaMode.Unspecified);
+            (swapChain, flags) = TryCreateCompositionSwapChainWithLatency(factory, dxgiDevice, width, height, Format.B8G8R8A8_UNorm, 2, SwapEffect.FlipSequential, AlphaMode.Unspecified);
             bufferCount = 2;
         }
         if (swapChain is null)
             throw new InvalidOperationException("无法创建合成视频交换链。");
 
-        // Cap DXGI frame queue latency to 1 frame so DWM never stacks 3+ frames of video lag behind audio.
-        try
+        // Cap DXGI frame queue latency to 2 frames only when the swapchain was created with FrameLatencyWaitableObject;
+        // calling MaximumFrameLatency without that flag throws DXGI_ERROR_INVALID_CALL on every playback.
+        if ((flags & FrameLatencyWaitableFlag) != 0)
         {
-            using var swapChain2 = swapChain.QueryInterface<SwapChain2>();
-            swapChain2.MaximumFrameLatency = 1;
+            try
+            {
+                using var swapChain2 = swapChain.QueryInterface<SwapChain2>();
+                swapChain2.MaximumFrameLatency = 2;
+            }
+            catch (Exception ex) { Diagnostics.Log($"设置交换链最大帧延迟失败: {ex.GetType().Name}"); }
         }
-        catch (Exception ex) { Diagnostics.Log($"设置交换链最大帧延迟失败: {ex.GetType().Name}"); }
 
         lock (_renderSync)
         {
             _swapChain = swapChain;
             _swapChainIsHdr = isHdr;
             _swapChainBufferCount = bufferCount;
+            _swapChainFlags = flags;
             CreateRenderTarget();
         }
         BindSwapChain(swapChain.NativePointer);
         UpdateCompositionScale();
         RequestRedraw();
         Diagnostics.Log($"增强视频交换链已绑定: {width}x{height}, buffers={bufferCount}, hdr={isHdr}, device={_deviceKind}");
+    }
+
+    private static (SwapChain1? SwapChain, SwapChainFlags Flags) TryCreateCompositionSwapChainWithLatency(
+        Factory2 factory,
+        SharpDX.DXGI.Device device,
+        int width,
+        int height,
+        Format format,
+        int bufferCount,
+        SwapEffect swapEffect,
+        AlphaMode alphaMode)
+    {
+        if (TryCreateCompositionSwapChain(factory, device, width, height, format, bufferCount, swapEffect, alphaMode, FrameLatencyWaitableFlag) is { } waitable)
+            return (waitable, FrameLatencyWaitableFlag);
+        return (TryCreateCompositionSwapChain(factory, device, width, height, format, bufferCount, swapEffect, alphaMode, SwapChainFlags.None), SwapChainFlags.None);
     }
 
     private static SwapChain1? TryCreateCompositionSwapChain(
@@ -1224,7 +1276,8 @@ public sealed class EnhancedVideoRenderer : UserControl, IDisposable
         Format format,
         int bufferCount,
         SwapEffect swapEffect,
-        AlphaMode alphaMode)
+        AlphaMode alphaMode,
+        SwapChainFlags flags = SwapChainFlags.None)
     {
         var description = new SwapChainDescription1
         {
@@ -1238,7 +1291,7 @@ public sealed class EnhancedVideoRenderer : UserControl, IDisposable
             SwapEffect = swapEffect,
             Scaling = Scaling.Stretch,
             AlphaMode = alphaMode,
-            Flags = SwapChainFlags.None
+            Flags = flags
         };
         try
         {
@@ -1381,7 +1434,7 @@ public sealed class EnhancedVideoRenderer : UserControl, IDisposable
                     _context?.OutputMerger.ResetTargets();
                     _renderTarget?.Dispose();
                     _renderTarget = null;
-                    _swapChain.ResizeBuffers(_swapChainBufferCount, width, height, Format.Unknown, SwapChainFlags.None);
+                    _swapChain.ResizeBuffers(_swapChainBufferCount, width, height, Format.Unknown, _swapChainFlags);
                     CreateRenderTarget();
                     resized = true;
                 }

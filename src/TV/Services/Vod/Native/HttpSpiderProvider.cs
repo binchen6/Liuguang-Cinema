@@ -18,7 +18,10 @@ public sealed class HttpSpiderProvider(SourceHttpClient http) : INativePlaybackP
             return type4Url;
         if (ResolveDesktopEndpoint(site) is { } desktop) return desktop.AbsoluteUri;
         if (site.Type == 3 && (site.Api.Equals("csp_T4", StringComparison.OrdinalIgnoreCase) ||
-            site.Api.Equals("csp_T4Guard", StringComparison.OrdinalIgnoreCase)))
+            site.Api.Equals("csp_T4Guard", StringComparison.OrdinalIgnoreCase) ||
+            site.Api.Equals("csp_HBcms10CAT", StringComparison.OrdinalIgnoreCase) ||
+            site.Api.Equals("csp_Cms10", StringComparison.OrdinalIgnoreCase) ||
+            site.Api.Equals("csp_MacCms10", StringComparison.OrdinalIgnoreCase)))
         {
             if (site.Ext.ValueKind == JsonValueKind.String && TryValidHttpUrl(site.Ext.GetString(), out var extUrl))
                 return extUrl;

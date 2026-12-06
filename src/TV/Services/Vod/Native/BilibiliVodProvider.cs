@@ -1,4 +1,5 @@
 using System.Globalization;
+using System.IO.Compression;
 using System.Net;
 using System.Text.Json;
 using TV.Models;
@@ -55,6 +56,9 @@ public sealed partial class BilibiliVodProvider(SourceHttpClient http, CloudDriv
     public static bool Supports(SourceSite site) => site.Type == 3 &&
         (site.Api.Equals("csp_BiliGuard", StringComparison.OrdinalIgnoreCase) ||
          site.Api.Equals("csp_Bili", StringComparison.OrdinalIgnoreCase) ||
+         site.Api.Equals("csp_BiliAmns", StringComparison.OrdinalIgnoreCase) ||
+         site.Api.Equals("csp_BiliYS", StringComparison.OrdinalIgnoreCase) ||
+         site.Api.Equals("csp_BiliCAT", StringComparison.OrdinalIgnoreCase) ||
          site.Api.Equals("csp_Bilibili", StringComparison.OrdinalIgnoreCase) ||
          site.Api.Equals("csp_BiliBili", StringComparison.OrdinalIgnoreCase));
 
@@ -68,10 +72,23 @@ public sealed partial class BilibiliVodProvider(SourceHttpClient http, CloudDriv
         CmsResponse response;
         if (address is not null)
         {
-            var payload = await http.GetBytesAsync(address.AbsoluteUri, PublicHeaders, maxBytes: 2 * 1024 * 1024,
-                cancellationToken: cancellationToken, scopeRedirectHeaders: true).ConfigureAwait(false);
-            response = JsonSerializer.Deserialize<CmsResponse>(SourceHttpClient.DecodeText(payload.Content).TrimStart('\uFEFF'), JsonUtil.Options)
-                ?? throw new InvalidDataException("哔哩合集没有返回分类配置。");
+            try
+            {
+                var payload = await http.GetBytesAsync(address.AbsoluteUri, PublicHeaders, maxBytes: 4 * 1024 * 1024,
+                    cancellationToken: cancellationToken, scopeRedirectHeaders: true).ConfigureAwait(false);
+                var rawBytes = MaybeGunzip(payload.Content);
+                response = JsonSerializer.Deserialize<CmsResponse>(SourceHttpClient.DecodeText(rawBytes).TrimStart('\uFEFF'), JsonUtil.Options)
+                    ?? new CmsResponse();
+            }
+            catch (Exception ex) when (ex is not OperationCanceledException)
+            {
+                Diagnostics.Log($"哔哩外部分类配置读取降级 ({site.Key}): {ex.GetType().Name}");
+                response = new CmsResponse
+                {
+                    HomeCategoryName = "B站热门",
+                    Categories = [.. DefaultBiliCategories]
+                };
+            }
         }
         else
         {
@@ -622,6 +639,25 @@ public sealed partial class BilibiliVodProvider(SourceHttpClient http, CloudDriv
         if (site.Ext.ValueKind == JsonValueKind.String)
             return AsHttpUri(site.Ext.GetString() ?? string.Empty);
         return AsHttpUri(Text(site.Ext, "json"));
+    }
+
+    internal static byte[] MaybeGunzip(byte[] payload)
+    {
+        if (payload.Length < 2 || payload[0] != 0x1F || payload[1] != 0x8B)
+            return payload;
+        const int maxDecompressedBytes = 8 * 1024 * 1024;
+        using var input = new MemoryStream(payload, writable: false);
+        using var gzip = new GZipStream(input, CompressionMode.Decompress);
+        using var output = new MemoryStream();
+        var buffer = new byte[16384];
+        int read;
+        while ((read = gzip.Read(buffer, 0, buffer.Length)) > 0)
+        {
+            if (output.Length + read > maxDecompressedBytes)
+                throw new InvalidDataException("哔哩分类配置压缩包超出安全大小限制。");
+            output.Write(buffer, 0, read);
+        }
+        return output.ToArray();
     }
     private static Uri? AsHttpUri(string text) => Uri.TryCreate(text, UriKind.Absolute, out var result) &&
         result.Scheme is "http" or "https" && result.UserInfo.Length == 0 ? result : null;

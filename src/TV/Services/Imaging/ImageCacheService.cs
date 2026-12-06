@@ -509,7 +509,11 @@ public sealed partial class ImageCacheService : IDisposable
 
     internal static string? Unwrap(string? url)
     {
-        if (string.IsNullOrWhiteSpace(url) || !Uri.TryCreate(url, UriKind.Absolute, out var uri)) return url;
+        if (string.IsNullOrWhiteSpace(url)) return url;
+        // Strip TVBox/CatVod inline image header suffixes such as `@Referer=...`, `@User-Agent=...`, `@Headers={...}`.
+        var headerSuffixIndex = FindInlineHeaderSuffix(url);
+        if (headerSuffixIndex > 0) url = url[..headerSuffixIndex].Trim();
+        if (!Uri.TryCreate(url, UriKind.Absolute, out var uri)) return url;
         string? nested = null;
         if (uri.Host.Equals("www.wogg.net", StringComparison.OrdinalIgnoreCase) && uri.AbsolutePath.Equals("/db.php", StringComparison.OrdinalIgnoreCase))
             nested = System.Web.HttpUtility.ParseQueryString(uri.Query)["url"];
@@ -524,6 +528,16 @@ public sealed partial class ImageCacheService : IDisposable
         }
         if (!Uri.TryCreate(nested, UriKind.Absolute, out _)) return url;
         return nested;
+    }
+
+    private static int FindInlineHeaderSuffix(string url)
+    {
+        foreach (var marker in new[] { "@Referer=", "@User-Agent=", "@Headers=", "@Cookie=", "@Origin=" })
+        {
+            var idx = url.IndexOf(marker, StringComparison.OrdinalIgnoreCase);
+            if (idx > 8) return idx;
+        }
+        return -1;
     }
 
     private static string? LocalArtworkPath(Uri uri)

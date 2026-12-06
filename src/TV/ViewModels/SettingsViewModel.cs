@@ -90,6 +90,8 @@ public sealed partial class SettingsViewModel : ObservableObject, IDisposable
     private bool _showAllSources;
     [ObservableProperty, NotifyPropertyChangedFor(nameof(RepoPacksToggleLabel))]
     private bool _showAllRepoPacks;
+    [ObservableProperty] private bool _hasRepoPackUpdates;
+    [ObservableProperty] private string _updateAllRepoPacksLabel = "更新全部";
     public bool HasMoreSources => ImportedRepositories.Count > CollapsedListCount;
     public bool HasMoreRepoPacks => MatchingRepoPacks().Count() > CollapsedListCount;
     public string SourcesToggleLabel => ShowAllSources ? "收起" : $"查看更多（{ImportedRepositories.Count - CollapsedListCount}）";
@@ -147,6 +149,7 @@ public sealed partial class SettingsViewModel : ObservableObject, IDisposable
     [ObservableProperty] private bool _isCleaning;
     [ObservableProperty] private string _cleanupSummary = string.Empty;
     [ObservableProperty] private bool _hardwareDecoding = true;
+    [ObservableProperty] private int _audioOutputIndex;
     [ObservableProperty] private bool _preventSleep = true;
     [ObservableProperty] private bool _autoNext = true;
     [ObservableProperty] private bool _resumePlayback = true;
@@ -309,6 +312,7 @@ public sealed partial class SettingsViewModel : ObservableObject, IDisposable
             DoubanEnabled = await Bool("douban.enabled", true);
             RecommendationSourceIndex = await Int("vod.recommendations", 0) == 1 ? 1 : 0;
             HardwareDecoding = await Bool("playback.hardware", true);
+            AudioOutputIndex = Math.Clamp(await Int("playback.audioOutput", 0), 0, 1);
             PreventSleep = await Bool(PlaybackKeepAwakeService.SettingKey, true);
             _services.KeepAwake.Enabled = PreventSleep;
             AutoNext = await Bool("playback.autoNext", true);
@@ -742,6 +746,51 @@ public sealed partial class SettingsViewModel : ObservableObject, IDisposable
     [RelayCommand]
     private Task RefreshRepoPacksAsync() => RefreshRepoPacksSafeAsync(forceRefresh: true);
 
+    [RelayCommand]
+    private async Task UpdateAllRepoPacksAsync()
+    {
+        if (IsDownloadingRepoPack || IsLoadingRepoPacks) return;
+        IsDownloadingRepoPack = true;
+        RepoPackDownloadProgress = 0;
+        RepoPackStatus = "正在检查并更新全部已安装适配包…";
+        try
+        {
+            var progress = new Progress<(int Current, int Total, string PackName, GitHubDownloadProgress? Download)>(p =>
+            {
+                _dispatcher.TryEnqueue(() =>
+                {
+                    if (p.Download is { } dl)
+                    {
+                        var overall = ((p.Current - 1) + Math.Clamp(dl.Percent / 100.0, 0, 1)) * 100.0 / Math.Max(1, p.Total);
+                        RepoPackDownloadProgress = overall;
+                        RepoPackStatus = $"正在更新 ({p.Current}/{p.Total})「{p.PackName}」（{dl.RouteLabel ?? "国内加速"} · {dl.Percent:0}%）";
+                    }
+                    else
+                    {
+                        RepoPackDownloadProgress = (p.Current - 1) * 100.0 / Math.Max(1, p.Total);
+                        RepoPackStatus = $"正在更新 ({p.Current}/{p.Total})「{p.PackName}」…";
+                    }
+                });
+            });
+            var summary = await _services.RepoPacks.UpgradeInstalledPacksAsync(forceRefresh: true, includeBundledNewer: true, progress: progress);
+            RepoPackDownloadProgress = 100;
+            if (summary.CheckedCount == 0)
+                RepoPackStatus = "已安装的在线适配包均为最新版本。";
+            else if (summary.FailedCount == 0)
+                RepoPackStatus = $"已自动更新 {summary.UpgradedCount} 个适配包：{string.Join("、", summary.UpgradedNames)}";
+            else
+                RepoPackStatus = $"已更新 {summary.UpgradedCount} 个适配包，{summary.FailedCount} 个失败（{string.Join("、", summary.FailedNames)}）";
+            StatusMessage = RepoPackStatus;
+            await RefreshRepoPacksSafeAsync(forceRefresh: false);
+        }
+        catch (Exception ex)
+        {
+            RepoPackStatus = "批量更新适配包失败：" + ex.Message;
+            StatusMessage = RepoPackStatus;
+        }
+        finally { IsDownloadingRepoPack = false; }
+    }
+
     private async Task RefreshRepoPacksSafeAsync(bool forceRefresh)
     {
         if (IsLoadingRepoPacks) return;
@@ -750,10 +799,10 @@ public sealed partial class SettingsViewModel : ObservableObject, IDisposable
         try
         {
             if (await _services.RepoPacks.GetLocalCatalogAsync() is { } local)
-                SyncRepoPacksCollection(local.Manifest);
+                SyncRepoPacksCollection(_services.RepoPacks.MergeWithBundledNewer(local.Manifest));
             else SyncInstalledPacksOnly();
 
-            var catalog = await _services.RepoPacks.GetCatalogAsync(forceRefresh);
+            var catalog = await _services.RepoPacks.GetCatalogForUpdatesAsync(forceRefresh, includeBundledNewer: true);
             SyncRepoPacksCollection(catalog.Manifest);
             var installedCount = _services.RepoPacks.InstalledPacks.Count;
             var sourceText = catalog.Source switch
@@ -763,6 +812,8 @@ public sealed partial class SettingsViewModel : ObservableObject, IDisposable
                 _ => "在线清单已更新"
             };
             var updates = _services.RepoPacks.GetAvailableOnlineUpdates(catalog.Manifest).Count;
+            HasRepoPackUpdates = updates > 0;
+            UpdateAllRepoPacksLabel = updates > 0 ? $"更新全部 ({updates})" : "更新全部";
             RepoPackStatus = $"{sourceText} · {catalog.Manifest.Packs.Count} 个可用资源包 · 本机已启用 {installedCount} 个" +
                 (updates > 0 ? $" · {updates} 个在线包可更新" : string.Empty);
         }
@@ -1343,6 +1394,28 @@ public sealed partial class SettingsViewModel : ObservableObject, IDisposable
         finally { IsCleaning = false; }
     }
 
+    public async Task ExportDiagnosticBundleAsync(string destinationPath)
+    {
+        if (IsCleaning) return;
+        IsCleaning = true;
+        try
+        {
+            await FlushAsync();
+            var result = await DiagnosticBundleService.ExportAsync(_services, destinationPath);
+            StatusMessage = $"已导出诊断包：{Path.GetFileName(result.OutputPath)}（{result.FileCount} 个文件 · {FormatSize(result.TotalBytes)} · 已自动脱敏全部凭据与 Cookie）";
+            try
+            {
+                System.Diagnostics.Process.Start(new System.Diagnostics.ProcessStartInfo("explorer.exe", $"/select,\"{result.OutputPath}\"")
+                {
+                    UseShellExecute = true
+                });
+            }
+            catch { }
+        }
+        catch (Exception ex) { StatusMessage = "导出诊断包失败：" + ex.Message; }
+        finally { IsCleaning = false; }
+    }
+
     public async Task ExportUserDataBackupAsync(string destinationPath)
     {
         if (IsCleaning) return;
@@ -1402,6 +1475,12 @@ public sealed partial class SettingsViewModel : ObservableObject, IDisposable
         }
     }
     partial void OnHardwareDecodingChanged(bool value) => Save("playback.hardware", value);
+    partial void OnAudioOutputIndexChanged(int value)
+    {
+        var normalized = Math.Clamp(value, 0, 1);
+        Save("playback.audioOutput", normalized);
+        if (_services.HasPlayer) _services.Player.AudioOutputMode = normalized;
+    }
     partial void OnPreventSleepChanged(bool value)
     {
         Save(PlaybackKeepAwakeService.SettingKey, value);

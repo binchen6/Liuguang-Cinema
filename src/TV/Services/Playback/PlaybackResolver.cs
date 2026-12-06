@@ -106,8 +106,11 @@ public sealed class PlaybackResolver(AppServices services)
                 request.AvailableVideoHeights = heights;
                 request.UsesProviderVideoHeights = true;
             }
-            // The default MP4 and adaptive demuxers can fault when stopping a retimed seek on Quark/UC media.
-            request.UseAvformatDemuxer = input?.Host is "quark" or "uc" &&
+            // The default MP4 and adaptive demuxers can fault when stopping a retimed seek on Quark/UC transcoded streams.
+            // Original (原画) files are standard unmodified containers served via CloudBlockCache and play far more cleanly
+            // with LibVLC's native mp4/mkv demuxers (avoiding avformat DEMUX_SET_TIME / post-pause audio track drops).
+            var isOriginalFile = cloudQuality.RequestsOriginal || cloud.ResolvedQuality?.RequestsOriginal == true;
+            request.UseAvformatDemuxer = input?.Host is "quark" or "uc" && !isOriginalFile &&
                 (cloud.ContentType == "video/mp4" || HlsManifest.IsPlaylist(cloud.Url, cloud.ContentType));
             if (input?.Host == "ali") request.AvailableVideoHeights = new HashSet<int>();
             request.Headers.Clear();

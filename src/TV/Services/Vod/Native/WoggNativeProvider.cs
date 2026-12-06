@@ -54,16 +54,21 @@ public sealed partial class WoggNativeProvider : ICategoryFilterVodProvider, IDi
     private static readonly HashSet<string> CloudCmsApis = new(StringComparer.OrdinalIgnoreCase)
     {
         "csp_FishCloud", "csp_FishCloudGuard",
-        "csp_Muou", "csp_MuouGuard",
-        "csp_Duoduo", "csp_DuoduoGuard",
+        "csp_Muou", "csp_MuouGuard", "csp_MuouCAT",
+        "csp_Duoduo", "csp_DuoduoGuard", "csp_DuoduoCAT",
         "csp_Ouge", "csp_OugeGuard",
         "csp_Wax", "csp_WaxGuard",
-        "csp_Mogg", "csp_MoggGuard",
-        "csp_Huban", "csp_HubanGuard",
+        "csp_Mogg", "csp_MoggGuard", "csp_MoggCAT",
+        "csp_WoggCAT", "csp_WoggAmns", "csp_WobgAmns",
+        "csp_Huban", "csp_HubanGuard", "csp_HubanCAT",
         "csp_Huajuan", "csp_HuajuanGuard",
         "csp_Shayang", "csp_ShayangGuard",
         "csp_ErXiao", "csp_ErXiaoGuard",
-        "csp_XiaoMi", "csp_XiaoMiGuard"
+        "csp_XiaoMi", "csp_XiaoMiGuard",
+        "csp_LabiCAT",
+        "csp_PanWebShare", "csp_PanWebShareHJ",
+        "csp_AiNewWoggGuard", "csp_AiNewDuoDuoGuard", "csp_AiNewHuBanGuard",
+        "csp_AiNewKuaiYingGuard", "csp_AiNewMuOuGuard", "csp_AiNewLaBiGuard", "csp_AiNewHuaJuanGuard"
     };
 
     public WoggNativeProvider(SourceHttpClient http, CloudDriveService cloud)

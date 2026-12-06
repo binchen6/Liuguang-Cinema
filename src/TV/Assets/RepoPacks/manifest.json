@@ -1,11 +1,11 @@
 {
   "schemaVersion": 1,
-  "updatedAt": "2026-12-06T07:47:30Z",
+  "updatedAt": "2026-12-06T12:40:06Z",
   "packs": [
     {
       "id": "feimao-desktop",
       "name": "肥猫仓库适配包",
-      "version": "1.0.2",
+      "version": "1.0.3",
       "description": "按仓库独立导入；按仓库身份兼容备用网址，重复规则比较并复用。包含受限说明，不代表全站可播放。",
       "matchHosts": [
         "肥猫.net"
@@ -59,15 +59,15 @@
       "matchRepositoryUrls": [
         "http://肥猫.net/"
       ],
-      "downloadUrl": "https://github.com/binchen6/Liuguang-RepoPacks/releases/download/reference-repositories-v1.0.2/feimao-desktop-v1.0.2.zip",
-      "sha256": "9f9d942a4a7c89d5461391a71270d862ccfcdb8b317b2ab5c55689853214898f",
-      "sizeBytes": 2852,
+      "downloadUrl": "https://github.com/binchen6/Liuguang-RepoPacks/releases/download/reference-repositories-v1.0.3/feimao-desktop-v1.0.3.zip",
+      "sha256": "ad31024cabfe9602da39b77390e8cf12f520a2145e8bfb4c206e2acc01ab2f63",
+      "sizeBytes": 2861,
       "siteCount": 41
     },
     {
       "id": "moyu-desktop",
       "name": "摸鱼仓库适配包",
-      "version": "1.0.2",
+      "version": "1.0.3",
       "description": "按仓库独立导入；按仓库身份兼容备用网址，重复规则比较并复用。包含受限说明，不代表全站可播放。",
       "matchHosts": [
         "www.y456y.com"
@@ -184,15 +184,15 @@
       "matchRepositoryUrls": [
         "http://www.y456y.com/"
       ],
-      "downloadUrl": "https://github.com/binchen6/Liuguang-RepoPacks/releases/download/reference-repositories-v1.0.2/moyu-desktop-v1.0.2.zip",
-      "sha256": "bda92778ca7858aed286b3dd917768fc57edcf20f5f18bdf1c0da163d49e4954",
+      "downloadUrl": "https://github.com/binchen6/Liuguang-RepoPacks/releases/download/reference-repositories-v1.0.3/moyu-desktop-v1.0.3.zip",
+      "sha256": "f6ee895041340b1661d44325ddabf98b04eaeecf9e8a561388c1def479a003fb",
       "sizeBytes": 9859,
       "siteCount": 104
     },
     {
       "id": "xiaosa-desktop",
       "name": "潇洒仓库适配包",
-      "version": "1.0.2",
+      "version": "1.0.3",
       "description": "按仓库独立导入；按仓库身份兼容备用网址，重复规则比较并复用。包含受限说明，不代表全站可播放。",
       "matchHosts": [],
       "repositoryFingerprints": [
@@ -319,15 +319,15 @@
       "matchRepositoryUrls": [
         "https://9877.kstore.space/sun.json"
       ],
-      "downloadUrl": "https://github.com/binchen6/Liuguang-RepoPacks/releases/download/reference-repositories-v1.0.2/xiaosa-desktop-v1.0.2.zip",
-      "sha256": "d7f408156fa134db953aea627097f6a475067c7d82ad99ebb2cba4ae9e41a0d3",
-      "sizeBytes": 4911,
+      "downloadUrl": "https://github.com/binchen6/Liuguang-RepoPacks/releases/download/reference-repositories-v1.0.3/xiaosa-desktop-v1.0.3.zip",
+      "sha256": "923a2045fe7e0e1ff23ce4d2d911b3ddb9ba11171b5a67992d8866dfca960977",
+      "sizeBytes": 4942,
       "siteCount": 116
     },
     {
       "id": "xiaohuban-desktop",
       "name": "小虎斑仓库适配包",
-      "version": "1.0.2",
+      "version": "1.0.3",
       "description": "按仓库独立导入；按仓库身份兼容备用网址，重复规则比较并复用。包含受限说明，不代表全站可播放。",
       "matchHosts": [
         "hb.小虎斑.site"
@@ -486,15 +486,15 @@
       "matchRepositoryUrls": [
         "http://hb.小虎斑.site:25252/仅供测试/"
       ],
-      "downloadUrl": "https://github.com/binchen6/Liuguang-RepoPacks/releases/download/reference-repositories-v1.0.2/xiaohuban-desktop-v1.0.2.zip",
-      "sha256": "be16f786134b2ccfa47583df525c5098c77708b276e013c43fc802f89da22b39",
-      "sizeBytes": 7253,
+      "downloadUrl": "https://github.com/binchen6/Liuguang-RepoPacks/releases/download/reference-repositories-v1.0.3/xiaohuban-desktop-v1.0.3.zip",
+      "sha256": "aca62dc1627a36743929c3a1d17c324ca77be6390bb2003e9acfd900d4a11884",
+      "sizeBytes": 6602,
       "siteCount": 146
     },
     {
       "id": "fantaitang",
       "name": "饭太硬桌面适配包",
-      "version": "1.0.2",
+      "version": "1.0.3",
       "description": "按仓库独立导入；按仓库身份兼容备用网址，重复规则比较并复用。包含受限说明，不代表全站可播放。",
       "matchHosts": [
         "饭太硬.cc",
@@ -562,15 +562,15 @@
         "http://www.饭太硬.cc/tv",
         "http://www.饭太硬.net/tv"
       ],
-      "downloadUrl": "https://github.com/binchen6/Liuguang-RepoPacks/releases/download/reference-repositories-v1.0.2/fantaitang-v1.0.2.zip",
-      "sha256": "5addc9f33a3b157ae3232258176256869c7ea094c8467d39da8085dc10a46c8d",
+      "downloadUrl": "https://github.com/binchen6/Liuguang-RepoPacks/releases/download/reference-repositories-v1.0.3/fantaitang-v1.0.3.zip",
+      "sha256": "72edd1b4b5ccd15fa4aabd246e62ee3270bae59b615f4451e37ab82a18317655",
       "sizeBytes": 3314,
       "siteCount": 50
     },
     {
       "id": "aowu-desktop",
       "name": "嗷呜仓库适配包",
-      "version": "1.0.2",
+      "version": "1.0.3",
       "description": "按仓库独立导入；按仓库身份兼容备用网址，重复规则比较并复用。包含受限说明，不代表全站可播放。",
       "matchHosts": [
         "itv666.cc"
@@ -668,15 +668,15 @@
       "matchRepositoryUrls": [
         "http://itv666.cc/aowu/config.webp"
       ],
-      "downloadUrl": "https://github.com/binchen6/Liuguang-RepoPacks/releases/download/reference-repositories-v1.0.2/aowu-desktop-v1.0.2.zip",
-      "sha256": "be3e9a1d240a7da111fd920e22c5f08c0b70d25a4ff4cf0f21c2fc71435eae73",
-      "sizeBytes": 4417,
+      "downloadUrl": "https://github.com/binchen6/Liuguang-RepoPacks/releases/download/reference-repositories-v1.0.3/aowu-desktop-v1.0.3.zip",
+      "sha256": "25a15a957f6d985943f6b9a7e537ef7bd915655b2ef903de39a2ae696e583d59",
+      "sizeBytes": 3972,
       "siteCount": 85
     },
     {
       "id": "wangerxiao-desktop",
       "name": "王二小仓库适配包",
-      "version": "1.0.2",
+      "version": "1.0.3",
       "description": "按仓库独立导入；按仓库身份兼容备用网址，重复规则比较并复用。包含受限说明，不代表全站可播放。",
       "matchHosts": [
         "new.王二小放牛娃.top"
@@ -787,9 +787,9 @@
       "matchRepositoryUrls": [
         "http://new.王二小放牛娃.top"
       ],
-      "downloadUrl": "https://github.com/binchen6/Liuguang-RepoPacks/releases/download/reference-repositories-v1.0.2/wangerxiao-desktop-v1.0.2.zip",
-      "sha256": "e3a146f5fdd86efac00d2b55f0644ed62b3bf96c00c24cf5df11ecb27bd490b4",
-      "sizeBytes": 4462,
+      "downloadUrl": "https://github.com/binchen6/Liuguang-RepoPacks/releases/download/reference-repositories-v1.0.3/wangerxiao-desktop-v1.0.3.zip",
+      "sha256": "29db3f5773384b1d5b9b5455d9c76bbf2844bacaff72a1dabdb199555f6070a7",
+      "sizeBytes": 4486,
       "siteCount": 98
     }
   ],

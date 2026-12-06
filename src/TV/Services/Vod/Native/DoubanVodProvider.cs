@@ -60,7 +60,11 @@ public sealed class DoubanVodProvider(SourceHttpClient http) : ICategoryFilterVo
         (site.Api.Equals("csp_DouDouGuard", StringComparison.OrdinalIgnoreCase) ||
          site.Api.Equals("csp_DouDou", StringComparison.OrdinalIgnoreCase) ||
          site.Api.Equals("csp_Douban", StringComparison.OrdinalIgnoreCase) ||
+         site.Api.Equals("csp_Douban2", StringComparison.OrdinalIgnoreCase) ||
          site.Api.Equals("csp_DoubanGuard", StringComparison.OrdinalIgnoreCase) ||
+         site.Api.Equals("csp_DoubanAmns", StringComparison.OrdinalIgnoreCase) ||
+         site.Api.Equals("csp_DoubanCAT", StringComparison.OrdinalIgnoreCase) ||
+         site.Api.Equals("csp_NewDouBanGuard", StringComparison.OrdinalIgnoreCase) ||
          site.Api.Equals("csp_PianDan", StringComparison.OrdinalIgnoreCase) ||
          site.Api.Equals("csp_PianDanGuard", StringComparison.OrdinalIgnoreCase));
 

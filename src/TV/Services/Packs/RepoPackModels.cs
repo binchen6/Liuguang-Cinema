@@ -94,6 +94,13 @@ public sealed class RepoPackCategoryPreset
 
 public enum RepoPackInstallOrigin { Local, Online }
 public sealed record InstalledRepoPack(RepoPackDefinition Definition, string DirectoryPath, DateTimeOffset InstalledAt,
-    RepoPackInstallOrigin Origin = RepoPackInstallOrigin.Local, string? ManifestUrl = null);
+    RepoPackInstallOrigin Origin = RepoPackInstallOrigin.Local, string? ManifestUrl = null, bool IsLegacyUnstamped = false);
 
 public sealed record RepoPackAutoInstallResult(bool Matched, bool Installed, string? PackName, string? Version, string? RouteLabel, string Message);
+
+public sealed record RepoPackUpgradeSummary(
+    int CheckedCount,
+    int UpgradedCount,
+    int FailedCount,
+    IReadOnlyList<string> UpgradedNames,
+    IReadOnlyList<string> FailedNames);

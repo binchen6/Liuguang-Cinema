@@ -320,6 +320,21 @@ public sealed partial class SettingsPage : Page
             await ViewModel.ClearDownloadRecordsCommand.ExecuteAsync(null);
     }
 
+    private async void OnExportDiagnosticsClick(object sender, RoutedEventArgs e)
+    {
+        try
+        {
+            var picker = new Microsoft.Windows.Storage.Pickers.FileSavePicker(App.Window.AppWindow.Id)
+            {
+                SuggestedFileName = Path.GetFileNameWithoutExtension(DiagnosticBundleService.SuggestedFileName())
+            };
+            picker.FileTypeChoices.Add("流光影院诊断包", [".zip"]);
+            if (await picker.PickSaveFileAsync() is { } file)
+                await ViewModel.ExportDiagnosticBundleAsync(file.Path);
+        }
+        catch (Exception ex) { ViewModel.StatusMessage = "选择诊断包导出路径失败：" + ex.Message; }
+    }
+
     private async void OnExportBackupClick(object sender, RoutedEventArgs e)
     {
         try

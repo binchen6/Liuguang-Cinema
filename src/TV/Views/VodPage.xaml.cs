@@ -126,12 +126,13 @@ public sealed partial class VodPage : Page
             case SourceTool.Settings:
                 App.Window.Navigate("settings");
                 break;
+            case SourceTool.CloudDrive:
+            case SourceTool.Market:
+                App.Window.Navigate("cloud");
+                break;
             case SourceTool.Files:
                 App.Window.ViewModel.Library.SelectedTab = 3;
                 App.Window.Navigate("library");
-                break;
-            case SourceTool.Market:
-                App.Window.Navigate("cloud");
                 break;
             case SourceTool.Push when XamlRoot is not null:
                 var input = new TextBox { Header = "媒体直链或网盘分享地址", PlaceholderText = "https://", MaxLength = 4096 };
@@ -140,6 +141,24 @@ public sealed partial class VodPage : Page
                 if (Uri.TryCreate(input.Text.Trim(), UriKind.Absolute, out var uri) && TV.Services.Http.MediaRequestHeaders.IsHttpAddress(uri))
                     ViewModel.PlayPushedLink(uri);
                 else ViewModel.StatusMessage = "请输入有效的 HTTP 或 HTTPS 链接。";
+                break;
+        }
+    }
+
+    private void OnSiteToolSecondaryClick(object sender, RoutedEventArgs e)
+    {
+        switch (ViewModel.SelectedSite?.Tool)
+        {
+            case SourceTool.Settings:
+                App.Window.Navigate("cloud");
+                break;
+            case SourceTool.CloudDrive:
+            case SourceTool.Files:
+            case SourceTool.Market:
+                App.Window.Navigate("settings");
+                break;
+            case SourceTool.Push:
+                App.Window.Navigate("cast");
                 break;
         }
     }

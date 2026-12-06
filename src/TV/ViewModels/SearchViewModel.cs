@@ -159,8 +159,11 @@ public sealed partial class SearchViewModel(AppServices services, Action<VodCard
             var config = services.Config.Current ?? await services.Config.LoadAsync(false, token);
             token.ThrowIfCancellationRequested();
             SetScopes(config);
-            _groups.AddRange(Scopes.Where(choice => choice.Site is not null)
-                .Select(choice => new SearchGroup(choice.Site!)));
+            var explicitScope = Scope?.Site;
+            var candidateChoices = Scopes.Where(choice => choice.Site is not null)
+                .Where(choice => explicitScope is not null || !services.SourceRecovery.IsUnsupportedNativeSite(choice.Site!))
+                .OrderBy(choice => Services.Vod.SourceRecoveryService.ComputeSitePriority(choice.Site!));
+            _groups.AddRange(candidateChoices.Select(choice => new SearchGroup(choice.Site!)));
             if (_groups.Count == 0)
             {
                 Status = "暂无可搜索站点";
@@ -266,6 +269,15 @@ public sealed partial class SearchViewModel(AppServices services, Action<VodCard
                 group.Status = ex.Kind == SiteVerificationKind.ImageCaptcha ? "需要验证码" : "需要安全验证";
                 Diagnostics.Log($"站点搜索需要验证 ({group.Site.Key}): {ex.Kind}");
             }
+            catch (NotSupportedException ex)
+            {
+                if (token.IsCancellationRequested) return;
+                services.SourceRecovery.MarkUnsupportedNativeSite(group.Site);
+                group.State = SiteSearchState.Failed;
+                group.Status = "需 Android 原生库";
+                group.CanRetry = false;
+                Diagnostics.Log($"站点搜索需原生库 ({group.Site.Key} / {group.Site.Api}): {ex.Message}");
+            }
             catch (Exception ex)
             {
                 if (token.IsCancellationRequested) return;
@@ -294,7 +306,12 @@ public sealed partial class SearchViewModel(AppServices services, Action<VodCard
     private void SetScopes(ConfigDocument config)
     {
         var selectedKey = Scope?.Site?.Key;
-        var available = config.Sites.Where(site => site.IsSupported && site.Searchable != 0 && !Services.Vod.Native.PushVodProvider.Supports(site)).ToArray();
+        var available = config.Sites
+            .Where(site => site.IsSupported && site.Searchable != 0 &&
+                site.Tool == SourceTool.None &&
+                !Services.Vod.Native.PushVodProvider.Supports(site))
+            .OrderBy(Services.Vod.SourceRecoveryService.ComputeSitePriority)
+            .ToArray();
         if (Scopes.Count == available.Length + 1 && Scopes.Skip(1).Select(entry => entry.Site).SequenceEqual(available)) return;
         Scopes.Clear();
         Scopes.Add(_all);

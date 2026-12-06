@@ -243,8 +243,20 @@ public sealed partial class MainWindow : Window, IDisposable
     {
         try
         {
+            // Automatically upgrade legacy/outdated adapter packs after an app upgrade (e.g., to 2.2.2) without blocking first frame.
+            await Task.Delay(TimeSpan.FromSeconds(2)).ConfigureAwait(false);
+            if (_closing) return;
+            try
+            {
+                var packSummary = await App.Services.RepoPacks.AutoUpgradeOnAppUpdateAsync(
+                    App.Services.Database, App.Services.Updates.CurrentDisplayVersion).ConfigureAwait(false);
+                if (packSummary.UpgradedCount > 0)
+                    Diagnostics.Log($"[RepoPack] Startup auto-upgrade updated {packSummary.UpgradedCount} pack(s): {string.Join(", ", packSummary.UpgradedNames)}");
+            }
+            catch (Exception ex) { Diagnostics.Log($"[RepoPack] Startup auto-upgrade skipped: {ex.GetType().Name} {ex.Message}"); }
+
             // Defer background update check so it never competes with first-frame render or Vod home loading.
-            await Task.Delay(TimeSpan.FromSeconds(4)).ConfigureAwait(false);
+            await Task.Delay(TimeSpan.FromSeconds(2)).ConfigureAwait(false);
             if (_closing) return;
             var autoCheck = await App.Services.Database.GetSettingAsync("updates.autoCheck").ConfigureAwait(false);
             if (autoCheck != "false")
