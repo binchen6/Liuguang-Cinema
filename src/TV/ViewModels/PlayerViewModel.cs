@@ -387,6 +387,7 @@ public sealed partial class PlayerViewModel : ObservableObject, IDisposable
         SeekPreviewResetRequested?.Invoke(this, EventArgs.Empty);
         _lastConfirmedPositionMs = _lastConfirmedDurationMs = 0;
         _introSkipped = _outroSkipped = false;
+        _timingKey = string.Empty;
         Timing = new();
         TimingMessage = string.Empty;
         _settingQuality = true;
@@ -418,6 +419,8 @@ public sealed partial class PlayerViewModel : ObservableObject, IDisposable
             _lastAdaptiveEvaluationMs = 0;
             _activeMaxBandwidthBps = null;
             _adaptiveTelemetrySummary = string.Empty;
+            SkipEnabled = !string.Equals(await settings.GetSettingAsync("playback.skipEnabled", token), "false", StringComparison.OrdinalIgnoreCase);
+            if (request.Kind == PlaybackKind.Vod) await LoadTimingAsync(token);
             await ReadStartingPositionAsync(request, token);
             _lastConfirmedPositionMs = Math.Max(0, request.StartPositionMs);
             _seek.Reset(PlaybackSeekCoordinator.NowMs(), _lastConfirmedPositionMs, currentSeekGeneration: _services.Player.LastSnapshot.SeekGeneration);
@@ -428,7 +431,6 @@ public sealed partial class PlayerViewModel : ObservableObject, IDisposable
             _services.Player.NetworkCachingMs = await ReadIntAsync("playback.networkCache", 2000, 800, 12000);
             _services.Player.LiveCachingMs = await ReadIntAsync("playback.liveCache", 1500, 500, 8000);
             _adaptiveQuality = await PlaybackFeatures.IsEnabledAsync(settings, PlaybackFeatures.AdaptiveQualityKey, token);
-            SkipEnabled = !string.Equals(await settings.GetSettingAsync("playback.skipEnabled", token), "false", StringComparison.OrdinalIgnoreCase);
             if (_lastSaved == DateTime.MinValue) Volume = await ReadIntAsync("playback.volume", 85, 0, 100);
 
             Title = request.Title;
@@ -444,9 +446,9 @@ public sealed partial class PlayerViewModel : ObservableObject, IDisposable
             SelectedEpisode = SelectedLine?.Episodes.ElementAtOrDefault(request.EpisodeIndex) ?? SelectedLine?.Episodes.FirstOrDefault();
             _suppressSelection = false;
             UpdateNavigationState();
-            if (!request.IsIncomingCast) await LoadTimingAsync(token);
-            _introSkipped = Timing.IntroEndMs > 0 && request.StartPositionMs >= Math.Max(0, Timing.IntroEndMs - 750);
-            _outroSkipped = Timing.OutroStartMs > 0 && request.StartPositionMs >= Timing.OutroStartMs;
+            _introSkipped = Timing.SkipIntroEnabled && Timing.IntroEndMs > 0 && request.StartPositionMs >= Math.Max(0, Timing.IntroEndMs - 750);
+            var initialOutroMs = Timing.ResolveOutroStartMs(request.KnownDurationMs);
+            _outroSkipped = Timing.SkipOutroEnabled && initialOutroMs > 0 && request.StartPositionMs >= initialOutroMs;
 
             PlaybackRequest media;
             try { media = await _services.Playback.ResolveAsync(request, SelectedQuality, GetHdrOutputAsync, token); }
@@ -563,8 +565,15 @@ public sealed partial class PlayerViewModel : ObservableObject, IDisposable
             var saved = await database.GetEpisodeProgressAsync(request, token);
             if (saved is not null)
             {
-                request.StartPositionMs = HistoryEntry.ResumePosition(saved.PositionMs, saved.DurationMs);
                 request.KnownDurationMs = saved.DurationMs;
+                if (EpisodeTiming.ShouldResetCompletedEpisodeStart(saved.PositionMs, saved.DurationMs, Timing, SkipEnabled))
+                {
+                    // Manual episode switch into an already-finished or outro-skipped episode restarts cleanly at 0
+                    // so intro skip and normal playback trigger instead of landing 1s before EOF.
+                    request.StartPositionMs = 0;
+                    return;
+                }
+                request.StartPositionMs = HistoryEntry.ResumePosition(saved.PositionMs, saved.DurationMs);
             }
             else if (request.SiteKey == "local" && request.StartPositionMs == 0 && !request.IsMusic &&
                 await database.GetHistoryEntryAsync(DatabaseService.GetRequestId(request), token) is { PositionMs: > 5000 } local &&
@@ -1728,13 +1737,8 @@ public sealed partial class PlayerViewModel : ObservableObject, IDisposable
     private async Task LoadTimingAsync(CancellationToken token)
     {
         if (_request is not { } request) return;
-        // 片头片尾按节目维度记忆：同一节目跨集数、线路与站点共用一套设置；节目名缺失时回退到逐集标识
-        var showTitle = NormalizeShowTitle(request.Title);
-        var identity = string.IsNullOrEmpty(showTitle)
-            ? $"{request.SiteKey}|{request.VodId}|{request.LineIndex}|{request.EpisodeIndex}"
-            : showTitle;
-        var scope = string.IsNullOrEmpty(showTitle) ? "ep." : "show.";
-        _timingKey = "playback.timing." + scope + Convert.ToHexString(System.Security.Cryptography.SHA256.HashData(System.Text.Encoding.UTF8.GetBytes(identity)))[..24];
+        // 片头片尾按节目维度记忆：同一节目跨集数、线路、站点与本地同目录剧集共用一套设置；节目名缺失时回退到逐集标识
+        _timingKey = EpisodeTiming.BuildTimingKey(request);
         try
         {
             var json = await _services.Database.GetSettingAsync(_timingKey, token);
@@ -1747,12 +1751,6 @@ public sealed partial class PlayerViewModel : ObservableObject, IDisposable
         }
     }
 
-    private static string NormalizeShowTitle(string title)
-    {
-        if (string.IsNullOrWhiteSpace(title)) return string.Empty;
-        return string.Concat(title.Where(static c => !char.IsWhiteSpace(c)).Select(c => char.ToLowerInvariant(c)));
-    }
-
     internal async Task SaveTimingAsync(double introSeconds, double outroSeconds, bool enabled, EpisodeTiming? bonuses = null)
     {
         if (!double.IsFinite(introSeconds) || !double.IsFinite(outroSeconds) || introSeconds < 0 || outroSeconds < 0)
@@ -1761,12 +1759,23 @@ public sealed partial class PlayerViewModel : ObservableObject, IDisposable
         var duration = _services.Player.LastSnapshot.LengthMs;
         var intro = (long)Math.Round(introSeconds * 1000);
         var outro = (long)Math.Round(outroSeconds * 1000);
-        if (duration > 0 && (intro >= duration || outro >= duration)) throw new InvalidDataException("跳过时间必须小于当前视频总时长。");
-        if (outro > 0 && outro <= intro) throw new InvalidDataException("片尾开始时间必须晚于片头结束时间。");
-        Timing = EpisodeTiming.Normalize(new EpisodeTiming(intro, outro)
+        var outroPct = double.IsFinite(bonuses.OutroStartPercent) ? Math.Round(Math.Clamp(bonuses.OutroStartPercent, 0, 100), 2) : 0;
+        var effectiveOutro = outroPct > 0 && duration > 0 ? EpisodeTiming.OutroFromPercent(outroPct, duration) : outro;
+        if (duration > 0 && bonuses.SkipIntroEnabled && intro >= duration)
+            throw new InvalidDataException("片头结束时间必须小于当前视频总时长。");
+        if (duration > 0 && bonuses.SkipOutroEnabled && effectiveOutro >= duration)
+            throw new InvalidDataException("片尾开始时间必须小于当前视频总时长。");
+        if (bonuses.SkipIntroEnabled && bonuses.SkipOutroEnabled && effectiveOutro > 0 && effectiveOutro <= intro)
+            throw new InvalidDataException("片尾开始时间必须晚于片头结束时间。");
+        Timing = EpisodeTiming.Normalize(new EpisodeTiming(intro, outroPct > 0 ? (duration > 0 ? effectiveOutro : 0) : outro)
         {
-            IntroPreserveMs = bonuses.IntroPreserveMs, OutroBonusMs = bonuses.OutroBonusMs,
-            PreserveIntroBonus = bonuses.PreserveIntroBonus, PreserveOutroBonus = bonuses.PreserveOutroBonus
+            IntroPreserveMs = bonuses.IntroPreserveMs,
+            OutroBonusMs = bonuses.OutroBonusMs,
+            PreserveIntroBonus = bonuses.PreserveIntroBonus,
+            PreserveOutroBonus = bonuses.PreserveOutroBonus,
+            SkipIntroEnabled = bonuses.SkipIntroEnabled,
+            SkipOutroEnabled = bonuses.SkipOutroEnabled,
+            OutroStartPercent = outroPct
         });
         SkipEnabled = enabled;
         _introSkipped = _outroSkipped = false;
@@ -1779,15 +1788,20 @@ public sealed partial class PlayerViewModel : ObservableObject, IDisposable
     internal Task SetTimingFromPositionAsync(bool intro)
     {
         var seconds = _services.Player.LastSnapshot.TimeMs / 1000d;
-        return SaveTimingAsync(intro ? seconds : Timing.IntroEndMs / 1000d, intro ? Timing.OutroStartMs / 1000d : seconds, SkipEnabled);
+        var updated = intro
+            ? Timing with { SkipIntroEnabled = true }
+            : Timing with { SkipOutroEnabled = true, OutroStartPercent = 0 };
+        return SaveTimingAsync(intro ? seconds : Timing.IntroEndMs / 1000d, intro ? Timing.OutroStartMs / 1000d : seconds, SkipEnabled, updated);
     }
 
     internal Task SetOutroFromPercentAsync(double percent)
     {
         var duration = _services.Player.LastSnapshot.LengthMs;
         if (duration <= 0) throw new InvalidDataException("当前视频尚未读取到总时长。");
-        var seconds = EpisodeTiming.OutroFromPercent(percent, duration) / 1000d;
-        return SaveTimingAsync(Timing.IntroEndMs / 1000d, seconds, SkipEnabled);
+        var clamped = Math.Round(Math.Clamp(percent, 0, 100), 2);
+        var seconds = EpisodeTiming.OutroFromPercent(clamped, duration) / 1000d;
+        return SaveTimingAsync(Timing.IntroEndMs / 1000d, seconds, SkipEnabled,
+            Timing with { SkipOutroEnabled = true, OutroStartPercent = clamped });
     }
 
     [RelayCommand]
@@ -1795,9 +1809,10 @@ public sealed partial class PlayerViewModel : ObservableObject, IDisposable
     {
         if (Timing.IntroEndMs <= 0) return;
         _introSkipped = true;
-        var duration = _services.Player.LastSnapshot.LengthMs > 0 ? _services.Player.LastSnapshot.LengthMs : (long)DurationMs;
-        var gen = _services.Player.Seek(Timing.IntroEndMs);
-        _seek.CommitSeek(Timing.IntroEndMs, duration, gen, PlaybackSeekCoordinator.NowMs());
+        var transport = CurrentTransportSnapshot();
+        var duration = transport.LengthMs > 0 ? transport.LengthMs : (long)DurationMs;
+        var gen = SeekTransport(Timing.IntroEndMs);
+        _seek.CommitSeek(Timing.IntroEndMs, duration, gen, PlaybackSeekCoordinator.NowMs(), lockWindowMs: _isLocalFile ? 2600 : 7500);
         PositionMs = Timing.IntroEndMs;
         UpdatePositionText(Timing.IntroEndMs);
         SeekPerformed?.Invoke(this, Timing.IntroEndMs);
@@ -1817,7 +1832,7 @@ public sealed partial class PlayerViewModel : ObservableObject, IDisposable
             var bonusStart = transport.LengthMs - Timing.OutroBonusMs;
             if (transport.TimeMs >= bonusStart) return;
             var gen = SeekTransport(bonusStart);
-            _seek.CommitSeek(bonusStart, transport.LengthMs, gen, PlaybackSeekCoordinator.NowMs());
+            _seek.CommitSeek(bonusStart, transport.LengthMs, gen, PlaybackSeekCoordinator.NowMs(), lockWindowMs: _isLocalFile ? 2600 : 7500);
             PositionMs = bonusStart;
             UpdatePositionText(bonusStart);
             SeekPerformed?.Invoke(this, bonusStart);
@@ -1829,24 +1844,25 @@ public sealed partial class PlayerViewModel : ObservableObject, IDisposable
         else
         {
             var end = Math.Max(0, transport.LengthMs);
-            _services.Player.Seek(end);
+            SeekTransport(end);
             SaveHistory(positionMs: end);
         }
     }
 
-    private void ApplyEpisodeTiming(long position, long duration)
+    private void ApplyEpisodeTiming(long position, long duration, bool canSeek)
     {
-        if (!SkipEnabled || _seek.IsDragging) return;
-        var introPreserve = Timing.PreserveIntroBonus ? Timing.IntroPreserveMs : 0;
-        if (Timing.IntroEndMs > 1000 && !_introSkipped && position >= introPreserve && position < Timing.IntroEndMs - 750)
+        if (!SkipEnabled || _seek.IsDragging || !canSeek || duration <= 0) return;
+        if (EpisodeTiming.ShouldTriggerIntroSkip(Timing, SkipEnabled, _introSkipped, canSeek, position, duration))
         {
             _introSkipped = true;
-            var gen = _services.Player.Seek(Timing.IntroEndMs);
-            _seek.CommitSeek(Timing.IntroEndMs, duration, gen, PlaybackSeekCoordinator.NowMs());
+            var gen = SeekTransport(Timing.IntroEndMs);
+            _seek.CommitSeek(Timing.IntroEndMs, duration, gen, PlaybackSeekCoordinator.NowMs(), lockWindowMs: _isLocalFile ? 2600 : 7500);
+            PositionMs = Timing.IntroEndMs;
+            UpdatePositionText(Timing.IntroEndMs);
             SeekPerformed?.Invoke(this, Timing.IntroEndMs);
             TimingMessage = $"已跳过片头至 {Format(Timing.IntroEndMs)}";
         }
-        if (Timing.OutroStartMs > 0 && !_outroSkipped && duration >= Timing.OutroStartMs && position >= Timing.OutroStartMs)
+        if (EpisodeTiming.ShouldTriggerOutroSkip(Timing, SkipEnabled, _outroSkipped, canSeek, position, duration))
             FinishOutro();
     }
 
@@ -1966,8 +1982,8 @@ public sealed partial class PlayerViewModel : ObservableObject, IDisposable
                     UpdatePositionText(decision.DisplayPositionMs);
                 }
                 if (!positionPending && _seek.ActiveSeekTargetMs < 0 && snapshot.State == VLCState.Playing &&
-                    !IsMusicMode && !IsCasting && !request.IsIncomingCast)
-                    ApplyEpisodeTiming(decision.DisplayPositionMs, snapshot.LengthMs);
+                    !IsMusicMode)
+                    ApplyEpisodeTiming(decision.DisplayPositionMs, snapshot.LengthMs, snapshot.CanSeek);
                 if (!_externalSubtitleSpeedBaked && Math.Abs(SubtitleSpeed - 1.0) > 0.0005)
                     ApplyEffectiveSubtitleDelay(decision.DisplayPositionMs);
                 if (!positionPending && !IsMusicMode && !IsCasting && !request.IsIncomingCast)

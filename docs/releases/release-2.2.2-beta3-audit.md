@@ -4,7 +4,7 @@
 - **起手未提交改动核查**：工作区起手包含 5 个已修改文件（`BaiduCloudProvider.cs` 修复登录态分享 `share_uk` 与空根目录 `"/"` 规范化、`VodClientRouter.cs` + `VodCardViewModel.cs` + `VodViewModel.cs` 复用同源新鲜列表卡片补齐残缺详情字段、`scripts/release-regressions.cs` 对应回归用例）及未跟踪提示词 `docs/assets/提示词-2.2.2-beta3.md`；已保留现有改动，并发现 `BaiduCloudProvider.cs` 新增回归存在空 `Cookie` 头缺陷（已入账 `D6-00`）。
 - **目标版本**：`2.2.2-beta.3`
 - **隔离数据目录**：所有运行与测试统一使用 `artifacts/tmp/beta3-*` 作为 `TV_DATA_ROOT`，不污染正式用户数据。
-- **当前阶段**：W1 审计、W2 播放稳定性与 W3 悬浮缩略图架构升级已完成（4 类公网在线协议全绿通过），进入 W6 片头片尾全路径修复与交互重构阶段。
+- **当前阶段**：W1 审计、W2 播放稳定性、W3 悬浮缩略图、W6 片头片尾全路径修复与交互重构已完成，进入 W7 弹幕/中继/源站治理与 AI/外挂字幕修复阶段。
 
 ---
 
@@ -59,8 +59,8 @@
 | D1-09 | D1 | `PlayerViewModel.cs:303-312,983-986,1104`, `PlayerService.cs:175,203,398,956` | 快速连切集/画质/停播并发 | `BeginLoadOperation` 立即 `Dispose` `_loadCts` 致并发读者抛 ODE；`_stopping` 二元标志在重叠调用间互相覆盖 | P2 | 安全取消不抢先 Dispose 活跃 CTS；`_stopping` 改引用计数 `Interlocked.Increment/Decrement` | `release-regressions.cs` 513 项通过 | **已修复并验证** |
 | D1-10 | D1 | `PlaybackSeekCoordinator.cs:17,129-144`, `PlayerViewModel.cs:849-863,1033-1047,1933`, `PlayerService.cs:594,850` | 开播缓冲中暂停、切画质丢字幕偏移、无音轨视频 | 900ms 暂停意图窗口过短；`CaptureTrackSelectionAsync` 漏 `SubtitleDelayMs`；非 1x 字幕速度每 150ms 下发一次原生延迟；无音轨视频每 tick 枚举全轨 | P2 | 在 `PlayerService` 维护明确暂停意图；保留字幕延迟并在变化 ≥50ms 时更新；无音轨降低轨道轮询 | `release-regressions.cs` 新增 `SyncPauseIntent` 回归 | **已修复并验证** |
 | D1-11 | D1 | `PlaybackResolver.cs:357-358,298-325`, `PlayerService.cs:554` | 代理 DASH 含头/投送；公网多轨 DASH 拖动卡死 >10s | DASH 代理分支清头后紧接重拷上游头；非代理多轨流无条件加 `:adaptive-use-access=true` 叠 `access/http+prefetch` 致 HTTP/2 撕裂与 10s seek 停顿 | P1 | 删除 DASH 代理重拷上游头；仅在带自定义头的非代理直连流加 `:adaptive-use-access=true` | Shaka DASH 在线实测（seek 10012ms→4112ms，LostAudio 195→0） | **已修复并在线验证** |
-| D1-12 | D1/W6 | `PlayerViewModel.cs:372-374,429-431,528-542,691-702,915-948,1696-1815,1929-1931`, `PersistedModels.cs:40`, `PlayerService.cs:744,976` | 手动选集/上下集/换线路/本地列表/投屏入站切集 | 五重根因：(1) 手动 `preserveStart=false` 读历史，已播完剧集 `ResumePosition` 返回 `duration-1000` 致 `_introSkipped/_outroSkipped=true`；(2) 本地列表改写 `next.Title=episode.Name` 致 `_timingKey` 失配；(3) `OnTick:1929` 未等 `CanSeek && LengthMs>0` 即消耗 `_introSkipped=true`，`_pendingSeek` 4.5s 过期丢弃；(4) 投屏入站跳过加载且未清空 `_timingKey` 覆盖前剧；(5) 片尾仅绝对 ms 且未走 `SeekTransport` | P0 | 统一完播续播归零、开播前先载入 timing、本地按剧集归属目录/归一化剧名生成 key、投屏入站正常载入并先清 `_timingKey`、`ApplyEpisodeTiming` 要求 `CanSeek && LengthMs>0` 再消耗标记并经 `SeekTransport` 跳转 | `release-regressions.cs` 全路径回归 + 实机验证 | 待修复 |
-| D1-13 | D1/W6 | `PlayerPage.xaml.cs:2977-3104`, `Models/EpisodeTiming.cs:20-56`, `PlayerViewModel.cs:1720-1755` | 打开片头片尾设置弹窗、关闭开关、输入非规范时间或清空失焦 | 3 个开关均未隐藏子输入；片尾时间与百分比分离且百分比初值取当前播放位置；`TryParseMinutesSeconds` 拒绝 `1:5`/`90`/`01:60` 且无失焦恢复默认；弹窗错锚右上角 | P1 | 按开关分组隐藏全部子输入；合并片尾时间/百分比为单输入框（兼容旧数据并持久化百分比）；实现确定性纠错/失焦复原/内联报错；锚定触发按钮并支持遥控键盘 | `release-regressions.cs` 完整单测 + 实机验证 | 待修复 |
+| D1-12 | D1/W6 | `PlayerViewModel.cs:372-374,429-431,528-542,691-702,915-948,1696-1815,1929-1931`, `PersistedModels.cs:40`, `PlayerService.cs:744,976` | 手动选集/上下集/换线路/本地列表/投屏入站切集 | 五重根因：(1) 手动 `preserveStart=false` 读历史，已播完剧集 `ResumePosition` 返回 `duration-1000` 致 `_introSkipped/_outroSkipped=true`；(2) 本地列表改写 `next.Title=episode.Name` 致 `_timingKey` 失配；(3) `OnTick:1929` 未等 `CanSeek && LengthMs>0` 即消耗 `_introSkipped=true`，`_pendingSeek` 4.5s 过期丢弃；(4) 投屏入站跳过加载且未清空 `_timingKey` 覆盖前剧；(5) 片尾仅绝对 ms 且未走 `SeekTransport` | P0 | 统一完播续播归零、开播前先载入 timing、本地按剧集归属目录/归一化剧名生成 key、投屏入站正常载入并先清 `_timingKey`、`ApplyEpisodeTiming` 要求 `CanSeek && LengthMs>0` 再消耗标记并经 `SeekTransport` 跳转 | `release-regressions.cs` 新增 4 项 W6 全路径回归（528/528） | **已修复并验证（待实机 UI 复测）** |
+| D1-13 | D1/W6 | `PlayerPage.xaml.cs:2977-3104`, `Models/EpisodeTiming.cs:20-56`, `PlayerViewModel.cs:1720-1755` | 打开片头片尾设置弹窗、关闭开关、输入非规范时间或清空失焦 | 3 个开关均未隐藏子输入；片尾时间与百分比分离且百分比初值取当前播放位置；`TryParseMinutesSeconds` 拒绝 `1:5`/`90`/`01:60` 且无失焦恢复默认；弹窗错锚右上角 | P1 | 按开关分组隐藏全部子输入；合并片尾时间/百分比为单输入框（兼容旧数据并持久化百分比）；实现确定性纠错/失焦复原/内联报错；锚定触发按钮并支持遥控键盘 | `release-regressions.cs` 新增 4 项 W6 解析/迁移/UI 回归（528/528） | **已修复并验证（待实机 UI 复测）** |
 | D2-01 | D2 | `PlayerPage.xaml.cs:597-602`, `VideoFormat.cs:24`, `PlayerService.cs:685` | 自定义渲染播放 24/25/30fps 4K HDR 或 1.5x–2.0x 倍速 | `HighFrameRate` 对 `<47.5fps` 返回 `0`，`VideoFormat?.FrameRate ?? 30` 求值 `0`，`Clamp(0,1,240)=1` 致 `FrameBudgetMs=900ms`，清晰度自适应完全失明且未除倍速 | P1 | 记录实际 `RawFrameRate`（`<=0` 回退 30）并按 `effectiveFps * Math.Max(1.0, rate)` 计算帧预算 | `release-regressions.cs` 513 项通过 | **已修复（待 4K 实机验证）** |
 | D2-02 | D2 | `EnhancedVideoRenderer.cs:359-363,558,587-650,924,1141,1437` | 4K P010 多线程解码、暂停/0.5x/2.0x 播放或退出 | (1) 池上限 6 小于 6–8 线程+呈现占用，`LockFrame` 返回 0 未写指针致 native 0xC0000005 崩溃；(2) 250ms 窃帧破坏仍在 LibVLC 显示队列中的帧；(3) `_callbacksIdle.Reset()` 在锁外致 UAF；(4) FlipDiscard 无 `MaximumFrameLatency=1` 累积 33–50ms 音画延迟 | P0 | 池扩至 12/16 并支持 retired 溢出分配（零空指针返回）；窃帧改要求 `UnlockTick < _lastDisplayTick - 1000 && elapsed >= 1500`；`_callbacksIdle.Reset()` 入 `_frameSync`；设 `MaximumFrameLatency=1` | `release-regressions.cs` 513 项通过 | **已修复（待 4K 实机验证）** |
 | D2-03 | D2 | `PlayerService.cs:931-949`, `PlayerPage.xaml.cs:549-550` | 自定义渲染从 720p 切到 1080p/4K | `ReleaseStoppedInput` 未清 `_videoWidth/_videoHeight`，`ConfigureVideoProcessingAsync` 传旧尺寸把新画面裁成左上角 720p | P1 | `ReleaseStoppedInput` 重置 `_videoWidth/_videoHeight/_videoInfoTrackId/_rawFrameRate` | `release-regressions.cs` 513 项通过 | **已修复并验证** |
@@ -121,6 +121,11 @@
   - UI/队列零跳变与零残帧：`SeekThumbnailQueue.cs`（`_mediaGeneration`、`clearDisplay` 即时清残帧、`IsDecodeDeferred` 免空试、75ms 播放防抖、`ClearBackoff`）、`PlayerSeekBar.xaml(.cs)`（固定 16:9 占位壳消除 `58/76 -> 208` 跳变、`IBufferByteAccess` 零流分配拷贝、`HidePreview` 保留位图）、`PlayerPage.xaml.cs` & `PlayerViewModel.cs`（接入被动采帧与音频压力同步，3s 自动隐藏改调 `HidePreview`）。
   - 实测捕获深层根因并根除：`CloudMediaProxy.cs`（预览开区间 Range 先输出常驻前缀再平滑续接尾段且 `_previewGate` 仅限建连阶段，消除热解码器跳转死锁；`#EXT-X-BYTERANGE` 媒体清单禁用整文件无 Range 预取，消除 Apple fMP4 11s 跳转卡顿）。
   - 回归覆盖：`scripts/release-regressions.cs` 新增 7 项 W3 回归（总计 **520 项通过**），`scripts/playback-stability-regressions.cs` 正式开启 `MainPlaybackActive = true` 实测播放态缩略图。
+- **W6 跳过片头片尾全路径修复与交互重构**（含 `D1-12`, `D1-13`）：
+  - 模型与全路径逻辑：`src/TV/Models/EpisodeTiming.cs` 新增独立 `SkipIntroEnabled` / `SkipOutroEnabled` 开关与持久 `OutroStartPercent`（无损兼容旧 JSON），实现动态时长 `ResolveOutroStartMs`、`FormatOutroInput`、确定性纠错 `TryNormalizeTimeInput` / `TryNormalizeOutroInput` 以及纯静态判定辅助 `ShouldResetCompletedEpisodeStart` / `BuildTimingKey` / `ShouldTriggerIntroSkip` / `ShouldTriggerOutroSkip`。
+  - 播放器全链路：`src/TV/ViewModels/PlayerViewModel.cs` 在 `LoadCoreAsync` 入口立即清空 `_timingKey`、在 `ReadStartingPositionAsync` 前先加载片头片尾配置（含投屏入站路径）、对已完播或片尾已触发过的剧集手动重进时归零起播、本地文件夹多集共享节目级 timing key、`ApplyEpisodeTiming` 严格等待 `canSeek && duration > 0` 再消耗标记并统一经 `SeekTransport` 跳转同步远端锁定窗口与 UI 进度。
+  - 设置弹窗分层重构：`src/TV/Views/PlayerPage.xaml.cs` 重构 `OnTimingSettingsClick` Flyout 为分层开关组（总开关 → 跳过片头/保留片头前彩蛋、跳过片尾/保留片尾彩蛋，任一开关关闭立即折叠全部子输入），将片尾时间与百分比合并为单输入框并从持久化配置回填，失焦自动纠错、清空恢复 `00:00`、非法输入红字报错并保留原文，且锚定实际点击的 `SkipButton` / `PlaybackOptionsButton`。
+  - 回归覆盖：`scripts/release-regressions.cs` 新增 8 项 W6 回归（总计 **528 项全部通过**，0 警告 0 错误）。
 
 ---
 
@@ -155,8 +160,8 @@
 
 ### 5.2 改动后验证（严格分级）
 
-- **构建通过**：W3 后 `Release x64` 通过（0 警告、0 错误，36.03s）。
-- **离线回归通过**：W3 后 `scripts/run-release-regressions.ps1` **520/520 通过**（含 W2 12 项 + W3 7 项新增回归）。
+- **构建通过**：W6 后 `Release x64` 通过（0 警告、0 错误，33.62s）。
+- **离线回归通过**：W6 后 `scripts/run-release-regressions.ps1` **528/528 通过**（含 W2 12 项 + W3 7 项 + W6 8 项新增回归）。
 - **接口解析通过**：待 W4/W7/W8 完成后汇总全量接口实测。
 - **短样本解码通过**：待 W4/W11 汇总。
 - **长时连续播放·拖动·音画同步与播放态缩略图在线实测通过（W2+W3 四协议公网实测，`MainPlaybackActive=true`）**：

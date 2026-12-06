@@ -2991,69 +2991,181 @@ public sealed partial class PlayerPage : Page, IDisposable
     {
         if (_timingFlyout is not null) return;
         _hideTimer.Stop();
+
+        var initialTiming = ViewModel.Timing;
+        var enabled = new ToggleSwitch { Header = "自动跳过片头片尾", IsOn = ViewModel.SkipEnabled };
+        AutomationProperties.SetName(enabled, "自动跳过片头片尾");
+
+        static TextBlock CreateErrorText() => new()
+        {
+            Foreground = new SolidColorBrush(Windows.UI.Color.FromArgb(255, 255, 118, 108)),
+            FontSize = 12,
+            TextWrapping = TextWrapping.Wrap,
+            Visibility = Visibility.Collapsed
+        };
+
+        var skipIntroToggle = new ToggleSwitch { Header = "跳过片头", IsOn = initialTiming.SkipIntroEnabled };
+        AutomationProperties.SetName(skipIntroToggle, "跳过片头");
         var intro = new TextBox
         {
-            Header = "片头结束时间（分钟:秒）",
-            Text = EpisodeTiming.FormatMinutesSeconds(ViewModel.Timing.IntroEndMs),
-            MaxLength = 6, IsSpellCheckEnabled = false, IsTextPredictionEnabled = false
+            Header = "片头结束时间（分:秒，如 01:30）",
+            PlaceholderText = "00:00",
+            Text = EpisodeTiming.FormatMinutesSeconds(initialTiming.IntroEndMs),
+            MaxLength = 12, IsSpellCheckEnabled = false, IsTextPredictionEnabled = false
         };
-        var outro = new TextBox
-        {
-            Header = "片尾开始时间（分钟:秒，00:00 为不跳过）",
-            Text = EpisodeTiming.FormatMinutesSeconds(ViewModel.Timing.OutroStartMs),
-            MaxLength = 6, IsSpellCheckEnabled = false, IsTextPredictionEnabled = false
-        };
-        var enabled = new ToggleSwitch { Header = "自动跳过片头片尾", IsOn = ViewModel.SkipEnabled };
-        var preserveIntro = new ToggleSwitch { Header = "保留片头前彩蛋（默认关闭）", IsOn = ViewModel.Timing.PreserveIntroBonus };
+        AutomationProperties.SetName(intro, "片头结束时间");
+        var introError = CreateErrorText();
+        var markIntro = new Button { Content = "当前位置设为片头结束", HorizontalAlignment = HorizontalAlignment.Stretch };
+        var preserveIntro = new ToggleSwitch { Header = "保留片头前彩蛋", IsOn = initialTiming.PreserveIntroBonus };
+        AutomationProperties.SetName(preserveIntro, "保留片头前彩蛋");
         var introBonus = new TextBox
         {
-            Header = "片头前保留长度（分钟:秒）",
-            Text = EpisodeTiming.FormatMinutesSeconds(ViewModel.Timing.IntroPreserveMs), MaxLength = 6,
-            IsSpellCheckEnabled = false, IsTextPredictionEnabled = false
+            Header = "片头前保留长度（分:秒）",
+            PlaceholderText = "00:00",
+            Text = EpisodeTiming.FormatMinutesSeconds(initialTiming.IntroPreserveMs),
+            MaxLength = 12, IsSpellCheckEnabled = false, IsTextPredictionEnabled = false
         };
-        var preserveOutro = new ToggleSwitch { Header = "保留片尾彩蛋（默认关闭）", IsOn = ViewModel.Timing.PreserveOutroBonus };
+        AutomationProperties.SetName(introBonus, "片头前保留长度");
+        var introBonusError = CreateErrorText();
+        var introBonusPanel = new StackPanel { Spacing = 4, Children = { introBonus, introBonusError } };
+        var introGroupPanel = new StackPanel
+        {
+            Spacing = 8,
+            Margin = new Thickness(0, 4, 0, 0),
+            Children = { intro, introError, markIntro, preserveIntro, introBonusPanel }
+        };
+
+        var skipOutroToggle = new ToggleSwitch { Header = "跳过片尾", IsOn = initialTiming.SkipOutroEnabled };
+        AutomationProperties.SetName(skipOutroToggle, "跳过片尾");
+        var outro = new TextBox
+        {
+            Header = "片尾开始位置（分:秒 或 百分比，如 42:00 / 90%）",
+            PlaceholderText = "00:00 或 90%",
+            Text = initialTiming.FormatOutroInput(),
+            MaxLength = 14, IsSpellCheckEnabled = false, IsTextPredictionEnabled = false
+        };
+        AutomationProperties.SetName(outro, "片尾开始位置");
+        var outroError = CreateErrorText();
+        var markOutro = new Button { Content = "当前位置设为片尾开始", HorizontalAlignment = HorizontalAlignment.Stretch };
+        var preserveOutro = new ToggleSwitch { Header = "保留片尾彩蛋", IsOn = initialTiming.PreserveOutroBonus };
+        AutomationProperties.SetName(preserveOutro, "保留片尾彩蛋");
         var outroBonus = new TextBox
         {
-            Header = "片尾彩蛋长度（分钟:秒）",
-            Text = EpisodeTiming.FormatMinutesSeconds(ViewModel.Timing.OutroBonusMs), MaxLength = 6,
-            IsSpellCheckEnabled = false, IsTextPredictionEnabled = false
+            Header = "片尾彩蛋长度（分:秒）",
+            PlaceholderText = "00:00",
+            Text = EpisodeTiming.FormatMinutesSeconds(initialTiming.OutroBonusMs),
+            MaxLength = 12, IsSpellCheckEnabled = false, IsTextPredictionEnabled = false
         };
-        var percent = new NumberBox
+        AutomationProperties.SetName(outroBonus, "片尾彩蛋长度");
+        var outroBonusError = CreateErrorText();
+        var outroBonusPanel = new StackPanel { Spacing = 4, Children = { outroBonus, outroBonusError } };
+        var outroGroupPanel = new StackPanel
         {
-            Header = "片尾开始百分比（当前位置）", Minimum = 0, Maximum = 100, SpinButtonPlacementMode = NumberBoxSpinButtonPlacementMode.Inline,
-            Value = EpisodeTiming.PositionPercent(ViewModel.Service.LastSnapshot.TimeMs, ViewModel.Service.LastSnapshot.LengthMs)
+            Spacing = 8,
+            Margin = new Thickness(0, 4, 0, 0),
+            Children = { outro, outroError, markOutro, preserveOutro, outroBonusPanel }
         };
-        AutomationProperties.SetName(percent, "片尾开始百分比");
-        var applyPercent = new Button { Content = "按百分比设置片尾", HorizontalAlignment = HorizontalAlignment.Stretch };
+
+        var groupsPanel = new StackPanel
+        {
+            Spacing = 12,
+            Children =
+            {
+                skipIntroToggle, introGroupPanel,
+                new Border { Height = 1, Background = new SolidColorBrush(Windows.UI.Color.FromArgb(40, 255, 255, 255)) },
+                skipOutroToggle, outroGroupPanel
+            }
+        };
+
+        void SyncGroupVisibility()
+        {
+            groupsPanel.Visibility = enabled.IsOn ? Visibility.Visible : Visibility.Collapsed;
+            introGroupPanel.Visibility = skipIntroToggle.IsOn ? Visibility.Visible : Visibility.Collapsed;
+            introBonusPanel.Visibility = preserveIntro.IsOn ? Visibility.Visible : Visibility.Collapsed;
+            outroGroupPanel.Visibility = skipOutroToggle.IsOn ? Visibility.Visible : Visibility.Collapsed;
+            outroBonusPanel.Visibility = preserveOutro.IsOn ? Visibility.Visible : Visibility.Collapsed;
+        }
+        SyncGroupVisibility();
+        enabled.Toggled += (_, _) => SyncGroupVisibility();
+        skipIntroToggle.Toggled += (_, _) => SyncGroupVisibility();
+        preserveIntro.Toggled += (_, _) => SyncGroupVisibility();
+        skipOutroToggle.Toggled += (_, _) => SyncGroupVisibility();
+        preserveOutro.Toggled += (_, _) => SyncGroupVisibility();
+
+        static void ShowFieldError(TextBlock target, string? err)
+        {
+            target.Text = err ?? string.Empty;
+            target.Visibility = string.IsNullOrEmpty(err) ? Visibility.Collapsed : Visibility.Visible;
+        }
+
+        void AttachTimeValidation(TextBox box, TextBlock errText, string defaultText)
+        {
+            box.TextChanged += (_, _) => ShowFieldError(errText, null);
+            box.LostFocus += (_, _) =>
+            {
+                if (string.IsNullOrWhiteSpace(box.Text))
+                {
+                    box.Text = defaultText;
+                    ShowFieldError(errText, null);
+                    return;
+                }
+                if (EpisodeTiming.TryNormalizeTimeInput(box.Text, out _, out var normalized, out var err))
+                {
+                    if (!string.Equals(box.Text, normalized, StringComparison.Ordinal)) box.Text = normalized;
+                    ShowFieldError(errText, null);
+                }
+                else
+                {
+                    ShowFieldError(errText, err);
+                }
+            };
+        }
+
+        AttachTimeValidation(intro, introError, "00:00");
+        AttachTimeValidation(introBonus, introBonusError, "00:00");
+        AttachTimeValidation(outroBonus, outroBonusError, "00:00");
+        outro.TextChanged += (_, _) => ShowFieldError(outroError, null);
+        outro.LostFocus += (_, _) =>
+        {
+            if (string.IsNullOrWhiteSpace(outro.Text))
+            {
+                outro.Text = "00:00";
+                ShowFieldError(outroError, null);
+                return;
+            }
+            if (EpisodeTiming.TryNormalizeOutroInput(outro.Text, out _, out var normalized, out var err))
+            {
+                if (!string.Equals(outro.Text, normalized, StringComparison.Ordinal)) outro.Text = normalized;
+                ShowFieldError(outroError, null);
+            }
+            else
+            {
+                ShowFieldError(outroError, err);
+            }
+        };
+
         var message = new TextBlock { Text = "对当前节目生效：同一节目跨集数与站点共用一套片头片尾设置。", TextWrapping = TextWrapping.Wrap };
-        var markIntro = new Button { Content = "当前位置设为片头结束", HorizontalAlignment = HorizontalAlignment.Stretch };
-        var markOutro = new Button { Content = "当前位置设为片尾开始", HorizontalAlignment = HorizontalAlignment.Stretch };
         var save = new Button { Content = "保存", Style = Application.Current.Resources["PrimaryButtonStyle"] as Style, HorizontalAlignment = HorizontalAlignment.Stretch };
         var clear = new Button { Content = "清除本节目设置", HorizontalAlignment = HorizontalAlignment.Stretch };
+
         async Task MarkAsync(bool isIntro)
         {
             try
             {
                 await ViewModel.SetTimingFromPositionAsync(isIntro);
                 intro.Text = EpisodeTiming.FormatMinutesSeconds(ViewModel.Timing.IntroEndMs);
-                outro.Text = EpisodeTiming.FormatMinutesSeconds(ViewModel.Timing.OutroStartMs);
+                outro.Text = ViewModel.Timing.FormatOutroInput();
+                skipIntroToggle.IsOn = ViewModel.Timing.SkipIntroEnabled;
+                skipOutroToggle.IsOn = ViewModel.Timing.SkipOutroEnabled;
                 enabled.IsOn = ViewModel.SkipEnabled;
-                percent.Value = EpisodeTiming.PositionPercent(ViewModel.Service.LastSnapshot.TimeMs, ViewModel.Service.LastSnapshot.LengthMs);
+                ShowFieldError(introError, null);
+                ShowFieldError(outroError, null);
+                SyncGroupVisibility();
                 message.Text = ViewModel.TimingMessage;
             }
             catch (Exception ex) { message.Text = ex.Message; }
         }
-        applyPercent.Click += async (_, _) =>
-        {
-            try
-            {
-                if (!double.IsFinite(percent.Value)) throw new InvalidDataException("请输入 0–100 的有效百分比。");
-                await ViewModel.SetOutroFromPercentAsync(percent.Value);
-                outro.Text = EpisodeTiming.FormatMinutesSeconds(ViewModel.Timing.OutroStartMs);
-                message.Text = ViewModel.TimingMessage;
-            }
-            catch (Exception ex) { message.Text = ex.Message; }
-        };
+
         markIntro.Click += async (_, _) => await MarkAsync(true);
         markOutro.Click += async (_, _) => await MarkAsync(false);
         clear.Click += async (_, _) =>
@@ -3062,40 +3174,125 @@ public sealed partial class PlayerPage : Page, IDisposable
             {
                 await ViewModel.SaveTimingAsync(0, 0, enabled.IsOn, new EpisodeTiming());
                 intro.Text = outro.Text = introBonus.Text = outroBonus.Text = "00:00";
+                skipIntroToggle.IsOn = skipOutroToggle.IsOn = true;
                 preserveIntro.IsOn = preserveOutro.IsOn = false;
-                percent.Value = 0;
+                ShowFieldError(introError, null);
+                ShowFieldError(introBonusError, null);
+                ShowFieldError(outroError, null);
+                ShowFieldError(outroBonusError, null);
+                SyncGroupVisibility();
                 message.Text = "已清除当前节目的片头片尾与彩蛋设置。";
             }
             catch (Exception ex) { message.Text = ex.Message; }
         };
+
         save.Click += async (_, _) =>
         {
-            if (!EpisodeTiming.TryParseMinutesSeconds(intro.Text, out var introSeconds) ||
-                !EpisodeTiming.TryParseMinutesSeconds(outro.Text, out var outroSeconds) ||
-                !EpisodeTiming.TryParseMinutesSeconds(introBonus.Text, out var introBonusSeconds) ||
-                !EpisodeTiming.TryParseMinutesSeconds(outroBonus.Text, out var outroBonusSeconds))
+            var timing = ViewModel.Timing;
+            var introSeconds = (int)(timing.IntroEndMs / 1000);
+            var introBonusSeconds = (int)(timing.IntroPreserveMs / 1000);
+            var outroSeconds = (int)(timing.OutroStartMs / 1000);
+            var outroPercent = timing.OutroStartPercent;
+            var outroBonusSeconds = (int)(timing.OutroBonusMs / 1000);
+
+            TextBox? firstInvalid = null;
+            if (enabled.IsOn && skipIntroToggle.IsOn)
             {
-                message.Text = "请输入分钟:秒，例如 01:30。秒数须为 00–59，最长为 360:00。";
+                if (string.IsNullOrWhiteSpace(intro.Text)) intro.Text = "00:00";
+                if (EpisodeTiming.TryNormalizeTimeInput(intro.Text, out var parsedIntro, out var fmtIntro, out var errIntro))
+                {
+                    intro.Text = fmtIntro;
+                    introSeconds = parsedIntro;
+                    ShowFieldError(introError, null);
+                }
+                else
+                {
+                    ShowFieldError(introError, errIntro);
+                    firstInvalid ??= intro;
+                }
+
+                if (preserveIntro.IsOn)
+                {
+                    if (string.IsNullOrWhiteSpace(introBonus.Text)) introBonus.Text = "00:00";
+                    if (EpisodeTiming.TryNormalizeTimeInput(introBonus.Text, out var parsedIntroBonus, out var fmtIntroBonus, out var errIntroBonus))
+                    {
+                        introBonus.Text = fmtIntroBonus;
+                        introBonusSeconds = parsedIntroBonus;
+                        ShowFieldError(introBonusError, null);
+                    }
+                    else
+                    {
+                        ShowFieldError(introBonusError, errIntroBonus);
+                        firstInvalid ??= introBonus;
+                    }
+                }
+            }
+
+            if (enabled.IsOn && skipOutroToggle.IsOn)
+            {
+                if (string.IsNullOrWhiteSpace(outro.Text)) outro.Text = "00:00";
+                if (EpisodeTiming.TryNormalizeOutroInput(outro.Text, out var parsedOutro, out var fmtOutro, out var errOutro))
+                {
+                    outro.Text = fmtOutro;
+                    outroSeconds = parsedOutro.IsPercent ? 0 : parsedOutro.Seconds;
+                    outroPercent = parsedOutro.IsPercent ? parsedOutro.Percent : 0;
+                    ShowFieldError(outroError, null);
+                }
+                else
+                {
+                    ShowFieldError(outroError, errOutro);
+                    firstInvalid ??= outro;
+                }
+
+                if (preserveOutro.IsOn)
+                {
+                    if (string.IsNullOrWhiteSpace(outroBonus.Text)) outroBonus.Text = "00:00";
+                    if (EpisodeTiming.TryNormalizeTimeInput(outroBonus.Text, out var parsedOutroBonus, out var fmtOutroBonus, out var errOutroBonus))
+                    {
+                        outroBonus.Text = fmtOutroBonus;
+                        outroBonusSeconds = parsedOutroBonus;
+                        ShowFieldError(outroBonusError, null);
+                    }
+                    else
+                    {
+                        ShowFieldError(outroBonusError, errOutroBonus);
+                        firstInvalid ??= outroBonus;
+                    }
+                }
+            }
+
+            if (firstInvalid is not null)
+            {
+                message.Text = "请先修正标红字段后再保存。";
+                firstInvalid.Focus(FocusState.Programmatic);
                 return;
             }
+
             try
             {
-                var timing = ViewModel.Timing;
                 static double PreservePrecision(int seconds, long existingMs) =>
                     seconds > 0 && seconds == existingMs / 1000 ? existingMs / 1000d : seconds;
-                var bonuses = new EpisodeTiming
+                var updated = new EpisodeTiming
                 {
-                    IntroPreserveMs = introBonusSeconds * 1000L, OutroBonusMs = outroBonusSeconds * 1000L,
-                    PreserveIntroBonus = preserveIntro.IsOn, PreserveOutroBonus = preserveOutro.IsOn
+                    IntroPreserveMs = introBonusSeconds * 1000L,
+                    OutroBonusMs = outroBonusSeconds * 1000L,
+                    PreserveIntroBonus = preserveIntro.IsOn,
+                    PreserveOutroBonus = preserveOutro.IsOn,
+                    SkipIntroEnabled = skipIntroToggle.IsOn,
+                    SkipOutroEnabled = skipOutroToggle.IsOn,
+                    OutroStartPercent = outroPercent
                 };
-                await ViewModel.SaveTimingAsync(PreservePrecision(introSeconds, timing.IntroEndMs),
-                    PreservePrecision(outroSeconds, timing.OutroStartMs), enabled.IsOn, bonuses);
+                await ViewModel.SaveTimingAsync(
+                    PreservePrecision(introSeconds, timing.IntroEndMs),
+                    outroPercent > 0 ? 0 : PreservePrecision(outroSeconds, timing.OutroStartMs),
+                    enabled.IsOn, updated);
                 intro.Text = EpisodeTiming.FormatMinutesSeconds(ViewModel.Timing.IntroEndMs);
-                outro.Text = EpisodeTiming.FormatMinutesSeconds(ViewModel.Timing.OutroStartMs);
+                outro.Text = ViewModel.Timing.FormatOutroInput();
                 message.Text = ViewModel.TimingMessage;
             }
             catch (Exception ex) { message.Text = ex.Message; }
         };
+
         var actionRow = new Grid { ColumnSpacing = 8 };
         actionRow.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
         actionRow.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
@@ -3103,17 +3300,27 @@ public sealed partial class PlayerPage : Page, IDisposable
         Grid.SetColumn(save, 1);
         actionRow.Children.Add(clear);
         actionRow.Children.Add(save);
-        var content = new StackPanel { Width = 332, Padding = new Thickness(0, 0, 12, 0), Spacing = 12,
-            Children = { intro, markIntro, preserveIntro, introBonus, outro, markOutro, preserveOutro, outroBonus, percent, applyPercent, enabled, message, actionRow } };
+        var content = new StackPanel
+        {
+            Width = 340,
+            Padding = new Thickness(0, 0, 12, 0),
+            Spacing = 12,
+            Children = { enabled, groupsPanel, message, actionRow }
+        };
         var flyout = new Flyout
         {
-            FlyoutPresenterStyle = CreatePlayerScrollableFlyoutStyle(Math.Max(240, ActualHeight - 120)),
+            FlyoutPresenterStyle = CreatePlayerScrollableFlyoutStyle(Math.Max(260, ActualHeight - 120)),
             Content = content
         };
         flyout.Closed += (_, _) => { _timingFlyout = null; if (IsLoaded) ShowControls(); };
         _timingFlyout = flyout;
+        var fromBottomBar = sender is MenuFlyoutItem item && string.Equals(item.Text, "设置片头片尾", StringComparison.Ordinal);
         PlaybackOptionsFlyout.Hide();
-        flyout.ShowAt(PlaybackOptionsButton, new FlyoutShowOptions { Placement = FlyoutPlacementMode.BottomEdgeAlignedRight });
+        SkipButton.Flyout?.Hide();
+        if (fromBottomBar && SkipButton.Visibility == Visibility.Visible)
+            flyout.ShowAt(SkipButton, new FlyoutShowOptions { Placement = FlyoutPlacementMode.TopEdgeAlignedRight });
+        else
+            flyout.ShowAt(PlaybackOptionsButton, new FlyoutShowOptions { Placement = FlyoutPlacementMode.BottomEdgeAlignedRight });
     }
 
     private async void OnCastClick(object sender, RoutedEventArgs e) => await ViewModel.ShowCastingPickerAsync(CastButton);

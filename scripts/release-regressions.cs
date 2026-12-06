@@ -4071,6 +4071,78 @@ await RepositoryAdaptationRegressions.RunAsync(args[0], Check);
         "SeekPreviewPlacement holds fixed 16:9 card dimensions across timestamps without width jump");
 }
 
+// --- 2.2.2-beta.3 W6 Regressions: skip intro/outro manual-switch paths, parser & lossless migration ---
+{
+    // 1. Deterministic time & unified outro parser (auto-correction, full-width, %, empty, invalid inline errors)
+    Check(EpisodeTiming.TryNormalizeTimeInput("1:5", out var s1, out var f1, out _) && s1 == 65 && f1 == "01:05" &&
+          EpisodeTiming.TryNormalizeTimeInput("90", out var s2, out var f2, out _) && s2 == 90 && f2 == "01:30" &&
+          EpisodeTiming.TryNormalizeTimeInput("01:60", out var s3, out var f3, out _) && s3 == 120 && f3 == "02:00" &&
+          EpisodeTiming.TryNormalizeTimeInput("1：02：30", out var s4, out var f4, out _) && s4 == 3750 && f4 == "62:30" &&
+          !EpisodeTiming.TryNormalizeTimeInput("   ", out _, out _, out var emptyErr) && emptyErr is null &&
+          !EpisodeTiming.TryNormalizeTimeInput("-01:00", out _, out _, out var negErr) && !string.IsNullOrEmpty(negErr) &&
+          !EpisodeTiming.TryNormalizeTimeInput("abc", out _, out _, out var badErr) && !string.IsNullOrEmpty(badErr),
+        "EpisodeTiming.TryNormalizeTimeInput auto-corrects mm:ss/seconds/hh:mm:ss/full-width and reports inline errors");
+
+    Check(EpisodeTiming.TryNormalizeOutroInput("90％", out var op1, out var of1, out _) && op1.IsPercent && op1.Percent == 90 && of1 == "90%" &&
+          EpisodeTiming.TryNormalizeOutroInput("88.5%", out var op2, out var of2, out _) && op2.IsPercent && op2.Percent == 88.5 && of2 == "88.5%" &&
+          EpisodeTiming.TryNormalizeOutroInput("42:05", out var op3, out var of3, out _) && !op3.IsPercent && op3.Seconds == 2525 && of3 == "42:05" &&
+          !EpisodeTiming.TryNormalizeOutroInput("120%", out _, out _, out var pctErr) && !string.IsNullOrEmpty(pctErr) &&
+          !EpisodeTiming.TryNormalizeOutroInput("", out _, out _, out var outroEmptyErr) && outroEmptyErr is null,
+        "EpisodeTiming.TryNormalizeOutroInput unifies time and percentage in one input with clear validation");
+
+    // 2. Lossless legacy JSON migration & dynamic per-episode percentage outro resolution
+    var legacyJson = """{"IntroEndMs":95000,"OutroStartMs":2400000,"IntroPreserveMs":10000,"PreserveIntroBonus":true}""";
+    var migratedTiming = EpisodeTiming.Normalize(JsonSerializer.Deserialize<EpisodeTiming>(legacyJson));
+    Check(migratedTiming.SkipIntroEnabled && migratedTiming.SkipOutroEnabled &&
+          migratedTiming.IntroEndMs == 95_000 && migratedTiming.OutroStartMs == 2_400_000 &&
+          migratedTiming.OutroStartPercent == 0 && migratedTiming.FormatOutroInput() == "40:00",
+        "Legacy persisted EpisodeTiming JSON migrates losslessly with intro/outro toggles enabled");
+    var pctTiming = EpisodeTiming.Normalize(new EpisodeTiming(90_000, 0) { OutroStartPercent = 90 });
+    Check(pctTiming.ResolveOutroStartMs(2_400_000) == 2_160_000 &&
+          pctTiming.ResolveOutroStartMs(3_000_000) == 2_700_000 &&
+          pctTiming.FormatOutroInput() == "90%",
+        "Percentage outro adapts accurately across episodes of different durations");
+
+    // 3. Manual switch root causes: completed episode restart, local folder shared timing key, canSeek/duration gate
+    Check(EpisodeTiming.ShouldResetCompletedEpisodeStart(2_390_000, 2_400_000, migratedTiming, skipEnabled: true) &&
+          EpisodeTiming.ShouldResetCompletedEpisodeStart(2_160_000, 2_400_000, pctTiming, skipEnabled: true) &&
+          !EpisodeTiming.ShouldResetCompletedEpisodeStart(600_000, 2_400_000, migratedTiming, skipEnabled: true),
+        "Manual switch into a completed or outro-skipped episode resets start position to 0 so intro skip triggers");
+
+    var localFolderEpisodes = new List<PlaybackLine>
+    {
+        new()
+        {
+            Name = "本地目录",
+            Episodes =
+            [
+                new Episode { Name = "S01E01.mkv", Url = "file:///C:/Videos/ThreeBody/S01E01.mkv" },
+                new Episode { Name = "S01E02.mkv", Url = "file:///C:/Videos/ThreeBody/S01E02.mkv" }
+            ]
+        }
+    };
+    var localEp1 = new PlaybackRequest { Kind = PlaybackKind.Vod, SiteKey = "local", Title = "S01E01.mkv", Subtitle = "ThreeBody", Url = "file:///C:/Videos/ThreeBody/S01E01.mkv", Lines = localFolderEpisodes, EpisodeIndex = 0 };
+    var localEp2 = new PlaybackRequest { Kind = PlaybackKind.Vod, SiteKey = "local", Title = "S01E02.mkv", Subtitle = "ThreeBody", Url = "file:///C:/Videos/ThreeBody/S01E02.mkv", Lines = localFolderEpisodes, EpisodeIndex = 1 };
+    Check(EpisodeTiming.BuildTimingKey(localEp1) == EpisodeTiming.BuildTimingKey(localEp2),
+        "Local folder multi-episode switches share one show-level timing key across episodes");
+
+    Check(!EpisodeTiming.ShouldTriggerIntroSkip(migratedTiming, skipEnabled: true, alreadySkipped: false, canSeek: false, positionMs: 12_000, durationMs: 0) &&
+          EpisodeTiming.ShouldTriggerIntroSkip(migratedTiming, skipEnabled: true, alreadySkipped: false, canSeek: true, positionMs: 12_000, durationMs: 2_400_000) &&
+          !EpisodeTiming.ShouldTriggerIntroSkip(migratedTiming with { SkipIntroEnabled = false }, skipEnabled: true, alreadySkipped: false, canSeek: true, positionMs: 12_000, durationMs: 2_400_000) &&
+          EpisodeTiming.ShouldTriggerOutroSkip(pctTiming, skipEnabled: true, alreadySkipped: false, canSeek: true, positionMs: 2_170_000, durationMs: 2_400_000) &&
+          !EpisodeTiming.ShouldTriggerOutroSkip(pctTiming with { SkipOutroEnabled = false }, skipEnabled: true, alreadySkipped: false, canSeek: true, positionMs: 2_170_000, durationMs: 2_400_000),
+        "Skip intro/outro waits for seekable duration > 0 and obeys per-group toggles cleanly");
+
+    // 4. UI toggle-hiding & single unified outro input structural verification
+    var playerPageW6 = File.ReadAllText(Path.Combine(Directory.GetCurrentDirectory(), "src", "TV", "Views", "PlayerPage.xaml.cs"));
+    Check(playerPageW6.Contains("SyncGroupVisibility", StringComparison.Ordinal) &&
+          playerPageW6.Contains("groupsPanel.Visibility = enabled.IsOn ? Visibility.Visible : Visibility.Collapsed", StringComparison.Ordinal) &&
+          playerPageW6.Contains("introGroupPanel.Visibility = skipIntroToggle.IsOn ? Visibility.Visible : Visibility.Collapsed", StringComparison.Ordinal) &&
+          playerPageW6.Contains("outroGroupPanel.Visibility = skipOutroToggle.IsOn ? Visibility.Visible : Visibility.Collapsed", StringComparison.Ordinal) &&
+          !playerPageW6.Contains("片尾开始百分比（当前位置）", StringComparison.Ordinal),
+        "Timing Flyout hides all child controls when toggles are off and removes the separate current-position percent box");
+}
+
 Console.WriteLine($"{checks} checks passed");
 
 static string EncryptTvBoxAesHex(string plainText, string key, string iv)
