@@ -30,7 +30,7 @@
 ## 公开配置、资源包与在线服务
 
 - **配套仓库资源包**：[binchen6/Liuguang-RepoPacks](https://github.com/binchen6/Liuguang-RepoPacks) 为本项目维护的独立开源适配规则仓，仅包含声明式规则与 SHA-256 清单，不托管任何影视文件。
-- **公开 TVBox 配置**：默认内置配置由 `SourceConfigService.BuiltInEndpoints` 读取并缓存；公开配置收录可参考 [gaotianliuyun/gao](https://github.com/gaotianliuyun/gao) 与 [cyao2q/files](https://github.com/cyao2q/files)（第三方仓库）。
+- **公开 TVBox 配置**：全新安装从空片库开始，用户可在「设置 → 片源」导入公开在线仓库或本地配置包；公开配置收录可参考 [gaotianliuyun/gao](https://github.com/gaotianliuyun/gao) 与 [cyao2q/files](https://github.com/cyao2q/files)（第三方仓库）。
 - **个人网盘与 B 站**：阿里、夸克、UC、百度网盘及 B 站均调用各自公开/官方接口，凭据由用户本地提供，遵循各服务方条款。
 - **弹弹play 开放弹幕网络**：[doc.dandanplay.com/open](https://doc.dandanplay.com/open/)，用于可选的在线弹幕匹配与拉取。
 - **阿里云百炼 / DashScope API**：用于可选的 AI 字幕生成、翻译与实时字幕，由用户自行申请 API Key 并按官方计费与服务条款使用。

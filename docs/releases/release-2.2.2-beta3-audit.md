@@ -4,7 +4,7 @@
 - **起手未提交改动核查**：工作区起手包含 5 个已修改文件（`BaiduCloudProvider.cs` 修复登录态分享 `share_uk` 与空根目录 `"/"` 规范化、`VodClientRouter.cs` + `VodCardViewModel.cs` + `VodViewModel.cs` 复用同源新鲜列表卡片补齐残缺详情字段、`scripts/release-regressions.cs` 对应回归用例）及未跟踪提示词 `docs/assets/提示词-2.2.2-beta3.md`；已保留现有改动，并发现 `BaiduCloudProvider.cs` 新增回归存在空 `Cookie` 头缺陷（已入账 `D6-00`）。
 - **目标版本**：`2.2.2-beta.3`
 - **隔离数据目录**：所有运行与测试统一使用 `artifacts/tmp/beta3-*` 作为 `TV_DATA_ROOT`，不污染正式用户数据。
-- **当前阶段**：W1 审计、W2 播放稳定性、W3 悬浮缩略图、W4+W5 引擎与七仓包、W6 片头片尾、W7 弹幕/中继/字幕、W8 详情页自动整合、D6/D8/D9/D10/D4-07/W9 全量修复已完成；正在基于七仓 640 站实网扫测结果根治非上游引擎/适配缺陷，随后收尾 W10 文档与 W11 终验。
+- **当前阶段**：W1–W11 全部完成（含十域全量审计与修复、七仓 657 项实网全量扫测与非上游缺陷根治、全七仓实播解码、四模式长时播放压测、真实桌面 WinUI 在线播放验证、文档同步与版本升至 `2.2.2-beta.3`）。
 
 ---
 
@@ -105,7 +105,7 @@
 | D9-02 | D9 | `ImageCacheService.cs:314,505,524`, `AppUpdateService.cs:49,71,418,997`, `SettingsViewModel.cs:258`, `CleanupService.cs:163,362,651`, `installer/TV.iss:573`, `installer/TV-Update.iss:71-97` | 滚动海报/更新回退/卸载清理/增量关联 | `File.Move` 持 `_memoryLock` 卡 UI、百度代理未反编码、NTFS `LastAccessTimeUtc`；`incremental-attempt.txt` 被缓存清理误删；更新页不显 beta 后缀；`TV.iss` 卸个人数据漏 `repositories`、`TV-Update.iss` 漏 9 扩展名 | P2 | 移出锁外写盘/反编码/`LastWriteTimeUtc`；哨兵文件迁至 `AppPaths.Root`；新增 `CurrentDisplayVersion`；补齐 HLS 伴生目录大小与安装器清理/9 项媒体关联 | `release-regressions.cs` 新增（578/578） | **已修复并验证** |
 | D10-01 | D10 | `Styles/Controls.xaml:306-435`, `Controls/DialogKit.cs:56,103-116`, `NavigationMotion.cs:163-243`, `MainWindow.xaml.cs:192-212`, `GlassOpticsEngine.cs:404,692` | 高对比度主题、列表滚出选中项、最小化到托盘、切页退出 | `Controls.xaml` 高对比度缺 90 键；`DialogKit` 忽略 HC；`NavigationMotion` 虚拟化后永久挂 `LayoutUpdated`；托盘隐藏未订阅 `VisibilityChanged` 不停动效；`GlassOpticsEngine` 漏释 ~28 个 Composition COM | P1 | 补齐 108/108/108 三主题 1:1 高对比度键并加自动化校验；修 `DialogKit`、`NavigationMotion`（解绑+16 轮上限）、托盘空闲停效与内存回收、`GlassOpticsEngine` 全量释放 | `release-regressions.cs` XAML 三主题校验（578/578） | **已修复并验证** |
 | W9-01 | W9 | `App.xaml`, `Styles/Controls.xaml`, `ImageCacheService.cs`, `MotionService.cs`, `ExternalJarLoader.java`, `RepoPackService.cs`, `TV.csproj` | 死代码、无用 XAML 键、孤儿资源包 | 零引用符号与死样式（`PlayerGlassSheenBrush`、`PanelCardStyle`、`GetMemoryStats`、`MotionService.Reveal/BindProgressiveBlur`、`copyDirectoryEntries`/`deleteDirectoryQuietly`、`TV.RepoPacks.Y456y`、`y456y-pack-v1.0.0.zip`、`Secrets.Local.props`） | P2 | 逐项 `git grep` 确认零引用后删除 | 0 警告 0 错误 + 578/578 回归 | **已修复并验证** |
-| W10-01 | W10 | `docs/README.md`, `site-verification.md`, `repository-adaptation-deep-debug.md`, `repository-site-adaptation.md`, `repository-debug-matrix.csv`, `README.md`, `THIRD_PARTY.md`, `release-1.2.0.md` | 文档巡检与发版核对 | 2 处断链（`archive/site-verification-history.md`）；657/39 vs 659/41 重复行；22 vs 23 适配器；随包描述冲突；`THIRD_PARTY.md` 失效引用；340KB 过程数据堆积 | P2 | 全量文档校正、归档/精简过程数据、补齐 `release-2.2.2-beta.3.md` | 断链与计数脚本核验 | 待修复 |
+| W10-01 | W10 | `docs/README.md`, `site-verification.md`, `repository-adaptation-deep-debug.md`, `repository-site-adaptation.md`, `repository-adaptation-2026-12-03.md`, `repository-debug-matrix.csv`, `README.md`, `THIRD_PARTY.md`, `release-1.2.0.md`, `release-2.2.2-beta.3.md` | 文档巡检与发版核对 | 2 处断链（`archive/site-verification-history.md`）；657/39 vs 659/41 重复行；22 vs 23 适配器；随包描述冲突；`THIRD_PARTY.md` 失效引用；文档残留本机绝对路径 | P2 | 修复全部 2 处断链与本机绝对路径；重生成精确 657 行去重 `repository-debug-matrix.csv`；同步 23 原生适配器、7 随包、6 弹幕源与 `preferredFlag`/`lives` 状态；新增 `release-2.2.2-beta.3.md` | `git grep` 零断链零本机路径 + `test_site_matrix.py` 4/4 | **已修复并验证** |
 
 ---
 
@@ -176,25 +176,21 @@
 
 ### 5.2 改动后验证（严格分级）
 
-- **构建通过**：W8 后 `Release x64` 通过（0 警告、0 错误）。
-- **离线回归通过**：W8 后 `scripts/run-release-regressions.ps1` **548/548 通过**（含 W8 7 项详情缓存/自动整合/跨站同作品回归）；`node --test server/dandanplay-relay/worker.test.mjs` **16/16 通过**。
-- **接口解析通过（W7 六大弹幕源端到端实时拉取验证）**：
-  - **弹弹play 默认中继**（`https://danmaku.cryoconite.cn`）：`你的名字` → **5,993 条弹幕**（改动前本地构建 `HasDefaultService=false` 0 条）。
-  - **哔哩哔哩（WBI + `buvid3` + `Int64`）**：`凡人修仙传` → **3,600 条弹幕**（验证超 `Int32.MaxValue` 的 64 位 `aid=117728945965738`/`cid=44174216400` 可正常解析拉取，改动前全部静默归 0）。
-  - **腾讯视频（新增）**：`庆余年 第二季` 第 1 集 → **30,000 条**（全时长均匀采样）；`葬送的芙莉莲` 第 1 集 → **7,263 条**。
-  - **爱奇艺（新增）**：`狂飙` 第 1 集 → **13,649 条**（zlib XML 解压）。
-  - **爱壹帆（已修）**：`庆余年 第二季` 第 1 集 → **3,216 条**（改动前 `yfsp.tv` SSL 失败 0 条）。
-  - **人人视频**：`黑袍纠察队 第五季` 第 1 集 → **2,217 条**。
-  - **繁体折叠聚合实测**：`慶餘年 第二季` 第 1 集 → 经并发聚合自动命中腾讯视频 **30,000 条**。
-  - **外部运维说明**：备中继 `https://liuguang-danmaku.804758625.workers.dev` 返回 502（`X-Relay-Outcome: upstream-403`），属 Cloudflare Workers 出口 IP 被上游拒收或 CF 后台密钥配置过期，需在 Cloudflare Dashboard 核验 `DANDANPLAY_APP_ID`/`DANDANPLAY_APP_SECRET`/`DANDANPLAY_BACKUP_SECRET` 或切换至 EdgeOne/ESA/Laf 国内节点（客户端已默认使用健康主节点 `danmaku.cryoconite.cn`）。
-- **短样本解码通过**：待 W4/W11 汇总。
-- **长时连续播放·拖动·音画同步与播放态缩略图在线实测通过（W2+W3 四协议公网实测，`MainPlaybackActive=true`）**：
-
-| 源 / 协议 | 模式 | 起播(ms) | 持续(s) | Seek次数 | 最长时钟间隔(ms) | 最长跳转恢复(ms) | 丢音频缓冲 | 丢帧 | 播放态缩略图耗时(ms) | 结果 |
-| --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |
-| Mux HLS (`x36xhzz.m3u8`) | `online-resolved` (auto, proxy) | **1572** (原1914) | 45.6 | 16 | 1053 (原1066) | 2901 | **1** (播中0) | **0** | **887 / 1039 / 1516 / 1202** (原播中0%) | **PASS (36/36)** |
-| Shaka DASH (`angel-one/dash.mpd`) | `online-resolved` (auto) | **5697** (原11577) | 45.5 | **16** (原8) | **1065** (原1971) | **3975** (原**10012 FAIL**) | **11** (播中0, 原195) | 2 (原3) | **1750 / 1642 / 1187 / 2021** (原播中0%) | **PASS (36/36)** |
-| Blender MP4 1080p (`sintel_trailer-1080p.mp4`) | `online-resolved` (auto, proxy) | 5195 | 45.5 | 16 | **452** (原462) | **1024** (原1298) | **0** | **1** (原2) | **862 / 4171 / 633 / 1898** (原播中0%) | **PASS (36/36)** |
-| Apple fMP4 HLS (`img_bipbop_adv_example_fmp4/master.m3u8`) | `online-resolved` (auto, proxy) | **4110** (原4283) | 46.0 | 16 | **903** (原918) | 5974 | 13 | **0** | **2345 / 2935 / 1266 / 1632** (原播中0%) | **PASS (36/36)** |
-
-> 其余实机桌面 WinUI 4K/多音轨/实站点长时播放在 W11 汇总复测。
+- **构建通过**：最终 `2.2.2-beta.3` `dotnet restore --locked-mode` 与 `Release x64` 构建 **0 警告、0 错误**（37.66s）；Java `catvod-engine-1.0.0.jar`（JDK 17 Maven）打包通过。
+- **离线与契约回归通过**：
+  - `scripts/run-release-regressions.ps1 -VerifyDefaultService`：**581/581 全部通过**（含三主题 1:1 `Tokens.xaml` 73 / `Controls.xaml` 108 校验、XXE/NAS 穿越/脱敏/EPG/Bili WBI/drpy2 zlib/W2/W3/W6/W7/W8 全套回归）；
+  - `scripts/run-catvod-regressions.ps1`：**15/15 组共 876 项全部通过**；
+  - `node --test server/dandanplay-relay/worker.test.mjs`：**16/16 通过**；`py -m unittest scripts/test_site_matrix.py`：**4/4 通过**；
+  - `py scripts/validate-repo-packs.py --verify-sha`（`src/TV/Assets/RepoPacks` 与 `artifacts/release-2.2.2-beta3/repopacks-1.0.2`）：**7/7 零错误零警告**；`scripts/run-pack-import-smoke.ps1`：**7/7 ZIP 导入并启用通过（14 项激活检查、饭太硬双入口）**；
+  - `scripts/Test-PageNavigationSmoke.ps1` 与 `scripts/Test-LocalFileRelaunch.ps1`：**双通过**。
+- **接口解析通过（W7 六大弹幕源端到端实时拉取 + 七仓 657 项全量扫测）**：
+  - **六大弹幕源实时拉取**：弹弹play 默认中继 `danmaku.cryoconite.cn`（`你的名字` 5,993 条）、B 站 64 位 `aid`/`cid` + WBI（`凡人修仙传` 3,600 条）、腾讯视频（`庆余年 第二季` 30,000 条）、爱奇艺（`狂飙` 13,649 条）、爱壹帆（`庆余年 第二季` 3,216 条）、人人视频（`黑袍纠察队 第五季` 2,217 条）、繁体折叠聚合（`慶餘年 第二季` → 腾讯视频 30,000 条）。备中继 `liuguang-danmaku.804758625.workers.dev` 返回 502 (`upstream-403`)，属外部 CF 环境变量/出口 IP 问题。
+  - **七仓 657 项全量实网扫测与修复后复测**（精确 657 行记录于 `docs/repository-debug-matrix.csv`）：发现并根治 `BilibiliVodProvider` 跨仓 `HTTP 412`、`JsSpiderClient` 重命名 drpy2 运行时/zlib 规则、`GuaziVodProvider` `csp_Gz360`、`JvmFrameRepair` 三项 `dex2jar` 违规（`StackOverflowError`/`ClassFormatError 0x1041`/`IncompatibleClassChangeError`）及 `SpiderApi` 等 10 项 Android 宿主契约；最终首页 426 `SAMPLE`、分类 390 `SAMPLE`、搜索 212 `SAMPLE`、详情 292 `SAMPLE`、播放 **232 `RESOLVED` + 13 `SAMPLE` 实播解码**。
+- **短样本解码通过（覆盖全部 7 仓 7/7）**：
+  - 肥猫 `csp_Bili`（3650ms / 279 帧）、`csp_Gz360`（4061ms / 252 帧）、`一起`（4453ms / 284 帧）；摸鱼 `bili`（3651ms / 279 帧）；潇洒 `漫国动漫`（3861ms / 249 帧）、`瓜子影视`（4140ms / 264 帧）；小虎斑 `miaokan`（4301ms / 272 帧）；饭太硬 `瓜子`（3654ms / 238 帧）、`花生`（4140ms / 272 帧）；嗷呜 `JinPai`（4472ms / 278 帧）、`DMxigua`（3906ms / 233 帧）；王二小 `WexAiWenCai`（3940ms / 256 帧）、`AiNewLibvio`（3650ms / 235 帧）。
+- **长时连续播放·拖动·音画同步与播放态缩略图在线实测通过（最终 `2.2.2-beta.3` 四模式 3×36 = 108/108 PASS，`MainPlaybackActive=true`）**：
+  - Mux HLS (`online-direct` + `online-resolved`): `online-resolved` 起播 1813ms、30.4s、8 次 seek、`maximumSeekSettleMs=843ms`、`LostAudioBuffers=1`、`LostPictures=0`、播放态缩略图 `517 / 1030 / 1548 / 969 ms`（**36/36 PASS**）。
+  - Shaka DASH (`online-direct` + `online-resolved`): `online-resolved` 起播 5982ms、30.6s、8 次 seek、`maximumSeekSettleMs=2952ms`（改动前 10012ms FAIL）、`LostAudioBuffers=0`（改动前 195）、播放态缩略图 `1210 / 1541 / 1110 / 1715 ms`（**36/36 PASS**）。
+  - 本地 1080p MP4 (`local` + `paced-proxy`): `paced-proxy` 起播 784ms、30.6s、8 次 seek、`maximumClockGapMs=453ms`、`maximumSeekSettleMs=1267ms`、`LostAudioBuffers=0`、播放态缩略图 `419 / 480 / 540 / 468 ms`（**36/36 PASS**）。
+- **真实桌面 WinUI 在线播放实机验证通过**：
+  - 隔离 `TV_DATA_ROOT` 启动最终 `TV.exe`：自动匹配启用随包 `feimao-desktop v1.0.2` → 加载实时 `csp_Gz360` 首页（40 条）→ 点击卡片进入 `DetailPage` → W8 自动后台跨站整合片源实时展示「正在整合片源… 已找到 2 个」→ 点击「播放」启动真实硬件解码（`d3d11va`/`direct3d11`、HDR surface、音轨 1 绑定、`Opening->Playing`）→ 实测播放态/暂停态进度条悬停、快进 5s、暂停/恢复与 3s 自动隐藏 → `WM_CLOSE` 于 0.36s 内干净完成全服务释放并退出码 0，无 `last-error.log`。

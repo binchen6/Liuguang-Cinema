@@ -88,7 +88,7 @@ example-archive-v1.0.0.zip           # 一次发布的包体
 | `bili-preset` | 可选 `categories`、`defaultKeyword` | 为现有 B 站原生适配提供主题分类或默认关键词。 |
 | `info` | `title`、`message` | 说明工具入口、账号或桌面兼容限制。验收时以信息展示为准。 |
 
-`preferredFlag` 和包文件中的 `lives` 尚未接入当前播放与直播路由。线路按实际播放响应选择，直播入口配置在仓库的 `lives` 中。
+`preferredFlag`（线路置顶优先级）与包文件中的 `lives`（补充直播源）已分别接入 `RepoPackVodProvider` 与 `LiveViewModel`：详情页按 `preferredFlag` 调整线路顺序，直播页在导入仓库后自动合并已启用适配包提供的补充直播入口。
 
 ### 示例
 

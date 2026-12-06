@@ -26,10 +26,12 @@
 | --- | --- |
 | [beta.1 验证（2026-12-04）](repository-adaptation-beta-verification.md) | 四仓 1.0.1 包的实测样本、未通过项与预发行更新通道 |
 | [七仓深度调试](repository-adaptation-deep-debug.md) | 引擎宿主、可移植 DEX/原生加密转换的当前证据、缺口与发布门槛 |
-| [仓库调试矩阵](repository-debug-matrix.csv) | 657 个仓库/站点组合的逐条状态 |
+| [仓库调试矩阵](repository-debug-matrix.csv) | 657 个仓库/站点组合的逐条实测状态（2026-12-06 去重更新） |
+| [2.2.2-beta.3 审计台账](releases/release-2.2.2-beta3-audit.md) | 十域全量代码审计、根因缺陷台账与优化前后实测对比 |
 
 ## 发行说明
 
+- [2.2.2-beta.3](releases/release-2.2.2-beta.3.md) · 十域全量深度治理：播放/渲染/流协议修复、播放态进度条缩略图、片头片尾分层重构、六大弹幕源与中继加固、详情页自动跨站整合、Java 引擎并发与字节码修复、七仓 1.0.2 随包资源及高对比度 1:1 补齐。
 - [2.2.2-beta.2](releases/release-2.2.2-beta.2.md) · 合入 2.1.8 音频与关闭修复；跨站搜索并发上限提升到 36；Android 宿主、可移植 DEX 与原生加密转换加固。
 - [2.2.2-beta.1](releases/release-2.2.2-beta.1.md) · 本地仓库 ZIP 导入、扩展适配包能力、GetApp/QiJi 原生协议与 beta 升级保护。
 - [2.1.8](releases/release-2.1.8.md) · 移除音频自愈策略、硬解不可用改用软解重开、播放中不再启动第二个解码器、关闭无响应修复与音频遥测。

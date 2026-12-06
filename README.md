@@ -30,9 +30,9 @@
 | 模块 | 实现说明 |
 | --- | --- |
 | **光学玻璃与主题** | 深色（`#0B0B0D`）、浅色（`#ECE9E1`）与高对比度主题；每屏宏观 `AcrylicBrush ≤ 4` 块，结合 `GlassSurface` + `GlassOpticsEngine` 光学折射光影与 `NavigationMotion` 统一导航动效 |
-| **三层点播适配** | 兼容 TVBox 单仓/多仓、注释 JSON、`8位**` Base64 与 AES-128-CBC 加密配置；支持导入自定义仓库名、已导入重命名、备用地址（主地址失效自动切换）与按仓隔离，仓库切换按钮支持右键一键刷新；聚合 22 个原生 C# 适配器、`UniversalProtocol`（AppYs/AList/360/网盘合集）、`UniversalAutoHtml`、`Jint`（`drpy2 js:` + `CryptoJS.AES` + T3）、`Python`、Java 17 DEX 动态转译及自动/手动仓库资源包；依赖闭源 Android ARM `.so` 的站点按影视仓/OK影视通用做法自动尝试标准 MacCMS JSON 接口兜底 |
-| **搜索与换源** | 多站并发搜索、本地历史/片库即时联想 + 防抖流式远端建议（不抢占中文 IME 焦点）、单站重试、应用内验证弹窗与同名片源切换 |
-| **播控、字幕与弹幕** | LibVLC 硬件解码、无回弹拖拽与时间预览、倍速/画质/画面比例/多音轨/片头片尾跳过（按节目记忆，跨集数与站点通用）、画中画与防休眠；支持外挂字幕偏移（±60s）与调速（`0.80x–1.25x`）、阿里云百炼 AI 字幕生成/双语翻译/WASAPI 实时字幕（需自备 Key）；弹幕来源覆盖弹弹play 开放弹幕库（含国内直连签名中继与 `cas2.dandanplay.net` CDN 直连）、B 站与「其他聚合」（爱壹帆/人人，参考 dango-manifests 契约的原生实现），默认按「B站 → 聚合 → 弹弹play」智能匹配，顺序可在设置页调整 |
+| **三层点播适配** | 兼容 TVBox 单仓/多仓、注释 JSON、`8位**` Base64 与 AES-128-CBC 加密配置；支持导入自定义仓库名、已导入重命名、备用地址（主地址失效自动切换）与按仓隔离，仓库切换按钮支持右键一键刷新；聚合 23 个原生 C# 适配器、`UniversalProtocol`（AppYs/AList/360/网盘合集）、`UniversalAutoHtml`、`Jint`（`drpy2 js:` + `CryptoJS.AES` + T3）、`Python`、Java 17 DEX 动态转译及随包七仓 1.0.2 资源包（含 `preferredFlag` 线路排序与补充直播源）；依赖闭源 Android ARM `.so` 的站点按影视仓/OK影视通用做法自动尝试标准 MacCMS JSON 接口兜底 |
+| **搜索与换源** | 多站并发搜索（1–36 并发）、本地历史/片库即时联想 + 防抖流式远端建议（不抢占中文 IME 焦点）、详情页进入后自动后台跨站整合多站片源（预载候选切源零请求）、单站重试、应用内验证弹窗与同名片源切换 |
+| **播控、字幕与弹幕** | LibVLC 硬件解码、无回弹拖拽与三级抗争抢播放态进度条缩略图、倍速/画质/画面比例/多音轨/分层式片头片尾跳过（独立片头/片尾开关与动态百分比，跨集数与站点通用）、画中画与防休眠；支持外挂字幕偏移（±60s）与调速（`0.80x–1.25x`）、阿里云百炼 AI 字幕生成/双语翻译/WASAPI 实时字幕（需自备 Key）；弹幕来源覆盖 6 源：B 站（64 位 `aid`/`cid` + WBI）、腾讯视频、爱奇艺、爱壹帆、人人视频与弹弹play 开放弹幕库（内置国内直连签名中继 `danmaku.cryoconite.cn` 与 `cas2.dandanplay.net` CDN 直连），默认按「B站 → 聚合 → 弹弹play」对冲并发智能匹配，源顺序与单源开关均可在设置页调整 |
 | **四大个人网盘** | 阿里云盘（资源库/备份盘 + 纯 C# 设备签名）、夸克、UC（设备令牌 + 原画/转码智能回退）、百度网盘扫码登录、目录直读与分块缓存播放 |
 | **媒体库与下载** | 继续观看 1–6 列响应式宽屏信息流、收藏管理、本地目录递归监听与同名侧车字幕/弹幕挂载、Windows「打开方式」直达播放、单集另存与 HLS 批量下载 |
 | **直播、投屏与清理** | M3U/TXT 直播聚合、EPG 节目单、多线路和源支持的回看；DLNA / 扫码接收、全屏与下载，Windows 设备投送；分类扫描与确认清理 |
@@ -57,8 +57,8 @@
 > 社区开源发行版未附带商业 Authenticode 代码签名证书，在开启 Windows 11 **智能应用控制（SAC）** 或 SmartScreen 的设备上可能出现拦截，详见 [智能应用控制与签名说明](docs/smart-app-control.md)。下载后建议校验官方 SHA-256：
 
 ```powershell
-Get-FileHash .\TV-Setup-2.1.3-x64.exe -Algorithm SHA256
-Get-Content .\TV-Setup-2.1.3-x64.exe.sha256
+Get-FileHash .\TV-Setup-2.2.2-x64.exe -Algorithm SHA256
+Get-Content .\TV-Setup-2.2.2-x64.exe.sha256
 ```
 
 ---
@@ -128,7 +128,7 @@ src/TV/                  C# / WinUI 3 主程序
   Views/ & ViewModels/   页面 XAML、状态绑定、响应式网格与 MotionService 动效编排
   Models/                媒体、站点、资源包、网盘与持久化模型
   Services/
-    Vod/ & Spider/       三层路由、22 个原生站点、通用协议/AutoHtml、Jint JS、Python 与 Java IPC
+    Vod/ & Spider/       三层路由、23 个原生站点、通用协议/AutoHtml、Jint JS、Python 与 Java IPC
     Packs/               仓库资源包清单解析、自动匹配、SHA-256/Zip-Slip 校验与热加载
     Playback/            播放解析、SeekCoordinator、LibVLC 泵、字幕、弹幕、防休眠与下载
     Cloud/               四网盘接口、纯 C# 阿里设备签名、CloudBlockCache 与回环代理

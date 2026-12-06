@@ -78,3 +78,12 @@
 beta 只发布完整安装器与便携包，不含增量包；稳定版不会自动发现预发行 beta，应用更新通道与在线适配包升级分别核验。任务文件单独暂存，用户的 `.qoderignore` 不纳入提交。
 
 下一阶段继续核对嗷呜厂长空搜索、缺失详情字段、未播放线路及其余 native/AES 方法，饭太硬未通过线路及持续播放，再覆盖其他仓库缺口；原始接口和别名替代路径分别记录。若再次出现原生访问冲突，须取得匹配进程的故障模块/转储。适配包仓库教程同步 8 个已验证函数、搜索重载、准备计时、软件探测与真实硬件窗口验证的边界。七仓 1.0.2 适配包仍需逐站验收后才能替换线上索引。
+
+---
+
+## 2026-12-06 更新（2.2.2-beta.3 全七仓实网扫测与根因修复）
+
+- **随包 1.0.2 七仓正式包与脚本化校验**：新增 `scripts/build-repo-packs.py` 与 `scripts/validate-repo-packs.py --verify-sha`，产出全部 7 个 1.0.2 正式包（肥猫 41、摸鱼 104、潇洒 116、小虎斑 146、饭太硬 50、嗷呜 85、王二小 98，共 640 站点规则）并同步随包 `src/TV/Assets/RepoPacks/` 与 `TV.csproj`（移除孤儿 `y456y-pack-v1.0.0.zip`）；`preferredFlag` 线路置顶与 `lives` 补充直播源正式接入运行时。线上 `Liuguang-RepoPacks` 发布需经明确确认后执行。
+- **引擎并发优化与三项 `dex2jar` 字节码违规根治**：`Bridge.java` 移除桶锁与单站全方法串行（8 并发提速 **7.44x**）、新增有界 LRU 与零 DOM JSON 序列化；`JvmFrameRepair.java` 统一修复三项经七仓全量扫测复现的 `dex2jar` 违规——DEX `invoke-super` 指向本类导致的 `StackOverflowError`（修复潇洒 `Pan` 系 10+ 站）、Java 8 接口桥接/默认方法 `ClassFormatError 0x1041`（修复 `csp_AppDrama` Protobuf 接口）、接口静态方法缺失 `InterfaceMethodref` 导致的 `IncompatibleClassChangeError`（修复 `漫国动漫` 播放并直出 `.m3u8` + 弹幕）；补齐 `SpiderApi`、`Build.ID`、`Looper.myLooper`、`KeyEvent.Callback`、`Shader`、`TextPaint`、`BroadcastReceiver`、`ProgressDialog`、`AsyncTask`、`dalvik.system.DexClassLoader` 宿主契约。
+- **C# 适配层根治**：`BilibiliVodProvider` 为公开检索/详情/播放补齐 `buvid3` + WBI 签名（解决全七仓 `csp_Bili` 大面积 `Detail HTTP 412`）；`GuaziVodProvider` 原生支持 `csp_Gz360`；`JsSpiderClient` 支持本地仓重命名 drpy2 运行时（`./api/3.js`、`./api/19.js`）与 base64-zlib 规则自动解压。
+- **去重 657 行实网扫测与 7/7 全仓实播解码证据**：全量七仓扫测均 `exit=0`、`parseErrors=0`，叠加修复后复测与实播解码更新至 `docs/repository-debug-matrix.csv`（移除历史重复 `aowu-desktop` 2 行，精确 657 行）：首页 426 `SAMPLE`、分类 390 `SAMPLE`、搜索 212 `SAMPLE`、详情 292 `SAMPLE`、播放 **232 `RESOLVED` + 13 `SAMPLE` 真实音视频解码**，全部 7 仓均获真实解码验证（肥猫 `csp_Bili`/`csp_Gz360`/`一起`、摸鱼 `bili`、潇洒 `漫国动漫`/`瓜子影视`、小虎斑 `miaokan`、饭太硬 `瓜子`/`花生`、嗷呜 `JinPai`/`DMxigua`、王二小 `WexAiWenCai`/`AiNewLibvio`，233–284 视频帧 / 3650–4472 ms）。其余阻塞项已逐类定性为上游不可达/证书错误/反爬、账号权限或 Android ARM `.so`/Linux GoProxy ELF 边界。

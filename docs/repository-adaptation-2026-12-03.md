@@ -55,7 +55,7 @@
 
 ```powershell
 ./scripts/build.cmd
-$env:TV_REPO_REFERENCE_ROOT='C:\Users\binchen\Desktop\接口解密'
+$env:TV_REPO_REFERENCE_ROOT='<参考仓库目录>'
 ./scripts/run-release-regressions.ps1 -AppDirectory src/TV/bin/Release/net10.0-windows10.0.19041.0/win-x64 -RepositoryAdaptationOnly -OutputDirectory artifacts/qa-repo-adaptation
 ./scripts/run-release-regressions.ps1 -AppDirectory src/TV/bin/Release/net10.0-windows10.0.19041.0/win-x64 -OutputDirectory artifacts/qa-repo-full
 ./scripts/run-pack-import-smoke.ps1 -AppDirectory <客户端目录> -PackDirectory <适配包ZIP目录> -OutputDirectory <隔离输出目录>

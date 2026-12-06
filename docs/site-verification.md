@@ -1,6 +1,6 @@
 # 站点适配与验收
 
-本文记录流光影院当前的三层站点适配架构、最新验证基线、分级验收标准与回归探测命令。逐站实测明细见 [站点矩阵](site-matrix.csv) 与 [仓库调试矩阵](repository-debug-matrix.csv)；早期日志归档于 [历史站点验收](archive/site-verification-history.md)。
+本文记录流光影院当前的三层站点适配架构、最新验证基线、分级验收标准与回归探测命令。逐站实测明细见 [站点矩阵](site-matrix.csv) 与 [仓库调试矩阵](repository-debug-matrix.csv)；深度调试证据见 [七仓深度调试](repository-adaptation-deep-debug.md) 与 [2.2.2-beta.3 审计台账](releases/release-2.2.2-beta3-audit.md)。
 
 ---
 
@@ -10,22 +10,22 @@
 
 | 优先级 | 适配层 | 核心能力 |
 | --- | --- | --- |
-| **Tier 1 · 原生** | 22 个 C# 原生站点适配器（含 `Wogg` / `FishCloud`、`Bili`、`ChangZhang`、`Jpys/WenCai`、`Guazi`、`Douban/PianDan`、`ShortDrama/DJHub`、`Kanqiu/Sir88`、`Rebo`、`Seedhub`、`Libvio` 等） | 零外部进程、最高解析速度与最完整元数据/网盘线路支持 |
+| **Tier 1 · 原生** | 23 个 C# 原生站点适配器（含 `Wogg` / `FishCloud`、`Bili`、`ChangZhang`、`Jpys/WenCai`、`Guazi`（含 `csp_Gz360`）、`Douban/PianDan`、`ShortDrama/DJHub`、`Kanqiu/Sir88`、`Rebo`、`Seedhub`、`Libvio`、`AndroidApp` 等） | 零外部进程、最高解析速度与最完整元数据/网盘线路支持 |
 | **Tier 2 · 通用** | `UniversalProtocolVodProvider`（AppYs/AList/360Kan/网盘合集）→ `JsSpiderClient`（`drpy2 js:` + `CryptoJS.AES` + T3）→ `PySpiderClient` → `UniversalAutoHtmlVodProvider`（3 段式自动探测）→ Java 17/21 内置爬虫与 `ExternalJarLoader` DEX 动态转译 | 开箱兼容绝大多数第三方 TVBox 单仓、多仓、加密配置与主流站型 |
 | **Tier 3 · 资源包** | `RepoPackService` + `RepoPackVodProvider`（托管于 [Liuguang-RepoPacks](https://github.com/binchen6/Liuguang-RepoPacks)，复用 5 条国内 GitHub 镜像加速 + SHA-256 + Zip-Slip 校验） | 针对特定外部仓库的专属规则补齐；导入源自动下载热启用，亦可在设置页手动更新/卸载；扩展能力按 `requires` 协商，旧客户端只执行旧版规则；对闭源 `.so` 站点展示诚实说明卡 |
 
 ---
 
-## 2. 当前验证基线（2.2.2）
+## 2. 当前验证基线（2.2.2-beta.3）
 
-- **构建状态**：C# `TV.csproj` `Release` 0 警告、0 错误；Java `catvod-engine-1.0.0.jar` 由 JDK 17 Maven 打包。
-- **发布回归 495 项通过**（`scripts/run-release-regressions.ps1`）：
-  - 覆盖本地仓库 ZIP/配置导入、仓库指纹与备用地址匹配、扩展适配包能力协商与旧版回退、声明式 HTTP/AES 协议、跨包择优复用；
-  - 覆盖多仓隔离与自定义命名、通用 HTML 与协议抽取、`drpy2 js:` + 真实 `CryptoJS.AES`、Python、5 条国内 GitHub 镜像路由、Zip-Slip 拦截、SHA-256 校验与资源包热加载/卸载；
-  - 覆盖四网盘原画/转码与分块缓存取消、无回弹进度条状态机、2.1.8 音频与关闭契约。
+- **构建状态**：C# `TV.csproj` `Release x64` 0 警告、0 错误；Java `catvod-engine-1.0.0.jar` 由 JDK 17 Maven 打包（含 `JvmFrameRepair` 三项 `dex2jar` 字节码修复与扩展 Android/CatVod 宿主契约）。
+- **发布回归 581 项通过**（`scripts/run-release-regressions.ps1 -VerifyDefaultService`）：
+  - 覆盖本地仓库 ZIP/配置导入、七仓离线包自动匹配、扩展适配包能力协商与旧版回退、声明式 HTTP/AES 协议、跨包择优复用；
+  - 覆盖多仓隔离与自定义命名、通用 HTML 与协议抽取、`drpy2 js:`（含重命名运行时与 base64-zlib 规则）+ `CryptoJS.AES`、Python、5 条国内 GitHub 镜像路由、Zip-Slip 拦截、SHA-256 校验与资源包热加载/卸载；
+  - 覆盖 W2 播放与流协议、W3 播放态缩略图、W6 片头片尾、W7 六大弹幕源与中继、W8 详情自动整合、三主题 1:1 高对比度校验与安全/脱敏契约。
 - **Java 引擎 15 组共 876 项通过**（`scripts/run-catvod-regressions.ps1`）：SQLite 宿主、Android 宿主契约、实例标识、IPC 生命周期、准备协议、搜索分派、资源隔离、可移植 DEX/ZIP、JVM 转换、原生加密桥接、动态资源、跨 JVM 缓存与代理端口。
-- **适配包导入冒烟通过**（`scripts/run-pack-import-smoke.ps1`）：随包 5 个 ZIP 全部导入并启用，扩展运行时生效。
-- **逐站状态**见 [仓库调试矩阵](repository-debug-matrix.csv)：657 个仓库/站点组合中 434 项待验证、183 项仅解析到地址、39 项阻塞、1 项局部通过；结构通过、说明卡与类名映射都不计为播放通过。
+- **适配包校验与导入冒烟通过**：`scripts/validate-repo-packs.py --verify-sha` 0 错 0 警；`scripts/run-pack-import-smoke.ps1` 随包全部 7 个 1.0.2 ZIP（640 条规则）全部导入并启用（14 项激活检查、饭太硬双入口）。
+- **逐站状态**见 [仓库调试矩阵](repository-debug-matrix.csv)（2026-12-06 去重更新，精确 657 个唯一仓库/站点组合）：首页 426 `SAMPLE`、分类 390 `SAMPLE`、搜索 212 `SAMPLE`、详情 292 `SAMPLE`、播放 **232 项 `RESOLVED` + 13 项 `SAMPLE` 真实解码**（覆盖全部 7 仓）、50 项 `BLOCKED`、362 项 `PENDING`；结构通过、说明卡与类名映射均不计为播放通过。
 
 ---
 
@@ -50,7 +50,7 @@ pwsh -NoProfile -File ./scripts/run-release-regressions.ps1 -AppDirectory src/TV
 
 # Java 引擎回归（需要参考仓库目录、嗷呜动态资源与 JDK 17）
 pwsh -NoProfile -File ./scripts/run-catvod-regressions.ps1 -OutputDirectory artifacts/qa-java `
-    -ReferenceRoot 'C:\Users\binchen\Desktop\接口解密' -JavaHome "$env:USERPROFILE\.jdks\jdk-17" -AowuResource <嗷呜资源 JAR>
+    -ReferenceRoot '<参考仓库目录>' -JavaHome "$env:USERPROFILE\.jdks\jdk-17" -AowuResource <嗷呜资源 JAR>
 
 # 适配包导入冒烟
 pwsh -NoProfile -File ./scripts/run-pack-import-smoke.ps1 -AppDirectory <客户端目录> -PackDirectory src/TV/Assets/RepoPacks -OutputDirectory <隔离输出目录>
