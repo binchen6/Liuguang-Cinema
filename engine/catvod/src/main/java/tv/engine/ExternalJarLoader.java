@@ -44,6 +44,11 @@ import java.util.zip.ZipOutputStream;
 final class ExternalJarLoader {
     private static final long MAX_JAR_BYTES = 32L * 1024 * 1024;
     private static final long MAX_EXPANDED_BYTES = 96L * 1024 * 1024;
+    private static final long RAW_ORIGIN_TTL_MS = TimeUnit.HOURS.toMillis(24);
+    private static final long TMP_STALE_MS = TimeUnit.MINUTES.toMillis(5);
+    private static final int MAX_LOADED_JARS = 12;
+    private static final int MAX_CACHED_JVM_JARS = 32;
+    private static final long MAX_CACHED_JVM_BYTES = 256L * 1024 * 1024;
     private static final String CONVERSION_RUNTIME_ID = conversionRuntimeId();
     private static final String[] GITHUB_MIRRORS = {
         "https://gh-proxy.com/",
@@ -71,6 +76,36 @@ final class ExternalJarLoader {
         new File(cacheRoot, "raw").mkdirs();
         new File(cacheRoot, "raw-origin").mkdirs();
         new File(cacheRoot, "jvm").mkdirs();
+        pruneCachesOnStartup();
+    }
+
+    private void pruneCachesOnStartup() {
+        long staleBefore = System.currentTimeMillis() - TMP_STALE_MS;
+        for (String sub : new String[]{"raw", "raw-origin", "jvm"}) {
+            File dir = new File(cacheRoot, sub);
+            File[] files = dir.listFiles();
+            if (files == null) continue;
+            for (File f : files) {
+                if (f.isFile() && f.getName().endsWith(".tmp") && f.lastModified() < staleBefore) {
+                    f.delete();
+                }
+            }
+        }
+        File jvmDir = new File(cacheRoot, "jvm");
+        File[] jars = jvmDir.listFiles((d, name) -> name.endsWith(".jar"));
+        if (jars == null || jars.length == 0) return;
+        java.util.Arrays.sort(jars, java.util.Comparator.comparingLong(File::lastModified));
+        long totalBytes = 0;
+        for (File jar : jars) totalBytes += jar.length();
+        int remaining = jars.length;
+        for (File jar : jars) {
+            if (remaining <= MAX_CACHED_JVM_JARS && totalBytes <= MAX_CACHED_JVM_BYTES) break;
+            long len = jar.length();
+            if (jar.delete()) {
+                totalBytes -= len;
+                remaining--;
+            }
+        }
     }
 
     ReflectiveSpider createSpider(String jarSpec, String api) throws Exception {
@@ -87,12 +122,18 @@ final class ExternalJarLoader {
         ParsedSpec spec = parseSpec(rawSpec);
         String cacheKey = sha256Hex(spec.url + "|" + spec.algorithm + "|" + spec.digest);
         LoadedJar existing = loadedJars.get(cacheKey);
-        if (existing != null) return existing;
+        if (existing != null) {
+            existing.touch();
+            return existing;
+        }
 
         Object lock = jarLocks.computeIfAbsent(cacheKey, k -> new Object());
         synchronized (lock) {
             existing = loadedJars.get(cacheKey);
-            if (existing != null) return existing;
+            if (existing != null) {
+                existing.touch();
+                return existing;
+            }
 
             File rawFile = obtainRawJar(spec, cacheKey);
             validateArchive(rawFile);
@@ -115,7 +156,23 @@ final class ExternalJarLoader {
 
             LoadedJar loaded = new LoadedJar(loader, classNames);
             loadedJars.put(cacheKey, loaded);
+            evictLoadedJarsIfNeeded(cacheKey);
             return loaded;
+        }
+    }
+
+    private void evictLoadedJarsIfNeeded(String keepKey) {
+        if (loadedJars.size() <= MAX_LOADED_JARS) return;
+        List<Map.Entry<String, LoadedJar>> entries = new ArrayList<>();
+        for (Map.Entry<String, LoadedJar> entry : loadedJars.entrySet()) {
+            if (!entry.getKey().equals(keepKey)) entries.add(entry);
+        }
+        entries.sort(java.util.Comparator.comparingLong(e -> e.getValue().lastAccessNanos));
+        int toRemove = loadedJars.size() - MAX_LOADED_JARS;
+        for (int i = 0; i < entries.size() && i < toRemove; i++) {
+            String victimKey = entries.get(i).getKey();
+            loadedJars.remove(victimKey);
+            jarLocks.remove(victimKey);
         }
     }
 
@@ -161,21 +218,39 @@ final class ExternalJarLoader {
             }
             return local;
         }
-        File cached = new File(new File(cacheRoot, spec.digest.isEmpty() ? "raw-origin" : "raw"), cacheKey + ".jar");
-        if (cached.isFile() && cached.length() > 128) {
-            if (matchesChecksum(spec, cached)) {
+        boolean hasDigest = !spec.digest.isEmpty();
+        File cached = new File(new File(cacheRoot, hasDigest ? "raw" : "raw-origin"), cacheKey + ".jar");
+        File etagFile = hasDigest ? null : new File(cached.getParentFile(), cacheKey + ".etag");
+        boolean cachedUsable = cached.isFile() && cached.length() > 128;
+        if (cachedUsable) {
+            if (hasDigest) {
+                if (matchesChecksum(spec, cached)) {
+                    return cached;
+                }
+                cachedUsable = false;
+            } else if (System.currentTimeMillis() - cached.lastModified() < RAW_ORIGIN_TTL_MS) {
                 return cached;
             }
+        }
+        String cachedEtag = null;
+        if (cachedUsable && etagFile != null && etagFile.isFile()) {
+            try { cachedEtag = Files.readString(etagFile.toPath(), StandardCharsets.UTF_8).trim(); }
+            catch (IOException ignored) { cachedEtag = null; }
         }
         List<String> candidates = buildDownloadCandidates(spec);
         IOException lastError = null;
         for (String candidate : candidates) {
             try {
-                byte[] bytes = downloadBytes(candidate);
+                DownloadResult downloaded = downloadBytes(candidate, cachedUsable ? cachedEtag : null);
+                if (downloaded.notModified && cachedUsable) {
+                    cached.setLastModified(System.currentTimeMillis());
+                    return cached;
+                }
+                byte[] bytes = downloaded.bytes;
                 if (!isZipArchive(bytes)) {
                     throw new IOException("Downloaded spider is not a valid JAR/ZIP archive: " + candidate);
                 }
-                if (!spec.digest.isEmpty() && !spec.digest.equalsIgnoreCase(digestBytes(spec.algorithm, bytes)))
+                if (hasDigest && !spec.digest.equalsIgnoreCase(digestBytes(spec.algorithm, bytes)))
                     throw new IOException("Spider JAR checksum does not match the source configuration");
                 File tmp = new File(cached.getParentFile(), cached.getName() + "." + System.nanoTime() + ".tmp");
                 try {
@@ -184,10 +259,22 @@ final class ExternalJarLoader {
                 } finally {
                     Files.deleteIfExists(tmp.toPath());
                 }
+                if (etagFile != null) {
+                    try {
+                        if (downloaded.etag != null && !downloaded.etag.isEmpty()) {
+                            Files.writeString(etagFile.toPath(), downloaded.etag, StandardCharsets.UTF_8);
+                        } else {
+                            Files.deleteIfExists(etagFile.toPath());
+                        }
+                    } catch (IOException ignored) { }
+                }
                 return cached;
             } catch (IOException ex) {
                 lastError = ex;
             }
+        }
+        if (cachedUsable) {
+            return cached;
         }
         throw lastError != null ? lastError : new IOException("Failed to download spider jar: " + spec.url);
     }
@@ -207,7 +294,7 @@ final class ExternalJarLoader {
 
     private static boolean matchesChecksum(ParsedSpec spec, File file) throws IOException {
         if (file.length() > MAX_JAR_BYTES) return false;
-        return spec.digest.isEmpty() || spec.digest.equalsIgnoreCase(digestBytes(spec.algorithm, Files.readAllBytes(file.toPath())));
+        return spec.digest.isEmpty() || spec.digest.equalsIgnoreCase(digestFile(spec.algorithm, file));
     }
 
     private static void validateArchive(File file) throws IOException {
@@ -230,17 +317,25 @@ final class ExternalJarLoader {
         }
     }
 
-    private static byte[] downloadBytes(String url) throws IOException {
-        Request request = new Request.Builder()
+    private record DownloadResult(byte[] bytes, String etag, boolean notModified) { }
+
+    private static DownloadResult downloadBytes(String url, String ifNoneMatch) throws IOException {
+        Request.Builder builder = new Request.Builder()
             .url(url)
-            .header("User-Agent", "okhttp/4.12.0")
-            .build();
-        try (Response response = HTTP.newCall(request).execute()) {
+            .header("User-Agent", "okhttp/4.12.0");
+        if (ifNoneMatch != null && !ifNoneMatch.isEmpty()) {
+            builder.header("If-None-Match", ifNoneMatch);
+        }
+        try (Response response = HTTP.newCall(builder.build()).execute()) {
+            if (response.code() == 304) {
+                return new DownloadResult(null, ifNoneMatch, true);
+            }
             if (!response.isSuccessful() || response.body() == null) {
                 throw new IOException("HTTP " + response.code() + " downloading " + url);
             }
             long len = response.body().contentLength();
             if (len > MAX_JAR_BYTES) throw new IOException("Spider JAR exceeds 32 MB limit");
+            String etag = response.header("ETag");
             try (InputStream in = response.body().byteStream();
                  ByteArrayOutputStream out = new ByteArrayOutputStream()) {
                 byte[] buf = new byte[16384];
@@ -251,7 +346,7 @@ final class ExternalJarLoader {
                     if (total > MAX_JAR_BYTES) throw new IOException("Spider JAR exceeds 32 MB limit");
                     out.write(buf, 0, read);
                 }
-                return out.toByteArray();
+                return new DownloadResult(out.toByteArray(), etag, false);
             }
         }
     }
@@ -352,31 +447,6 @@ final class ExternalJarLoader {
         return converted;
     }
 
-    private static void copyDirectoryEntries(Path rootDir, ZipOutputStream dest, Set<String> written) throws IOException {
-        try (var stream = Files.walk(rootDir)) {
-            List<Path> files = stream.filter(Files::isRegularFile).toList();
-            byte[] buf = new byte[16384];
-            for (Path file : files) {
-                String entryName = rootDir.relativize(file).toString().replace('\\', '/');
-                if (!written.add(entryName)) continue;
-                dest.putNextEntry(new ZipEntry(entryName));
-                try (InputStream in = Files.newInputStream(file)) {
-                    int read;
-                    while ((read = in.read(buf)) != -1) dest.write(buf, 0, read);
-                }
-                dest.closeEntry();
-            }
-        }
-    }
-
-    private static void deleteDirectoryQuietly(Path dir) {
-        try (var stream = Files.walk(dir)) {
-            stream.sorted(java.util.Comparator.reverseOrder()).forEach(path -> {
-                try { Files.deleteIfExists(path); } catch (IOException ignored) { }
-            });
-        } catch (IOException ignored) { }
-    }
-
     private static void copyZipEntries(ZipFile source, ZipOutputStream dest, Set<String> written, boolean skipDexAndMetaSig) throws IOException {
         Enumeration<? extends ZipEntry> entries = source.entries();
         byte[] buf = new byte[16384];
@@ -414,16 +484,29 @@ final class ExternalJarLoader {
     }
 
     private static ParsedSpec parseSpec(String raw) {
-        String[] parts = (raw == null ? "" : raw.trim()).split(";", 4);
+        String[] parts = (raw == null ? "" : raw.trim()).split(";");
         String url = parts[0].trim();
         if (parts.length == 1) return new ParsedSpec(url, "", "");
-        String method = parts[1].trim().toLowerCase(Locale.ROOT);
-        String digest = parts.length > 2 ? parts[2].trim() : "";
-        if ("sha256".equals(method) && digest.matches("[0-9a-fA-F]{64}"))
-            return new ParsedSpec(url, "SHA-256", digest);
-        if ("md5".equals(method) && digest.matches("[0-9a-fA-F]{32}"))
-            return new ParsedSpec(url, "MD5", digest);
-        throw new IllegalArgumentException("Invalid external JAR checksum spec");
+        for (int i = 1; i < parts.length; i++) {
+            String segment = parts[i].trim().toLowerCase(Locale.ROOT);
+            if ("sha256".equals(segment)) {
+                String digest = i + 1 < parts.length ? parts[i + 1].trim() : "";
+                if (digest.matches("[0-9a-fA-F]{64}"))
+                    return new ParsedSpec(url, "SHA-256", digest);
+                throw new IllegalArgumentException("Invalid external JAR checksum spec");
+            }
+            if ("md5".equals(segment)) {
+                String digest = i + 1 < parts.length ? parts[i + 1].trim() : "";
+                if (digest.matches("[0-9a-fA-F]{32}"))
+                    return new ParsedSpec(url, "MD5", digest);
+                throw new IllegalArgumentException("Invalid external JAR checksum spec");
+            }
+        }
+        // Reject unknown bare checksum methods on the second segment when not key=value metadata.
+        if (parts.length >= 2 && !parts[1].contains("=") && !parts[1].isBlank()) {
+            throw new IllegalArgumentException("Invalid external JAR checksum spec");
+        }
+        return new ParsedSpec(url, "", "");
     }
 
     private static boolean isZipArchive(byte[] bytes) {
@@ -440,9 +523,19 @@ final class ExternalJarLoader {
     }
 
     private static String sha256File(File file) throws IOException {
+        return digestFile("SHA-256", file);
+    }
+
+    private static String digestFile(String algorithm, File file) throws IOException {
         try {
-            MessageDigest md = MessageDigest.getInstance("SHA-256");
-            md.update(Files.readAllBytes(file.toPath()));
+            MessageDigest md = MessageDigest.getInstance(algorithm);
+            try (InputStream in = Files.newInputStream(file.toPath())) {
+                byte[] buf = new byte[16384];
+                int read;
+                while ((read = in.read(buf)) != -1) {
+                    md.update(buf, 0, read);
+                }
+            }
             return HexFormat.of().formatHex(md.digest());
         } catch (IOException ex) {
             throw ex;
@@ -484,7 +577,21 @@ final class ExternalJarLoader {
 
     private record ParsedSpec(String url, String algorithm, String digest) { }
 
-    private record LoadedJar(SpiderClassLoader classLoader, Set<String> spiderClasses) {
+    private static final class LoadedJar {
+        final SpiderClassLoader classLoader;
+        final Set<String> spiderClasses;
+        volatile long lastAccessNanos;
+
+        LoadedJar(SpiderClassLoader classLoader, Set<String> spiderClasses) {
+            this.classLoader = classLoader;
+            this.spiderClasses = spiderClasses;
+            this.lastAccessNanos = System.nanoTime();
+        }
+
+        void touch() {
+            this.lastAccessNanos = System.nanoTime();
+        }
+
         Class<?> resolveSpiderClass(String api) throws ClassNotFoundException {
             String base = api.startsWith("csp_") ? api.substring(4) : api;
             List<String> candidates = new ArrayList<>();
@@ -651,6 +758,15 @@ final class ExternalJarLoader {
                 Object result = invoke("playerContent", new Class<?>[]{String.class, String.class, List.class}, flag, id, vipFlags);
                 return result == null ? "" : String.valueOf(result);
             });
+        }
+
+        void destroy() {
+            try {
+                withContextLoader(() -> {
+                    invokeIfPresent("destroy", new Class<?>[0]);
+                    return null;
+                });
+            } catch (Throwable ignored) { }
         }
 
         String liveContent(String url) throws Exception {

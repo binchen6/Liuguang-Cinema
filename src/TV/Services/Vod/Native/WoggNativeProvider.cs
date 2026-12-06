@@ -4,8 +4,9 @@ using System.Globalization;
 using System.Net;
 using System.Text.Json;
 using System.Text.RegularExpressions;
-using AngleSharp;
 using AngleSharp.Dom;
+using AngleSharp.Html.Dom;
+using AngleSharp.Html.Parser;
 using TV.Models;
 using TV.Services.Cloud;
 using TV.Services.Http;
@@ -20,20 +21,31 @@ public sealed partial class WoggNativeProvider : ICategoryFilterVodProvider, IDi
         new("class", "剧情", 3), new("area", "地区", 1), new("year", "时间", 11),
         new("letter", "字母", 5), new("by", "排序", 2)
     ];
+    private sealed class HostThrottle : IDisposable
+    {
+        public SemaphoreSlim Gate { get; } = new(1, 1);
+        public long LastSearchEnd;
+        public void Dispose() => Gate.Dispose();
+    }
+
+    private sealed record FetchedPage(IHtmlDocument Document, string Url);
+
+    private static readonly HtmlParser SharedHtmlParser = new();
     private readonly SourceHttpClient _http;
     private readonly CloudDriveService _cloud;
     private readonly ConcurrentDictionary<string, Uri> _workingOrigins = new(StringComparer.OrdinalIgnoreCase);
     private readonly ConcurrentDictionary<string, bool> _slashMacCmsStyle = new(StringComparer.OrdinalIgnoreCase);
     private readonly ConcurrentDictionary<string, DateTimeOffset> _forbiddenUntil = new(StringComparer.OrdinalIgnoreCase);
     private readonly SemaphoreSlim _requestGate = new(3, 3);
-    private readonly SemaphoreSlim _searchGate = new(1);
+    private readonly ConcurrentDictionary<string, HostThrottle> _searchGates = new(StringComparer.OrdinalIgnoreCase);
 
     public void Dispose()
     {
         _requestGate.Dispose();
-        _searchGate.Dispose();
+        foreach (var throttle in _searchGates.Values)
+            throttle.Dispose();
+        _searchGates.Clear();
     }
-    private long _lastSearchEnd;
     private static readonly TimeSpan SearchInterval = TimeSpan.FromMilliseconds(3100);
     private static readonly Uri LegacyOrigin = new("https://www.wogg.net/");
     private static readonly Uri[] PublicOrigins = [new("https://woggpan.888484.xyz/"), LegacyOrigin];
@@ -71,7 +83,8 @@ public sealed partial class WoggNativeProvider : ICategoryFilterVodProvider, IDi
 
     public async Task<CmsResponse> GetHomeAsync(SourceSite site, CancellationToken cancellationToken = default)
     {
-        var document = await OpenAsync(site, "/", cancellationToken).ConfigureAwait(false);
+        var page = await OpenAsync(site, "/", cancellationToken).ConfigureAwait(false);
+        using var document = page.Document;
         var categories = new List<VodCategory>();
         var seenCat = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
         var usesSlashStyle = false;
@@ -97,7 +110,7 @@ public sealed partial class WoggNativeProvider : ICategoryFilterVodProvider, IDi
         {
             Categories = categories, List = items,
             HomeCategoryName = Text(document.QuerySelector("#index-main .module-heading .module-title, .module-heading .module-title"))
-        }, site, document.Url);
+        }, site, page.Url);
     }
 
     public Task<CmsResponse> GetCategoryAsync(SourceSite site, string categoryId, int page, CancellationToken cancellationToken = default) =>
@@ -136,10 +149,18 @@ public sealed partial class WoggNativeProvider : ICategoryFilterVodProvider, IDi
                     if (filters.TryGetValue(field.Key, out var value)) parts[field.Slot] = Uri.EscapeDataString(value);
             path = $"/index.php/vodshow/{string.Join('-', parts)}.html";
         }
-        var document = await OpenAsync(site, path, cancellationToken).ConfigureAwait(false);
+        var fetched = await OpenAsync(site, path, cancellationToken).ConfigureAwait(false);
+        using var document = fetched.Document;
         var response = ReadPage(document, ParseCards(document.QuerySelectorAll(".module-item")), page);
         if (page == 1 && filters is not { Count: > 0 }) response.Filters = ReadCategoryFilters(document, categoryId);
-        return Prepare(response, site, document.Url);
+        return Prepare(response, site, fetched.Url);
+    }
+
+    private string GetSearchThrottleKey(SourceSite site)
+    {
+        if (_workingOrigins.TryGetValue(site.Key, out var working)) return working.IdnHost;
+        var configured = ConfiguredOrigins(site.Ext).FirstOrDefault();
+        return configured is not null ? configured.IdnHost : site.Key;
     }
 
     public async Task<CmsResponse> SearchAsync(SourceSite site, string keyword, int page, CancellationToken cancellationToken = default)
@@ -148,19 +169,22 @@ public sealed partial class WoggNativeProvider : ICategoryFilterVodProvider, IDi
         var path = slash
             ? FormattableString.Invariant($"/index.php/vod/search/page/{page}/wd/{Uri.EscapeDataString(keyword)}.html")
             : FormattableString.Invariant($"/index.php/vodsearch/----------{page}---.html?wd={Uri.EscapeDataString(keyword)}");
-        IDocument document;
-        await _searchGate.WaitAsync(cancellationToken).ConfigureAwait(false);
+        var throttle = _searchGates.GetOrAdd(GetSearchThrottleKey(site), static _ => new HostThrottle());
+        FetchedPage fetched;
+        await throttle.Gate.WaitAsync(cancellationToken).ConfigureAwait(false);
         try
         {
-            if (_lastSearchEnd != 0)
+            var lastEnd = Volatile.Read(ref throttle.LastSearchEnd);
+            if (lastEnd != 0)
             {
-                var wait = SearchInterval - Stopwatch.GetElapsedTime(_lastSearchEnd);
+                var wait = SearchInterval - Stopwatch.GetElapsedTime(lastEnd);
                 if (wait > TimeSpan.Zero) await Task.Delay(wait, cancellationToken).ConfigureAwait(false);
             }
-            try { document = await OpenAsync(site, path, cancellationToken).ConfigureAwait(false); }
-            finally { _lastSearchEnd = Stopwatch.GetTimestamp(); }
+            try { fetched = await OpenAsync(site, path, cancellationToken).ConfigureAwait(false); }
+            finally { Volatile.Write(ref throttle.LastSearchEnd, Stopwatch.GetTimestamp()); }
         }
-        finally { _searchGate.Release(); }
+        finally { throttle.Gate.Release(); }
+        using var document = fetched.Document;
         var items = new List<VodItem>();
         foreach (var card in document.QuerySelectorAll(".module-search-item"))
         {
@@ -170,7 +194,7 @@ public sealed partial class WoggNativeProvider : ICategoryFilterVodProvider, IDi
             var item = new VodItem
             {
                 Id = link.GetAttribute("href") ?? string.Empty, Name = name,
-                Picture = Image(card.QuerySelector(".module-item-pic img"), document.Url),
+                Picture = Image(card.QuerySelector(".module-item-pic img"), fetched.Url),
                 Remarks = Text(card.QuerySelector(".video-serial"))
             };
             FillInfo(item, card, fullPlot: false);
@@ -178,7 +202,7 @@ public sealed partial class WoggNativeProvider : ICategoryFilterVodProvider, IDi
         }
         if (items.Count == 0)
             items = ParseCards(document.QuerySelectorAll(".module-item"));
-        return Prepare(ReadPage(document, items, page), site, document.Url);
+        return Prepare(ReadPage(document, items, page), site, fetched.Url);
     }
 
     public async Task<VodItem> GetDetailAsync(SourceSite site, string id, CancellationToken cancellationToken = default)
@@ -188,8 +212,9 @@ public sealed partial class WoggNativeProvider : ICategoryFilterVodProvider, IDi
         if (!path.Contains("/voddetail/", StringComparison.OrdinalIgnoreCase) &&
             !path.Contains("/vod/detail/", StringComparison.OrdinalIgnoreCase))
             throw new ArgumentException("云盘站点详情地址无效。", nameof(id));
-        var document = await OpenAsync(site, path, cancellationToken).ConfigureAwait(false);
-        var url = document.Url;
+        var fetched = await OpenAsync(site, path, cancellationToken).ConfigureAwait(false);
+        using var document = fetched.Document;
+        var url = fetched.Url;
         var item = new VodItem
         {
             Id = id,
@@ -271,7 +296,7 @@ public sealed partial class WoggNativeProvider : ICategoryFilterVodProvider, IDi
         return item;
     }
 
-    private async Task<IDocument> OpenAsync(SourceSite site, string path, CancellationToken cancellationToken)
+    private async Task<FetchedPage> OpenAsync(SourceSite site, string path, CancellationToken cancellationToken)
     {
         HttpRequestException? accessError = null;
         Uri? challengeTarget = null;
@@ -302,9 +327,10 @@ public sealed partial class WoggNativeProvider : ICategoryFilterVodProvider, IDi
             {
                 try
                 {
-                    var (document, statusCode, isChallenge) = await ReadDocumentAsync(root, path, cancellationToken).ConfigureAwait(false);
+                    var (document, finalUrl, statusCode, isChallenge) = await ReadDocumentAsync(root, path, cancellationToken).ConfigureAwait(false);
                     if (statusCode == HttpStatusCode.Forbidden || isChallenge)
                     {
+                        document.Dispose();
                         var originKey = SiteSessionStore.NormalizeOrigin(root);
                         _forbiddenUntil[originKey] = DateTimeOffset.UtcNow.AddMinutes(10);
                         if (_http.Sessions is not null)
@@ -316,32 +342,43 @@ public sealed partial class WoggNativeProvider : ICategoryFilterVodProvider, IDi
                     }
                     if ((int)statusCode >= 500 && attempt + 1 < maxAttempts)
                     {
+                        document.Dispose();
                         await Task.Delay(500, cancellationToken).ConfigureAwait(false);
                         continue;
                     }
                     if ((int)statusCode >= 400)
                     {
+                        document.Dispose();
                         accessError ??= new HttpRequestException($"玩偶入口 {root.IdnHost} 返回 HTTP {(int)statusCode}。", null, statusCode);
                         Diagnostics.Log($"玩偶入口 {root.IdnHost}：{(int)statusCode}");
                         break;
                     }
                     if (search && ReadSearchDelay(document) is { } delay)
                     {
+                        document.Dispose();
                         await Task.Delay(delay, cancellationToken).ConfigureAwait(false);
-                        (document, statusCode, isChallenge) = await ReadDocumentAsync(root, path, cancellationToken).ConfigureAwait(false);
+                        (document, finalUrl, statusCode, isChallenge) = await ReadDocumentAsync(root, path, cancellationToken).ConfigureAwait(false);
                         if (statusCode == HttpStatusCode.Forbidden || isChallenge)
                         {
+                            document.Dispose();
                             challengeTarget ??= new Uri(root, "./" + path.TrimStart('/'));
                             accessError = new HttpRequestException($"玩偶入口 {root.IdnHost} 拒绝访问（HTTP {(int)statusCode}）。", null, HttpStatusCode.Forbidden);
                             break;
                         }
                         if (ReadSearchDelay(document) is not null)
+                        {
+                            document.Dispose();
                             throw new HttpRequestException("玩偶哥哥搜索间隔未结束，请稍后重试。", null, HttpStatusCode.TooManyRequests);
+                        }
                     }
-                    if (document.QuerySelector(selector) is null) break;
+                    if (document.QuerySelector(selector) is null)
+                    {
+                        document.Dispose();
+                        break;
+                    }
                     _forbiddenUntil.TryRemove(SiteSessionStore.NormalizeOrigin(root), out _);
                     _workingOrigins[site.Key] = root;
-                    return document;
+                    return new FetchedPage(document, finalUrl);
                 }
                 catch (HttpRequestException ex) when (ex.StatusCode != HttpStatusCode.TooManyRequests)
                 {
@@ -378,7 +415,7 @@ public sealed partial class WoggNativeProvider : ICategoryFilterVodProvider, IDi
         return true;
     }
 
-    private async Task<(IDocument Document, HttpStatusCode StatusCode, bool IsChallenge)> ReadDocumentAsync(Uri root, string path, CancellationToken token)
+    private async Task<(IHtmlDocument Document, string FinalUrl, HttpStatusCode StatusCode, bool IsChallenge)> ReadDocumentAsync(Uri root, string path, CancellationToken token)
     {
         await _requestGate.WaitAsync(token).ConfigureAwait(false);
         try
@@ -401,9 +438,8 @@ public sealed partial class WoggNativeProvider : ICategoryFilterVodProvider, IDi
                   html.Contains("challenge-platform", StringComparison.OrdinalIgnoreCase) ||
                   html.Contains("Attention Required", StringComparison.OrdinalIgnoreCase) ||
                   html.Contains("正在验证您的浏览器", StringComparison.Ordinal)));
-            var context = BrowsingContext.New(AngleSharp.Configuration.Default);
-            var document = await context.OpenAsync(request => request.Content(html).Address(exchange.Payload.FinalUri.AbsoluteUri), deadline.Token).ConfigureAwait(false);
-            return (document, exchange.StatusCode, isChallenge);
+            var document = await SharedHtmlParser.ParseDocumentAsync(html, deadline.Token).ConfigureAwait(false);
+            return (document, exchange.Payload.FinalUri.AbsoluteUri, exchange.StatusCode, isChallenge);
         }
         finally
         {

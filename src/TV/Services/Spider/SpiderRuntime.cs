@@ -73,10 +73,19 @@ public sealed class SpiderRuntime : IDisposable
             if (reportsPreparation) request["reportPreparation"] = true;
             var json = JsonSerializer.Serialize(request, JsonUtil.Options);
             await _writeLock.WaitAsync(timeout.Token).ConfigureAwait(false);
+            var writeStarted = false;
+            var writeCompleted = false;
             try
             {
+                writeStarted = true;
                 await process.StandardInput.WriteLineAsync(json.AsMemory(), timeout.Token).ConfigureAwait(false);
                 await process.StandardInput.FlushAsync(timeout.Token).ConfigureAwait(false);
+                writeCompleted = true;
+            }
+            catch when (writeStarted && !writeCompleted)
+            {
+                Restart(process);
+                throw;
             }
             finally { _writeLock.Release(); }
             if (reportsPreparation)
@@ -201,12 +210,20 @@ public sealed class SpiderRuntime : IDisposable
         var spiderDataDir = Path.Combine(AppPaths.Root, "spider");
         Directory.CreateDirectory(spiderDataDir);
         start.Environment["TV_SPIDER_DATA_DIR"] = spiderDataDir;
-        foreach (var argument in new[] { "-Xms16m", "-Xmx384m", "-XX:MaxMetaspaceSize=160m", "-XX:+UseSerialGC", "-XX:TieredStopAtLevel=1", "-Dfile.encoding=UTF-8", "-jar", Path.GetFileName(jar) }) start.ArgumentList.Add(argument);
+        foreach (var argument in new[] { "-Xms16m", "-Xmx512m", "-XX:MaxMetaspaceSize=256m", "-XX:+UseG1GC", "-XX:MaxGCPauseMillis=100", "-Dfile.encoding=UTF-8", "-jar", Path.GetFileName(jar) }) start.ArgumentList.Add(argument);
         var process = Process.Start(start) ?? throw new InvalidOperationException("无法启动爬虫运行时。");
+        var stderrLogged = 0;
         process.ErrorDataReceived += (_, args) =>
         {
-            if (args.Data is { Length: > 0 } error && error.StartsWith("Error", StringComparison.Ordinal))
-                Diagnostics.Log("Spider Java startup: " + error);
+            if (args.Data is not { Length: > 0 } error) return;
+            if ((error.StartsWith("Error", StringComparison.Ordinal) ||
+                 error.Contains("OutOfMemoryError", StringComparison.Ordinal) ||
+                 error.Contains("Exception", StringComparison.Ordinal) ||
+                 error.StartsWith("[Bridge]", StringComparison.Ordinal)) &&
+                Interlocked.Increment(ref stderrLogged) <= 100)
+            {
+                Diagnostics.Log("Spider Java stderr: " + (error.Length > 240 ? error[..240] : error));
+            }
         };
         process.BeginErrorReadLine();
         _process = process;

@@ -10,6 +10,7 @@ using Jint;
 using Jint.Native;
 using Jint.Native.Object;
 using TV.Models;
+using TV.Services.Configuration;
 using TV.Services.Http;
 using TV.Services.Persistence;
 using TV.Services.Vod;
@@ -91,7 +92,7 @@ public sealed partial class JsSpiderClient
         var (scriptUrl, source) = await LoadScriptAsync(site, cancellationToken).ConfigureAwait(false);
         if (LooksLikeDrpyRule(source))
         {
-            var rule = ParseDrpyRule(source, site);
+            var rule = ParseDrpyRule(source, site, cancellationToken);
             return await ExecuteDrpyHomeAsync(site, rule, cancellationToken).ConfigureAwait(false);
         }
         var raw = await InvokeCatVodJsAsync(site, scriptUrl, source, "home", [true], cancellationToken).ConfigureAwait(false);
@@ -127,7 +128,7 @@ public sealed partial class JsSpiderClient
         var (scriptUrl, source) = await LoadScriptAsync(site, cancellationToken).ConfigureAwait(false);
         if (LooksLikeDrpyRule(source))
         {
-            var rule = ParseDrpyRule(source, site);
+            var rule = ParseDrpyRule(source, site, cancellationToken);
             return await ExecuteDrpyCategoryAsync(site, rule, categoryId, Math.Max(1, page), cancellationToken).ConfigureAwait(false);
         }
         var filterObj = filters is null ? new Dictionary<string, string>() : new Dictionary<string, string>(filters);
@@ -141,7 +142,7 @@ public sealed partial class JsSpiderClient
         var (scriptUrl, source) = await LoadScriptAsync(site, cancellationToken).ConfigureAwait(false);
         if (LooksLikeDrpyRule(source))
         {
-            var rule = ParseDrpyRule(source, site);
+            var rule = ParseDrpyRule(source, site, cancellationToken);
             return await ExecuteDrpySearchAsync(site, rule, keyword, Math.Max(1, page), cancellationToken).ConfigureAwait(false);
         }
         var raw = await InvokeCatVodJsAsync(site, scriptUrl, source, "search",
@@ -154,7 +155,7 @@ public sealed partial class JsSpiderClient
         var (scriptUrl, source) = await LoadScriptAsync(site, cancellationToken).ConfigureAwait(false);
         if (LooksLikeDrpyRule(source))
         {
-            var rule = ParseDrpyRule(source, site);
+            var rule = ParseDrpyRule(source, site, cancellationToken);
             return await ExecuteDrpyDetailAsync(site, rule, id, cancellationToken).ConfigureAwait(false);
         }
         var raw = await InvokeCatVodJsAsync(site, scriptUrl, source, "detail", [id], cancellationToken).ConfigureAwait(false);
@@ -167,7 +168,7 @@ public sealed partial class JsSpiderClient
         var (scriptUrl, source) = await LoadScriptAsync(site, cancellationToken).ConfigureAwait(false);
         if (LooksLikeDrpyRule(source))
         {
-            var rule = ParseDrpyRule(source, site);
+            var rule = ParseDrpyRule(source, site, cancellationToken);
             return await ExecuteDrpyPlayAsync(site, rule, flag, id, cancellationToken).ConfigureAwait(false);
         }
         var raw = await InvokeCatVodJsAsync(site, scriptUrl, source, "play", [flag, id, Array.Empty<string>()], cancellationToken).ConfigureAwait(false);
@@ -199,8 +200,12 @@ public sealed partial class JsSpiderClient
         string text;
         if (target.StartsWith("file://", StringComparison.OrdinalIgnoreCase))
         {
-            var localPath = new Uri(target).LocalPath;
-            text = await File.ReadAllTextAsync(localPath, token).ConfigureAwait(false);
+            if (Uri.TryCreate(site.RepositoryUrl, UriKind.Absolute, out var repoUri) && !repoUri.IsFile)
+                throw new InvalidDataException("远程片源仓库不允许读取本地 file:// 脚本。");
+            if (!Uri.TryCreate(target, UriKind.Absolute, out var localUri) || !LocalRepositoryStorage.IsManagedFile(localUri))
+                throw new InvalidDataException("本地 JS 脚本不在已导入的仓库目录内。");
+            var bytes = await LocalRepositoryStorage.ReadAsync(localUri, 4 * 1024 * 1024, token).ConfigureAwait(false);
+            text = SourceHttpClient.DecodeText(bytes);
         }
         else if (target.StartsWith("assets://", StringComparison.OrdinalIgnoreCase) ||
                  target.StartsWith("clan://", StringComparison.OrdinalIgnoreCase))
@@ -272,7 +277,7 @@ public sealed partial class JsSpiderClient
 
     #region drpy2 Rule Interpreter
 
-    private DrpyRule ParseDrpyRule(string source, SourceSite site)
+    private DrpyRule ParseDrpyRule(string source, SourceSite site, CancellationToken token)
     {
         string json;
         var trimmed = source.TrimStart('\uFEFF').Trim();
@@ -282,7 +287,7 @@ public sealed partial class JsSpiderClient
         }
         else
         {
-            using var engine = CreateSandboxedEngine(site, CancellationToken.None);
+            using var engine = CreateSandboxedEngine(site, token);
             engine.Execute(StripJsImports(trimmed));
             var ruleVal = engine.Evaluate("typeof rule !== 'undefined' ? JSON.stringify(rule) : ''");
             json = ruleVal.IsString() ? ruleVal.AsString() : string.Empty;
@@ -967,35 +972,35 @@ public sealed partial class JsSpiderClient
     public Task<CmsResponse> ExecuteInlineHomeAsync(SourceSite site, string scriptSource, CancellationToken token = default)
     {
         if (LooksLikeDrpyRule(scriptSource))
-            return ExecuteDrpyHomeAsync(site, ParseDrpyRule(scriptSource, site), token);
+            return ExecuteDrpyHomeAsync(site, ParseDrpyRule(scriptSource, site, token), token);
         return InvokeInlineCatVodHomeAsync(site, scriptSource, token);
     }
 
     public Task<CmsResponse> ExecuteInlineCategoryAsync(SourceSite site, string scriptSource, string categoryId, int page, IReadOnlyDictionary<string, string>? filters, CancellationToken token = default)
     {
         if (LooksLikeDrpyRule(scriptSource))
-            return ExecuteDrpyCategoryAsync(site, ParseDrpyRule(scriptSource, site), categoryId, Math.Max(1, page), token);
+            return ExecuteDrpyCategoryAsync(site, ParseDrpyRule(scriptSource, site, token), categoryId, Math.Max(1, page), token);
         return InvokeInlineCatVodCategoryAsync(site, scriptSource, categoryId, page, filters, token);
     }
 
     public Task<CmsResponse> ExecuteInlineSearchAsync(SourceSite site, string scriptSource, string keyword, int page, CancellationToken token = default)
     {
         if (LooksLikeDrpyRule(scriptSource))
-            return ExecuteDrpySearchAsync(site, ParseDrpyRule(scriptSource, site), keyword, Math.Max(1, page), token);
+            return ExecuteDrpySearchAsync(site, ParseDrpyRule(scriptSource, site, token), keyword, Math.Max(1, page), token);
         return InvokeInlineCatVodSearchAsync(site, scriptSource, keyword, page, token);
     }
 
     public Task<VodItem> ExecuteInlineDetailAsync(SourceSite site, string scriptSource, string id, CancellationToken token = default)
     {
         if (LooksLikeDrpyRule(scriptSource))
-            return ExecuteDrpyDetailAsync(site, ParseDrpyRule(scriptSource, site), id, token);
+            return ExecuteDrpyDetailAsync(site, ParseDrpyRule(scriptSource, site, token), id, token);
         return InvokeInlineCatVodDetailAsync(site, scriptSource, id, token);
     }
 
     public Task<SpiderPlayResult> ExecuteInlinePlayAsync(SourceSite site, string scriptSource, string flag, string id, CancellationToken token = default)
     {
         if (LooksLikeDrpyRule(scriptSource))
-            return ExecuteDrpyPlayAsync(site, ParseDrpyRule(scriptSource, site), flag, id, token);
+            return ExecuteDrpyPlayAsync(site, ParseDrpyRule(scriptSource, site, token), flag, id, token);
         return InvokeInlineCatVodPlayAsync(site, scriptSource, flag, id, token);
     }
 
@@ -1194,7 +1199,7 @@ public sealed partial class JsSpiderClient
             aes.Key = NormalizeAesBytes(keyStr, 16);
             aes.Mode = mode.Equals("ECB", StringComparison.OrdinalIgnoreCase) ? CipherMode.ECB : CipherMode.CBC;
             aes.Padding = pad.Equals("ZeroPadding", StringComparison.OrdinalIgnoreCase) ? PaddingMode.Zeros : PaddingMode.PKCS7;
-            if (aes.Mode == CipherMode.CBC) aes.IV = NormalizeAesBytes(ivStr, 16);
+            if (aes.Mode == CipherMode.CBC) aes.IV = NormalizeAesIv(ivStr);
             var bytes = Encoding.UTF8.GetBytes(plain ?? string.Empty);
             var cipher = aes.CreateEncryptor().TransformFinalBlock(bytes, 0, bytes.Length);
             return Convert.ToBase64String(cipher);
@@ -1205,7 +1210,7 @@ public sealed partial class JsSpiderClient
             aes.Key = NormalizeAesBytes(keyStr, 16);
             aes.Mode = mode.Equals("ECB", StringComparison.OrdinalIgnoreCase) ? CipherMode.ECB : CipherMode.CBC;
             aes.Padding = pad.Equals("ZeroPadding", StringComparison.OrdinalIgnoreCase) ? PaddingMode.Zeros : PaddingMode.PKCS7;
-            if (aes.Mode == CipherMode.CBC) aes.IV = NormalizeAesBytes(ivStr, 16);
+            if (aes.Mode == CipherMode.CBC) aes.IV = NormalizeAesIv(ivStr);
             var raw = DecodeCipherBytes(cipherText ?? string.Empty);
             var plain = aes.CreateDecryptor().TransformFinalBlock(raw, 0, raw.Length);
             return Encoding.UTF8.GetString(plain).TrimEnd('\0');
@@ -1270,6 +1275,15 @@ public sealed partial class JsSpiderClient
         var padded = new byte[Math.Max(defaultLength, targetLen)];
         Array.Copy(raw, padded, Math.Min(raw.Length, padded.Length));
         return padded;
+    }
+
+    private static byte[] NormalizeAesIv(string value)
+    {
+        var raw = Encoding.UTF8.GetBytes(value ?? string.Empty);
+        if (raw.Length == 16) return raw;
+        var iv = new byte[16];
+        Array.Copy(raw, iv, Math.Min(raw.Length, 16));
+        return iv;
     }
 
     private static byte[] DecodeCipherBytes(string input)

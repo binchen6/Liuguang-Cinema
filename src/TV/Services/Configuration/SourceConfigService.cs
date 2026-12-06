@@ -176,9 +176,44 @@ public sealed partial class SourceConfigService : IDisposable
         }, null, cancellationToken);
     }
 
-    public Task RemoveImportAsync(string url, CancellationToken cancellationToken = default) =>
-        UpdateImportsAsync(imports => imports.RemoveAll(item =>
-            string.Equals(item.Url, url, StringComparison.OrdinalIgnoreCase)), null, cancellationToken);
+    public async Task RemoveImportAsync(string url, CancellationToken cancellationToken = default)
+    {
+        List<ImportedRepository> remaining = [];
+        await UpdateImportsAsync(imports =>
+        {
+            imports.RemoveAll(item => string.Equals(item.Url, url, StringComparison.OrdinalIgnoreCase));
+            remaining = imports.ToList();
+        }, null, cancellationToken).ConfigureAwait(false);
+        CleanupRemovedLocalRepository(url, remaining);
+    }
+
+    private static void CleanupRemovedLocalRepository(string removedUrl, IReadOnlyList<ImportedRepository> remaining)
+    {
+        try
+        {
+            if (!Uri.TryCreate(removedUrl, UriKind.Absolute, out var uri) || !LocalRepositoryStorage.IsManagedFile(uri))
+                return;
+            var localRoot = Path.TrimEndingDirectorySeparator(Path.GetFullPath(AppPaths.LocalRepositories)) + Path.DirectorySeparatorChar;
+            var fullPath = Path.GetFullPath(uri.LocalPath);
+            if (!fullPath.StartsWith(localRoot, StringComparison.OrdinalIgnoreCase)) return;
+            var rel = fullPath[localRoot.Length..];
+            var sepIdx = rel.IndexOfAny([Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar]);
+            var repoFolderName = sepIdx > 0 ? rel[..sepIdx] : rel;
+            if (string.IsNullOrWhiteSpace(repoFolderName)) return;
+            var repoFolder = Path.Combine(AppPaths.LocalRepositories, repoFolderName);
+            var folderPrefix = Path.TrimEndingDirectorySeparator(Path.GetFullPath(repoFolder)) + Path.DirectorySeparatorChar;
+            var stillReferenced = remaining.Any(entry =>
+                Uri.TryCreate(entry.Url, UriKind.Absolute, out var otherUri) &&
+                otherUri.IsFile &&
+                Path.GetFullPath(otherUri.LocalPath).StartsWith(folderPrefix, StringComparison.OrdinalIgnoreCase));
+            if (!stillReferenced && Directory.Exists(repoFolder))
+                Directory.Delete(repoFolder, recursive: true);
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+        {
+            Diagnostics.Log($"清理已移除本地仓库目录失败: {ex.GetType().Name}");
+        }
+    }
 
     /// <summary>为导入仓库设置或清除备用地址；主地址刷新失败时自动回退到备用地址并在 LastRefreshNotice 中提示。</summary>
     public Task SetBackupUrlAsync(string url, string? backupUrl, CancellationToken cancellationToken = default)
@@ -453,11 +488,17 @@ public sealed partial class SourceConfigService : IDisposable
             await _loadLock.WaitAsync(token).ConfigureAwait(false);
             try
             {
-                var index = _imports!.IndexOf(snapshot);
+                var index = _imports!.FindIndex(entry => string.Equals(entry.Url, snapshot.Url, StringComparison.OrdinalIgnoreCase));
                 if (index < 0) return;
+                var latest = _imports[index];
                 var updated = _imports.ToList();
-                updated[index] = snapshot with { Document = document, AdapterIdentity = string.IsNullOrWhiteSpace(snapshot.AdapterIdentity)
-                    ? Packs.RepoPackService.ComputeRepositoryFingerprint(snapshot.Document) : snapshot.AdapterIdentity };
+                updated[index] = latest with
+                {
+                    Document = document,
+                    AdapterIdentity = string.IsNullOrWhiteSpace(latest.AdapterIdentity)
+                        ? Packs.RepoPackService.ComputeRepositoryFingerprint(latest.Document)
+                        : latest.AdapterIdentity
+                };
                 await _database.SetSettingsAsync([(SettingImports, JsonSerializer.Serialize(updated, JsonUtil.Options)),
                     ("source.lastRefresh", DateTimeOffset.Now.ToString("O"))], token).ConfigureAwait(false);
                 _imports = updated;

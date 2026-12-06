@@ -55,7 +55,10 @@ public sealed class CmsClient
             if (text.StartsWith('<')) return ParseXml(text);
             if (text.StartsWith("callback(", StringComparison.OrdinalIgnoreCase) || text.StartsWith("jsonp(", StringComparison.OrdinalIgnoreCase))
             {
-                text = text[(text.IndexOf('(') + 1)..text.LastIndexOf(')')];
+                var open = text.IndexOf('(');
+                var close = text.LastIndexOf(')');
+                if (open < 0 || close <= open) throw new InvalidDataException("站点返回了不完整的 JSONP 响应。");
+                text = text[(open + 1)..close].Trim();
             }
             if (!text.StartsWith('{')) throw new InvalidDataException("站点返回了非 JSON/XML 内容。");
             return JsonSerializer.Deserialize<CmsResponse>(text, JsonUtil.Options) ?? new CmsResponse();
@@ -130,7 +133,11 @@ public sealed class CmsClient
         if (value.StartsWith("//", StringComparison.Ordinal)) return "https:" + value;
         if (Uri.TryCreate(value, UriKind.Absolute, out var absolute))
             return absolute.Scheme is "http" or "https" && absolute.UserInfo.Length == 0 ? absolute.AbsoluteUri : string.Empty;
-        return new Uri(new Uri(baseUrl), value).ToString();
+        return Uri.TryCreate(baseUrl, UriKind.Absolute, out var baseUri) &&
+               Uri.TryCreate(baseUri, value, out var resolved) &&
+               resolved.Scheme is "http" or "https" && resolved.UserInfo.Length == 0
+            ? resolved.AbsoluteUri
+            : string.Empty;
     }
 
     private static void EnsureSupported(SourceSite site)

@@ -83,7 +83,8 @@ public sealed class AndroidAppVodProvider(SourceHttpClient http) : INativePlayba
         if (_addresses.TryGetValue(profile.Address, out var cached) && cached.Expires > DateTimeOffset.UtcNow) return cached.Address;
         var response = await http.GetBytesAsync(profile.Address, maxBytes: 64 * 1024, cancellationToken: token).ConfigureAwait(false);
         var raw = SourceHttpClient.DecodeText(response.Content).Trim().Trim('\uFEFF');
-        string candidate = raw.Split(['\r', '\n', '|'], StringSplitOptions.RemoveEmptyEntries)[0].Trim();
+        var segments = raw.Split(['\r', '\n', '|'], StringSplitOptions.RemoveEmptyEntries);
+        string candidate = segments.Length > 0 ? segments[0].Trim() : string.Empty;
         if (raw.StartsWith('{'))
         {
             using var doc = JsonDocument.Parse(raw);
@@ -131,7 +132,7 @@ public sealed class AndroidAppVodProvider(SourceHttpClient http) : INativePlayba
 
     public async Task<CmsResponse> GetHomeAsync(SourceSite site, CancellationToken cancellationToken = default)
     {
-        TryProfile(site, out var profile);
+        if (!TryProfile(site, out var profile)) throw new InvalidDataException("缺少 App 协议参数。");
         var root = await RequestAsync(site, profile.Init.Length > 0 ? profile.Init : profile.Qi ? "initV120" : "initV119", new { }, cancellationToken).ConfigureAwait(false);
         var categories = Array(root, "type_list").Select(c => new VodCategory
         { Id = NativeSiteToolkit.ReadJsonStringAny(c, "type_id", "id"), Name = NativeSiteToolkit.ReadJsonStringAny(c, "type_name", "name") }).Where(c => c.Id.Length > 0).ToList();

@@ -5,21 +5,32 @@ import com.github.catvod.spider.Init;
 import com.google.gson.JsonElement;
 import com.google.gson.JsonObject;
 import com.google.gson.JsonParser;
+import com.google.gson.Strictness;
+import com.google.gson.stream.JsonReader;
+import com.google.gson.stream.JsonToken;
+import com.google.gson.stream.JsonWriter;
 
 import java.io.BufferedReader;
 import java.io.FileDescriptor;
 import java.io.FileOutputStream;
+import java.io.IOException;
 import java.io.InputStreamReader;
 import java.io.PrintStream;
 import java.io.PrintWriter;
+import java.io.StringReader;
+import java.io.StringWriter;
+import java.io.UncheckedIOException;
 import java.net.URLDecoder;
 import java.nio.charset.StandardCharsets;
 import java.util.ArrayList;
+import java.util.Comparator;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Locale;
 import java.util.Map;
 import java.util.Objects;
+import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.CompletionException;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
@@ -27,8 +38,26 @@ import java.util.concurrent.TimeUnit;
 
 public final class Bridge {
     private record SpiderKey(String site, String api, String jar) { }
-    private static final Map<SpiderKey, Object> SPIDERS = new ConcurrentHashMap<>();
-    private static final Map<Object, String> EXTENSIONS = new ConcurrentHashMap<>();
+
+    private static final class SpiderEntry {
+        final Object spider;
+        final Object initLock = new Object();
+        volatile boolean initialized;
+        volatile String initializedExt;
+        volatile long lastAccessNanos;
+
+        SpiderEntry(Object spider) {
+            this.spider = spider;
+            this.lastAccessNanos = System.nanoTime();
+        }
+
+        void touch() {
+            this.lastAccessNanos = System.nanoTime();
+        }
+    }
+
+    private static final int MAX_SPIDERS = 64;
+    private static final ConcurrentHashMap<SpiderKey, CompletableFuture<SpiderEntry>> SPIDERS = new ConcurrentHashMap<>();
 
     public static void main(String[] args) throws Exception {
         PrintWriter ipc = new PrintWriter(new FileOutputStream(FileDescriptor.out), true, StandardCharsets.UTF_8);
@@ -75,16 +104,17 @@ public final class Bridge {
             String site = text(request, "key");
             boolean externalBlocked = request.has("externalBlocked") && request.get("externalBlocked").getAsBoolean();
             SpiderKey spiderKey = new SpiderKey(site, api, jar);
-            Object spider = SPIDERS.computeIfAbsent(spiderKey, key -> create(jarLoader, api, ext, jar, externalBlocked));
+            SpiderEntry entry = getOrCreateSpider(spiderKey, jarLoader, api, ext, jar, externalBlocked);
             String raw;
             try {
-                raw = invokeSpider(app, spider, ext, request, ipc);
+                raw = invokeSpider(app, entry, ext, request, ipc);
             } catch (Throwable ex) {
-                if (spider instanceof ExternalJarLoader.ReflectiveSpider && isNativeLibraryFailure(ex)) {
+                if (entry.spider instanceof ExternalJarLoader.ReflectiveSpider && isNativeLibraryFailure(ex)) {
                     Spider builtinFallback = tryCreateBuiltin(api, ext);
                     if (builtinFallback != null) {
-                        SPIDERS.put(spiderKey, builtinFallback);
-                        raw = invokeSpider(app, builtinFallback, ext, request, ipc);
+                        SpiderEntry fallbackEntry = new SpiderEntry(builtinFallback);
+                        SPIDERS.put(spiderKey, CompletableFuture.completedFuture(fallbackEntry));
+                        raw = invokeSpider(app, fallbackEntry, ext, request, ipc);
                     } else {
                         throw new NativeLibraryRequired(ex);
                     }
@@ -92,13 +122,9 @@ public final class Bridge {
                     throw ex;
                 }
             }
-            JsonObject response = new JsonObject();
-            response.addProperty("requestId", requestId);
-            response.addProperty("success", true);
-            try { response.add("data", raw == null ? null : JsonParser.parseString(raw)); }
-            catch (Exception ignored) { response.addProperty("data", raw); }
+            String serialized = formatSuccessResponse(requestId, raw);
             synchronized (ipc) {
-                ipc.println(response);
+                ipc.println(serialized);
                 ipc.flush();
             }
         } catch (Throwable error) {
@@ -107,26 +133,153 @@ public final class Bridge {
         }
     }
 
-    private static String invokeSpider(DesktopApplication app, Object spider, String ext, JsonObject request, PrintWriter ipc) throws Exception {
-        synchronized (spider) {
-            if (!Objects.equals(EXTENSIONS.get(spider), ext)) {
-                if (spider instanceof ExternalJarLoader.ReflectiveSpider external) {
-                    external.init(app, ext);
-                } else if (spider instanceof Spider builtin) {
-                    builtin.init(app, ext);
+    private static SpiderEntry getOrCreateSpider(
+            SpiderKey spiderKey,
+            ExternalJarLoader jarLoader,
+            String api,
+            String ext,
+            String jar,
+            boolean externalBlocked) {
+        CompletableFuture<SpiderEntry> existing = SPIDERS.get(spiderKey);
+        if (existing == null) {
+            CompletableFuture<SpiderEntry> pending = new CompletableFuture<>();
+            existing = SPIDERS.putIfAbsent(spiderKey, pending);
+            if (existing == null) {
+                try {
+                    Object created = create(jarLoader, api, ext, jar, externalBlocked);
+                    SpiderEntry entry = new SpiderEntry(created);
+                    pending.complete(entry);
+                    evictSpidersIfNeeded(spiderKey);
+                    return entry;
+                } catch (Throwable error) {
+                    SPIDERS.remove(spiderKey, pending);
+                    pending.completeExceptionally(error);
+                    rethrowUnchecked(error);
                 }
-                EXTENSIONS.put(spider, ext);
             }
-            if(request.has("reportPreparation")&&request.get("reportPreparation").getAsBoolean()) {
-                var prepared=new JsonObject();prepared.addProperty("requestId",text(request,"requestId"));prepared.addProperty("event","prepared");
-                synchronized(ipc){ipc.println(prepared);ipc.flush();}
-            }
-            String action = request.get("action").getAsString();
-            if (spider instanceof ExternalJarLoader.ReflectiveSpider external) {
-                return dispatchExternal(external, action, request);
-            }
-            return dispatchBuiltin((Spider) spider, action, request);
         }
+        try {
+            SpiderEntry entry = existing.join();
+            entry.touch();
+            return entry;
+        } catch (CompletionException ce) {
+            rethrowUnchecked(ce.getCause() != null ? ce.getCause() : ce);
+            throw ce;
+        }
+    }
+
+    private static void evictSpidersIfNeeded(SpiderKey keepKey) {
+        if (SPIDERS.size() <= MAX_SPIDERS) return;
+        List<Map.Entry<SpiderKey, SpiderEntry>> candidates = new ArrayList<>();
+        for (Map.Entry<SpiderKey, CompletableFuture<SpiderEntry>> item : SPIDERS.entrySet()) {
+            if (item.getKey().equals(keepKey)) continue;
+            CompletableFuture<SpiderEntry> future = item.getValue();
+            if (future.isDone() && !future.isCompletedExceptionally()) {
+                SpiderEntry entry = future.getNow(null);
+                if (entry != null) candidates.add(Map.entry(item.getKey(), entry));
+            }
+        }
+        candidates.sort(Comparator.comparingLong(e -> e.getValue().lastAccessNanos));
+        int toRemove = SPIDERS.size() - MAX_SPIDERS;
+        for (int i = 0; i < candidates.size() && i < toRemove; i++) {
+            Map.Entry<SpiderKey, SpiderEntry> victim = candidates.get(i);
+            CompletableFuture<SpiderEntry> removed = SPIDERS.remove(victim.getKey());
+            if (removed != null && removed.isDone() && !removed.isCompletedExceptionally()) {
+                SpiderEntry entry = removed.getNow(null);
+                if (entry != null) destroyQuietly(entry.spider);
+            }
+        }
+    }
+
+    private static void destroyQuietly(Object spider) {
+        try {
+            if (spider instanceof ExternalJarLoader.ReflectiveSpider external) {
+                external.destroy();
+            } else if (spider instanceof Spider builtin) {
+                builtin.destroy();
+            }
+        } catch (Throwable ignored) { }
+    }
+
+    @SuppressWarnings("unchecked")
+    private static <T extends Throwable> void rethrowUnchecked(Throwable error) throws T {
+        throw (T) error;
+    }
+
+    private static String formatSuccessResponse(String requestId, String raw) {
+        if (raw == null) {
+            JsonObject response = new JsonObject();
+            response.addProperty("requestId", requestId);
+            response.addProperty("success", true);
+            response.add("data", null);
+            return response.toString();
+        }
+        String trimmed = raw.trim();
+        if (isCompactValidJson(trimmed)) {
+            int capacity = 48 + (requestId != null ? requestId.length() : 0) + trimmed.length();
+            StringWriter sw = new StringWriter(capacity);
+            try (JsonWriter writer = new JsonWriter(sw)) {
+                writer.beginObject();
+                writer.name("requestId").value(requestId);
+                writer.name("success").value(true);
+                writer.name("data").jsonValue(trimmed);
+                writer.endObject();
+            } catch (IOException never) {
+                throw new UncheckedIOException(never);
+            }
+            return sw.toString();
+        }
+        JsonObject response = new JsonObject();
+        response.addProperty("requestId", requestId);
+        response.addProperty("success", true);
+        try { response.add("data", JsonParser.parseString(raw)); }
+        catch (Exception ignored) { response.addProperty("data", raw); }
+        return response.toString();
+    }
+
+    private static boolean isCompactValidJson(String trimmed) {
+        if (trimmed.isEmpty()) return false;
+        char first = trimmed.charAt(0);
+        if (first != '{' && first != '[') return false;
+        if (trimmed.indexOf('\n') >= 0 || trimmed.indexOf('\r') >= 0) return false;
+        try (JsonReader reader = new JsonReader(new StringReader(trimmed))) {
+            reader.setStrictness(Strictness.STRICT);
+            reader.skipValue();
+            return reader.peek() == JsonToken.END_DOCUMENT;
+        } catch (Exception ignored) {
+            return false;
+        }
+    }
+
+    private static String invokeSpider(DesktopApplication app, SpiderEntry entry, String ext, JsonObject request, PrintWriter ipc) throws Exception {
+        Object spider = entry.spider;
+        if (!entry.initialized || !Objects.equals(entry.initializedExt, ext)) {
+            synchronized (entry.initLock) {
+                if (!entry.initialized || !Objects.equals(entry.initializedExt, ext)) {
+                    if (spider instanceof ExternalJarLoader.ReflectiveSpider external) {
+                        external.init(app, ext);
+                    } else if (spider instanceof Spider builtin) {
+                        builtin.init(app, ext);
+                    }
+                    entry.initializedExt = ext;
+                    entry.initialized = true;
+                }
+            }
+        }
+        if (request.has("reportPreparation") && request.get("reportPreparation").getAsBoolean()) {
+            var prepared = new JsonObject();
+            prepared.addProperty("requestId", text(request, "requestId"));
+            prepared.addProperty("event", "prepared");
+            synchronized (ipc) {
+                ipc.println(prepared);
+                ipc.flush();
+            }
+        }
+        String action = request.get("action").getAsString();
+        if (spider instanceof ExternalJarLoader.ReflectiveSpider external) {
+            return dispatchExternal(external, action, request);
+        }
+        return dispatchBuiltin((Spider) spider, action, request);
     }
 
     private static boolean isNativeLibraryFailure(Throwable error) {

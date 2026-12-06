@@ -80,6 +80,7 @@ public sealed partial class LiveViewModel : ObservableObject, IDisposable
     private Dictionary<string, List<LiveChannelItem>> _groupedByCategory = new(StringComparer.Ordinal);
     private int _epgVersion;
     private CancellationTokenSource? _load;
+    private CancellationTokenSource? _epgLoad;
     private bool _changingSources;
 
     public LiveViewModel(AppServices services, Action<PlaybackRequest> play)
@@ -87,6 +88,7 @@ public sealed partial class LiveViewModel : ObservableObject, IDisposable
         _services = services;
         _play = play;
         _services.Config.Changed += OnConfigChanged;
+        _services.RepoPacks.Changed += OnConfigChanged;
     }
 
     private void OnConfigChanged(object? sender, EventArgs e)
@@ -100,9 +102,17 @@ public sealed partial class LiveViewModel : ObservableObject, IDisposable
     public void Dispose()
     {
         _services.Config.Changed -= OnConfigChanged;
+        _services.RepoPacks.Changed -= OnConfigChanged;
         var pending = Interlocked.Exchange(ref _load, null);
-        if (pending is null) return;
-        try { pending.Cancel(); pending.Dispose(); } catch (ObjectDisposedException) { }
+        if (pending is not null)
+        {
+            try { pending.Cancel(); pending.Dispose(); } catch (ObjectDisposedException) { }
+        }
+        var epgPending = Interlocked.Exchange(ref _epgLoad, null);
+        if (epgPending is not null)
+        {
+            try { epgPending.Cancel(); epgPending.Dispose(); } catch (ObjectDisposedException) { }
+        }
     }
 
     public ObservableCollection<string> Groups { get; } = [];
@@ -154,7 +164,16 @@ public sealed partial class LiveViewModel : ObservableObject, IDisposable
         {
             var config = await _services.Config.LoadAsync(cancellationToken: token);
             var selectedUrl = SelectedRepository?.Url;
-            var fresh = config.Lives.ToArray();
+            var mergedSources = new List<LiveSource>(config.Lives.Count);
+            var seenLiveUrls = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+            foreach (var live in config.Lives.Concat(_services.RepoPacks.GetSupplementalLives()))
+            {
+                var key = string.IsNullOrWhiteSpace(live.Url)
+                    ? $"{live.Name}|{(live.Channels.ValueKind == System.Text.Json.JsonValueKind.Array ? live.Channels.GetArrayLength() : 0)}"
+                    : live.Url.Trim();
+                if (seenLiveUrls.Add(key)) mergedSources.Add(live);
+            }
+            var fresh = mergedSources.ToArray();
             if (!AvailableSources.SequenceEqual(fresh))
             {
                 _changingSources = true;
@@ -259,26 +278,34 @@ public sealed partial class LiveViewModel : ObservableObject, IDisposable
     {
         ProgramInfo = string.Empty;
         var version = ++_epgVersion;
+        var prevEpg = Interlocked.Exchange(ref _epgLoad, null);
+        if (prevEpg is not null)
+        {
+            try { prevEpg.Cancel(); prevEpg.Dispose(); } catch (ObjectDisposedException) { }
+        }
         if (value is not null)
         {
+            var epgCts = new CancellationTokenSource();
+            _epgLoad = epgCts;
             _ = UpdateFavoriteAsync(value, version);
-            _ = LoadEpgAsync(value, version);
+            _ = LoadEpgAsync(value, version, epgCts.Token);
         }
     }
 
-    private async Task LoadEpgAsync(LiveChannel channel, int version)
+    private async Task LoadEpgAsync(LiveChannel channel, int version, CancellationToken cancellationToken)
     {
         if (string.IsNullOrWhiteSpace(channel.EpgUrl)) return;
         ProgramInfo = $"{channel.Group} · {channel.Name}\n正在读取节目单…";
         try
         {
-            var program = await _services.Epg.GetCurrentProgramAsync(channel);
-            if (version == _epgVersion)
+            var program = await _services.Epg.GetCurrentProgramAsync(channel, cancellationToken);
+            if (version == _epgVersion && !cancellationToken.IsCancellationRequested)
                 ProgramInfo = program is not null ? $"{channel.Name}\n{program}" : $"{channel.Group} · {channel.Name}\n暂无当前节目单";
         }
+        catch (OperationCanceledException) { }
         catch (Exception ex)
         {
-            if (version == _epgVersion) ProgramInfo = $"{channel.Group} · {channel.Name}\n节目单暂不可用：{ex.Message}";
+            if (version == _epgVersion && !cancellationToken.IsCancellationRequested) ProgramInfo = $"{channel.Group} · {channel.Name}\n节目单暂不可用：{ex.Message}";
         }
     }
 
@@ -287,7 +314,8 @@ public sealed partial class LiveViewModel : ObservableObject, IDisposable
     {
         channel ??= SelectedChannel;
         if (channel is null) return;
-        var alternatives = _allGrouped.FirstOrDefault(item => item.Lines.Any(line => ReferenceEquals(line.Channel, channel)))?.Lines;
+        var channelName = ChannelName(channel);
+        var alternatives = _allGrouped.FirstOrDefault(item => item.Name.Equals(channelName, StringComparison.OrdinalIgnoreCase))?.Lines;
         _play(new PlaybackRequest
         {
             Kind = PlaybackKind.Live, Title = channel.Name, Subtitle = $"{channel.Group} · 直播",

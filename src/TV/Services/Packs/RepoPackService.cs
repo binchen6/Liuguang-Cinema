@@ -531,8 +531,7 @@ public sealed class RepoPackService : IDisposable
             !DefaultCatalog.Value.Packs.Any(pack => pack.Id.Equals(entry.Id, StringComparison.OrdinalIgnoreCase) &&
                 pack.Version == entry.Version && pack.Sha256.Equals(entry.Sha256, StringComparison.OrdinalIgnoreCase))) return false;
         var assembly = typeof(RepoPackService).Assembly;
-        await using var source = assembly.GetManifestResourceStream(entry.Id.Equals("y456y", StringComparison.OrdinalIgnoreCase)
-            ? "TV.RepoPacks.Y456y" : "TV.RepoPacks." + entry.Id);
+        await using var source = assembly.GetManifestResourceStream("TV.RepoPacks." + entry.Id);
         if (source is null) return false;
         await using (var output = File.Create(destination))
             await source.CopyToAsync(output, token).ConfigureAwait(false);

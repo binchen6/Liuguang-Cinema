@@ -110,7 +110,7 @@ public sealed class RepoPackVodProvider : ICategoryFilterVodProvider, INativePla
     public async Task<VodItem> GetDetailAsync(SourceSite site, string id, CancellationToken cancellationToken = default)
     {
         var (pack, rule) = RequireRule(site);
-        return rule.Kind.ToLowerInvariant() switch
+        var item = rule.Kind.ToLowerInvariant() switch
         {
             "protocol" => (await ProtocolResponseAsync(site, rule, "detail", new Dictionary<string, string> { ["id"] = id }, cancellationToken).ConfigureAwait(false)).List.FirstOrDefault()
                 ?? throw new InvalidDataException("接口未返回详情。"),
@@ -126,6 +126,33 @@ public sealed class RepoPackVodProvider : ICategoryFilterVodProvider, INativePla
             },
             _ => throw new NotSupportedException($"资源包规则类型不受支持：{rule.Kind}")
         };
+        ApplyPreferredFlag(item, rule.PreferredFlag);
+        return item;
+    }
+
+    internal static void ApplyPreferredFlag(VodItem item, string? preferredFlag)
+    {
+        if (string.IsNullOrWhiteSpace(preferredFlag) || string.IsNullOrWhiteSpace(item.PlayFrom) || string.IsNullOrWhiteSpace(item.PlayUrl))
+            return;
+        var flags = item.PlayFrom.Split("$$$", StringSplitOptions.None);
+        var urls = item.PlayUrl.Split("$$$", StringSplitOptions.None);
+        if (flags.Length <= 1 || flags.Length != urls.Length) return;
+        var target = preferredFlag.Trim();
+        var exactIdx = Array.FindIndex(flags, f => string.Equals(f.Trim(), target, StringComparison.OrdinalIgnoreCase));
+        var idx = exactIdx >= 0
+            ? exactIdx
+            : Array.FindIndex(flags, f => f.Contains(target, StringComparison.OrdinalIgnoreCase));
+        if (idx <= 0) return;
+        var orderedFlags = new List<string>(flags.Length) { flags[idx] };
+        var orderedUrls = new List<string>(urls.Length) { urls[idx] };
+        for (var i = 0; i < flags.Length; i++)
+        {
+            if (i == idx) continue;
+            orderedFlags.Add(flags[i]);
+            orderedUrls.Add(urls[i]);
+        }
+        item.PlayFrom = string.Join("$$$", orderedFlags);
+        item.PlayUrl = string.Join("$$$", orderedUrls);
     }
 
     public async Task<SpiderPlayResult> ResolvePlayAsync(SourceSite site, string flag, string id, CancellationToken token)
@@ -239,7 +266,7 @@ public sealed class RepoPackVodProvider : ICategoryFilterVodProvider, INativePla
         Name = original.Name,
         Type = 1,
         Api = rule.Endpoint,
-        Header = original.Header,
+        Header = MergeObject(original.Header, rule.Headers),
         Timeout = original.Timeout
     };
 

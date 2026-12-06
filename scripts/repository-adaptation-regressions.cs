@@ -236,6 +236,38 @@ internal static class RepositoryAdaptationRegressions
         duplicateSite.Ext = JsonSerializer.SerializeToElement(new { key = AppFixture.Key, url = "https://same-site.example.invalid/" });
         await packs.RemovePackAsync("duplicate-b");
         check(packs.TryFindRule(duplicateSite, false, out bestDuplicate, out _) && bestDuplicate.Definition.Id == "duplicate-c", "Removing the preferred pack restores the next usable duplicate without an info card taking precedence");
+        // W4/D7 regressions: preferredFlag, JS file:// isolation, >16B AES IV, local repo dir cleanup
+        var prefVod = new VodItem { PlayFrom = "线路A$$$4K蓝光$$$备用线", PlayUrl = "1$a.m3u8$$$1$4k.m3u8$$$1$b.m3u8" };
+        RepoPackVodProvider.ApplyPreferredFlag(prefVod, "4K蓝光");
+        check(prefVod.PlayFrom == "4K蓝光$$$线路A$$$备用线" && prefVod.PlayUrl == "1$4k.m3u8$$$1$a.m3u8$$$1$b.m3u8",
+            "RepoPack preferredFlag promotes matching line and keeps paired episodes intact");
+        var remoteFileSite = new SourceSite
+        {
+            Key = "evil-js", Type = 3, Api = new Uri(outside).AbsoluteUri,
+            RepositoryUrl = "https://remote.example.invalid/repo.json"
+        };
+        check(await ThrowsAsync<InvalidDataException>(() => js.GetHomeAsync(remoteFileSite)),
+            "JsSpiderClient blocks remote repositories from loading local file:// scripts");
+        var longIvRule = """
+            var rule = {
+                title: (function(){
+                    var c = CryptoJS.AES.encrypt('ok', CryptoJS.enc.Utf8.parse('0123456789abcdef'), { iv: CryptoJS.enc.Utf8.parse('0123456789abcdef0123456789abcdef'), mode: CryptoJS.mode.CBC, padding: CryptoJS.pad.Pkcs7 });
+                    return CryptoJS.AES.decrypt(c, CryptoJS.enc.Utf8.parse('0123456789abcdef'), { iv: CryptoJS.enc.Utf8.parse('0123456789abcdef0123456789abcdef'), mode: CryptoJS.mode.CBC, padding: CryptoJS.pad.Pkcs7 }).toString();
+                })(),
+                host: 'https://example.invalid',
+                class_name: '测试',
+                class_url: '1'
+            };
+            """;
+        var longIvHome = await js.ExecuteInlineHomeAsync(new SourceSite { Key = "iv-test", Name = "IV测试", Type = 3, Api = "drpy" }, longIvRule);
+        check(longIvHome.Categories.Count == 1, "JsSpiderClient normalizes AES IV length to 16 bytes without throwing");
+
+        // Verify local repository folder cleanup on RemoveImportAsync
+        var localCleanupUrl = config.Repositories.First(r => new Uri(r.Url).IsFile).Url;
+        var localCleanupDir = Path.GetDirectoryName(Path.GetDirectoryName(new Uri(localCleanupUrl).LocalPath)!)!;
+        await config.RemoveImportAsync(localCleanupUrl);
+        check(!Directory.Exists(localCleanupDir), "Removing a local imported repository deletes its managed LocalRepositories directory");
+
         var references = Environment.GetEnvironmentVariable("TV_REPO_REFERENCE_ROOT");
         if (!string.IsNullOrEmpty(references))
         {
@@ -249,9 +281,19 @@ internal static class RepositoryAdaptationRegressions
                 check(doc.Sites.Count > 0 && doc.Sites.All(s => s.RepositoryFingerprint.Length == 64) && File.Exists(new Uri(doc.Spider!.Split(';')[0]).LocalPath),
                     "Reference local package imports with its JAR and fingerprint: " + Path.GetFileName(folder));
                 var auto = await packs.AutoInstallForRepositoryAsync(config.ActiveUrl, doc);
-                var slug = Path.GetFileName(folder) switch { "肥猫" => "feimao", "摸鱼" => "moyu", "潇洒" => "xiaosa", "小虎斑" => "xiaohuban", _ => null };
-                if (slug is not null)
-                    check(auto.Matched && packs.TryGetInstalled(slug + "-desktop", out _), "Bundled catalog matches local repository and installs its verified offline adaptation: " + Path.GetFileName(folder));
+                var expectedPackId = Path.GetFileName(folder) switch
+                {
+                    "肥猫" => "feimao-desktop",
+                    "摸鱼" => "moyu-desktop",
+                    "潇洒" => "xiaosa-desktop",
+                    "小虎斑" => "xiaohuban-desktop",
+                    "饭太硬" => "fantaitang",
+                    "嗷呜" => "aowu-desktop",
+                    "王二小" => "wangerxiao-desktop",
+                    _ => null
+                };
+                if (expectedPackId is not null)
+                    check(auto.Matched && packs.TryGetInstalled(expectedPackId, out _), "Bundled catalog matches local repository and installs its verified offline adaptation: " + Path.GetFileName(folder));
                 foreach (var s in doc.Sites)
                     inventory.Add(new { repository = Path.GetFileName(folder), s.Key, s.Api, native = native.TryGet(s, out var p) ? p.GetType().Name : null,
                         genericHtml = UniversalAutoHtmlVodProvider.Supports(s), js = JsSpiderClient.Supports(s), python = PySpiderClient.Supports(s), fingerprint = s.RepositoryFingerprint });

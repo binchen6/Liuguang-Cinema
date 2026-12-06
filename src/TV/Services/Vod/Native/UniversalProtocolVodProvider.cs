@@ -271,8 +271,11 @@ public sealed class UniversalProtocolVodProvider(SourceHttpClient http, CloudDri
                 return new SpiderPlayResult(mediaId, headers, 0, 0);
             try
             {
-                var sep = parseApi.Contains('?') ? "" : "";
-                var raw = await http.GetStringAsync(parseApi + Uri.EscapeDataString(mediaId) + sep, headers, token).ConfigureAwait(false);
+                var encoded = Uri.EscapeDataString(mediaId);
+                var requestUrl = parseApi.EndsWith('=') || parseApi.EndsWith('/')
+                    ? parseApi + encoded
+                    : parseApi + (parseApi.Contains('?') ? (parseApi.EndsWith('&') ? "url=" : "&url=") : "?url=") + encoded;
+                var raw = await http.GetStringAsync(requestUrl, headers, token).ConfigureAwait(false);
                 using var doc = JsonDocument.Parse(raw);
                 var resolved = NativeSiteToolkit.ReadJsonStringAny(doc.RootElement, "url", "playurl");
                 if (resolved.Length == 0 && doc.RootElement.TryGetProperty("data", out var dataObj))
@@ -280,7 +283,10 @@ public sealed class UniversalProtocolVodProvider(SourceHttpClient http, CloudDri
                 if (resolved.StartsWith("http", StringComparison.OrdinalIgnoreCase))
                     return new SpiderPlayResult(resolved, headers, PlayUrlResolver.IsDirectMediaUrl(resolved) ? 0 : 1, 0);
             }
-            catch (Exception ex) when (ex is not OperationCanceledException) { }
+            catch (Exception ex) when (ex is not OperationCanceledException)
+            {
+                Diagnostics.Log($"[UniversalProtocol] AppPlay parse fallback: {ex.GetType().Name}");
+            }
             id = mediaId;
         }
         return new SpiderPlayResult(id, headers, PlayUrlResolver.IsDirectMediaUrl(id) ? 0 : 1, 0);
