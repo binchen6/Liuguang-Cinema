@@ -368,6 +368,9 @@ public sealed partial class PlayerPage : Page, IDisposable
         ViewModel.SeekPreviewResetRequested += OnSeekPreviewResetRequested;
         ProgressRow.ThumbnailProvider = ViewModel.GetSeekThumbnailAsync;
         ProgressRow.ThumbnailCachePeek = ViewModel.TryPeekSeekThumbnail;
+        ProgressRow.ThumbnailDecodeDeferred = ViewModel.IsSeekThumbnailDecodeDeferred;
+        ProgressRow.ThumbnailDwellDelayMs = ViewModel.GetSeekThumbnailDwellMs;
+        ProgressRow.ThumbnailShellEligible = ViewModel.IsSeekThumbnailEligible;
 
         if (!_pointerHandlersWired)
         {
@@ -498,6 +501,9 @@ public sealed partial class PlayerPage : Page, IDisposable
         ViewModel.SeekPreviewResetRequested -= OnSeekPreviewResetRequested;
         ProgressRow.ThumbnailProvider = null;
         ProgressRow.ThumbnailCachePeek = null;
+        ProgressRow.ThumbnailDecodeDeferred = null;
+        ProgressRow.ThumbnailDwellDelayMs = null;
+        ProgressRow.ThumbnailShellEligible = null;
         ProgressRow.ResetPreview();
         _colorPromptDialog?.Hide();
         _colorPromptDialog = null;
@@ -707,6 +713,9 @@ public sealed partial class PlayerPage : Page, IDisposable
         else
         {
             DanmakuLayer.SyncPlayback(snapshot, ViewModel.IsBuffering, snapshot.PositionPending);
+            // Tier 1 zero-overhead passive harvesting: capture watched buckets directly from custom renderer RAM.
+            if (_enhancedVideo is { } renderer && snapshot.State == VLCState.Playing && !snapshot.PositionPending && snapshot.LengthMs > 0)
+                ViewModel.TryHarvestPassiveThumbnail(snapshot.TimeMs, snapshot.LengthMs, renderer.TryCaptureCurrentFrameBgra);
             // Swap-chain input can swallow the routed mouse event. Sample the owned pointer with the playback clock.
             if (_controlsVisible && !_compactLayout && !ProgressRow.IsScrubbing)
                 ProgressRow.SyncMousePreview(!AnyFlyoutOpen() && TryGetClientDipCursor(out var pointer, requireForeground: false) ? pointer : null);
@@ -743,6 +752,7 @@ public sealed partial class PlayerPage : Page, IDisposable
         UpdateCenterPlayVisibility();
         if (!isPlaying)
         {
+            ProgressRow.NotifyPlaybackPaused();
             _hideTimer.Stop();
             RestoreCursor();
             if (!_controlsVisible)
@@ -2757,7 +2767,7 @@ public sealed partial class PlayerPage : Page, IDisposable
     {
         _hideTimer.Stop();
         _hasHiddenCursorPos = TryGetOwnedScreenCursor(out _hiddenCursorScreenPos);
-        if (!ProgressRow.IsScrubbing) ProgressRow.ResetPreview();
+        if (!ProgressRow.IsScrubbing) ProgressRow.HidePreview();
         _controlsVisible = false;
         if (XamlRoot is { } root && FocusManager.GetFocusedElement(root) is FrameworkElement focused && IsInsideControls(focused))
             Focus(FocusState.Programmatic);

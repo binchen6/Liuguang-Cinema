@@ -1,4 +1,5 @@
 using System.Globalization;
+using System.Runtime.InteropServices;
 using System.Runtime.InteropServices.WindowsRuntime;
 using Microsoft.UI.Input;
 using Microsoft.UI.Xaml;
@@ -8,8 +9,17 @@ using Microsoft.UI.Xaml.Input;
 using Microsoft.UI.Xaml.Media.Imaging;
 using TV.Services;
 using TV.Services.Playback;
+using WinRT;
 
 namespace TV.Controls;
+
+[ComImport]
+[Guid("905a0fef-bc53-11df-8c49-001e4fc686da")]
+[InterfaceType(ComInterfaceType.InterfaceIsIUnknown)]
+internal interface IBufferByteAccess
+{
+    unsafe void Buffer(out byte* value);
+}
 
 public sealed partial class PlayerSeekBar : UserControl
 {
@@ -23,10 +33,13 @@ public sealed partial class PlayerSeekBar : UserControl
 
     internal Func<long, long, CancellationToken, Task<SeekThumbnail?>>? ThumbnailProvider { set => _thumbnails.Provider = value; }
     internal Func<long, long, SeekThumbnail?>? ThumbnailCachePeek { set => _thumbnails.CachePeek = value; }
+    internal Func<bool>? ThumbnailDecodeDeferred { set => _thumbnails.IsDecodeDeferred = value; }
+    internal Func<int>? ThumbnailDwellDelayMs { set => _thumbnails.DwellDelayMs = value; }
+    internal Func<bool>? ThumbnailShellEligible { get; set; }
 
     public PlayerSeekBar()
     {
-        _thumbnails = new(DisplayThumbnail);
+        _thumbnails = new(DisplayThumbnail, ClearDisplayedThumbnail);
         InitializeComponent();
         Track.AddHandler(PointerPressedEvent, new PointerEventHandler(OnPointerPressed), true);
         Track.AddHandler(PointerEnteredEvent, new PointerEventHandler(OnPointerEntered), true);
@@ -189,10 +202,13 @@ public sealed partial class PlayerSeekBar : UserControl
 
     private void ApplyPreviewLayout(double pointerX, double timeMs, string timeText)
     {
+        var showCard = _hasPreviewImage || ThumbnailShellEligible?.Invoke() == true;
+        var desiredHostVis = showCard ? Visibility.Visible : Visibility.Collapsed;
+        if (PreviewImageHost.Visibility != desiredHostVis) PreviewImageHost.Visibility = desiredHostVis;
         var leftSlack = Math.Max(48.0, CurrentTime.ActualWidth + 8.0);
         var rightSlack = Math.Max(48.0, TotalTime.ActualWidth + 8.0);
         var layout = SeekPreviewPlacement.Compute(
-            pointerX, Track.ActualWidth, Duration, _hasPreviewImage, timeText,
+            pointerX, Track.ActualWidth, Duration, showCard, timeText,
             leftSlack, rightSlack, explicitTimeMs: timeMs);
 
         if (Math.Abs(Preview.Width - layout.PreviewWidth) > 0.5) Preview.Width = layout.PreviewWidth;
@@ -209,37 +225,59 @@ public sealed partial class PlayerSeekBar : UserControl
             _reusableBitmap = new WriteableBitmap(frame.Width, frame.Height);
             PreviewImage.Source = _reusableBitmap;
         }
-        using (var stream = _reusableBitmap.PixelBuffer.AsStream())
-            stream.Write(frame.Bgra, 0, frame.Bgra.Length);
+        CopyPixelsFast(_reusableBitmap, frame.Bgra);
         _reusableBitmap.Invalidate();
 
-        if (!_hasPreviewImage)
-        {
-            _hasPreviewImage = true;
-            PreviewImageHost.Visibility = Visibility.Visible;
-        }
+        _hasPreviewImage = true;
+        PreviewImageHost.Visibility = Visibility.Visible;
+        PreviewPlaceholder.Visibility = Visibility.Collapsed;
+        PreviewImage.Opacity = 1;
         var currentMs = SeekPreviewPlacement.PositionFromPointer(_previewX, Track.ActualWidth, Duration);
         ApplyPreviewLayout(_previewX, IsScrubbing ? Track.Value : currentMs, PreviewTime.Text);
     }
 
+    private static unsafe void CopyPixelsFast(WriteableBitmap bitmap, byte[] source)
+    {
+        try
+        {
+            var access = bitmap.PixelBuffer.As<IBufferByteAccess>();
+            access.Buffer(out var dest);
+            var maxCopy = Math.Min((long)bitmap.PixelBuffer.Capacity, source.LongLength);
+            if (dest != null && maxCopy > 0)
+            {
+                fixed (byte* src = source)
+                    Buffer.MemoryCopy(src, dest, maxCopy, maxCopy);
+                return;
+            }
+        }
+        catch { }
+        using var stream = bitmap.PixelBuffer.AsStream();
+        stream.Write(source, 0, source.Length);
+    }
+
     private void ClearDisplayedThumbnail()
     {
-        if (!_hasPreviewImage) return;
         _hasPreviewImage = false;
-        PreviewImageHost.Visibility = Visibility.Collapsed;
+        PreviewImage.Opacity = 0;
+        PreviewPlaceholder.Visibility = Visibility.Visible;
+        var showCard = ThumbnailShellEligible?.Invoke() == true;
+        PreviewImageHost.Visibility = showCard ? Visibility.Visible : Visibility.Collapsed;
         var timeMs = IsScrubbing ? Track.Value : SeekPreviewPlacement.PositionFromPointer(_previewX, Track.ActualWidth, Duration);
         ApplyPreviewLayout(_previewX, timeMs, PreviewTime.Text);
     }
 
-    private void HidePreview()
+    internal void HidePreview()
     {
         PreviewPopup.IsOpen = false;
-        CancelThumbnail(releaseBitmap: false);
+        CancelThumbnail(releaseBitmap: false, invalidateMedia: false);
     }
 
-    private void CancelThumbnail(bool releaseBitmap)
+    internal void NotifyPlaybackPaused() => _thumbnails.ClearBackoff();
+
+    private void CancelThumbnail(bool releaseBitmap, bool invalidateMedia)
     {
-        _thumbnails.Reset();
+        if (invalidateMedia) _thumbnails.InvalidateMedia();
+        else _thumbnails.Reset();
         ClearDisplayedThumbnail();
         if (releaseBitmap)
         {
@@ -252,7 +290,7 @@ public sealed partial class PlayerSeekBar : UserControl
     internal void ResetPreview()
     {
         PreviewPopup.IsOpen = false;
-        CancelThumbnail(releaseBitmap: true);
+        CancelThumbnail(releaseBitmap: true, invalidateMedia: true);
     }
 
     internal void CancelScrub()

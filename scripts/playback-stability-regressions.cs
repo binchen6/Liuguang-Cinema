@@ -92,20 +92,21 @@ internal static class PlaybackStabilityRegressions
             var initialStats = observed.Statistics;
             check(initial.VideoFormat is not null && initial.AudioInfo.Length > 0, mode + " decodes both video and audio");
             using var thumbnails = new SeekThumbnailService();
-            Console.WriteLine("## Seek thumbnail latency during playback: " + mode);
+            Console.WriteLine("## Seek thumbnail latency during playback (MainPlaybackActive=true): " + mode);
             var timings = new List<double>();
             var thumbnailWork = Task.Run(async () =>
             {
                 var preparation = Stopwatch.StartNew();
                 await thumbnails.PrepareAsync(request, initial.TimeMs, initial.LengthMs, token);
                 Console.WriteLine("Preview preparation ms: " + preparation.ElapsedMilliseconds);
+                thumbnails.MainPlaybackActive = true;
                 foreach (var fraction in new[] { 0.55, 0.15, 0.75, 0.35 })
                 {
                     var at = (long)(initial.LengthMs * fraction);
                     var timer = Stopwatch.StartNew();
                     var frame = await thumbnails.CaptureAsync(request, at, initial.LengthMs, token);
                     timings.Add(timer.Elapsed.TotalMilliseconds);
-                    check(frame is not null, mode + " thumbnail decodes at " + at.ToString(CultureInfo.InvariantCulture) + "ms");
+                    check(frame is not null, mode + " playing-state thumbnail decodes at " + at.ToString(CultureInfo.InvariantCulture) + "ms");
                     timer.Restart();
                     var cached = await thumbnails.CaptureAsync(request, at, initial.LengthMs, token);
                     check(ReferenceEquals(frame, cached) && timer.ElapsedMilliseconds < 50, mode + " cached thumbnail returns within 50ms");

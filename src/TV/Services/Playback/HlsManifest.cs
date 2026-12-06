@@ -17,6 +17,8 @@ internal sealed record HlsSelection(string? Playlist, IReadOnlySet<int> Heights,
     public long SelectedBandwidthBps { get; init; }
     public IReadOnlyList<long> SameResolutionBitratesBps { get; init; } = [];
     public bool AudioOnly { get; init; }
+    public string? PreviewVariantUri { get; init; }
+    public string? IFramePlaylistUri { get; init; }
 }
 
 internal static partial class HlsManifest
@@ -77,12 +79,25 @@ internal static partial class HlsManifest
         var lines = master.TrimStart('\uFEFF').Split('\n').Select(line => line.Trim()).ToArray();
         var variants = new List<Variant>();
         var tags = new List<string>();
+        string? iFramePlaylistUri = null;
         for (var index = 0; index < lines.Length; index++)
         {
             var line = lines[index];
             if (!line.StartsWith(VariantTag, StringComparison.Ordinal))
             {
-                if (line.StartsWith('#') && !line.StartsWith("#EXT-X-I-FRAME-STREAM-INF:", StringComparison.Ordinal)) tags.Add(line);
+                if (line.StartsWith("#EXT-X-I-FRAME-STREAM-INF:", StringComparison.Ordinal))
+                {
+                    if (iFramePlaylistUri is null)
+                    {
+                        var attrs = ParseAttributes(line["#EXT-X-I-FRAME-STREAM-INF:".Length..]);
+                        if (attrs.TryGetValue("URI", out var uriVal) && !string.IsNullOrWhiteSpace(uriVal))
+                            iFramePlaylistUri = uriVal;
+                    }
+                }
+                else if (line.StartsWith('#'))
+                {
+                    tags.Add(line);
+                }
                 continue;
             }
             if (++index >= lines.Length || lines[index].Length == 0 || lines[index].StartsWith('#')) return null;
@@ -234,6 +249,7 @@ internal static partial class HlsManifest
         var variantCount = candidates.Length;
         var preservesRouting = !tags.Any(tag => tag.StartsWith("#EXT-X-CONTENT-STEERING:", StringComparison.Ordinal) ||
             tag.StartsWith("#EXT-X-DEFINE:", StringComparison.Ordinal));
+        var previewVariantUri = SelectLightweightPreviewVariant(original);
         var rewrite = !automatic || bitrateCapped || variantCount < originalVariantCount && (preservesRouting || colorNotice is not null);
         var playlist = rewrite ? WritePlaylist(tags, candidates) : null;
         return new HlsSelection(playlist, heights, range.Length == 1 && (rewrite || variantCount == originalVariantCount)
@@ -245,8 +261,29 @@ internal static partial class HlsManifest
             EnhancedColorAvailable = original.Any(item => item.Range is HlsVideoRange.Pq or HlsVideoRange.Hlg or HlsVideoRange.DolbyVision),
             IsDolbyProfile5 = isProfile5,
             SelectedBandwidthBps = selectedBandwidth,
-            SameResolutionBitratesBps = sameResBitrates
+            SameResolutionBitratesBps = sameResBitrates,
+            PreviewVariantUri = previewVariantUri,
+            IFramePlaylistUri = iFramePlaylistUri
         };
+    }
+
+    private static string? SelectLightweightPreviewVariant(Variant[] original)
+    {
+        if (original.Length <= 1) return null;
+        // Prefer the lightest non-DV5 SDR/base-layer video rendition <= 720p so hover thumbnails
+        // decode a 360p/480p stream even while main playback renders 4K HDR/DV.
+        var usable = original.Where(v => !v.RequiresDolbyVision && !string.IsNullOrWhiteSpace(v.Url)).ToArray();
+        if (usable.Length == 0) return null;
+        var sdrLight = usable.Where(v => v.Range is HlsVideoRange.Sdr or HlsVideoRange.Unknown && v.Format.Height is > 0 and <= 720).ToArray();
+        var pool = sdrLight.Length > 0
+            ? sdrLight
+            : usable.Where(v => v.Format.Height is > 0 and <= 720).DefaultIfEmpty().OfType<Variant>().ToArray();
+        if (pool.Length == 0) pool = usable;
+        var lightest = pool
+            .OrderBy(v => v.Bandwidth > 0 ? v.Bandwidth : long.MaxValue)
+            .ThenBy(v => v.Format.Height > 0 ? v.Format.Height : int.MaxValue)
+            .FirstOrDefault();
+        return lightest?.Url;
     }
 
     private static HlsSelection SelectAudioQualities(List<string> tags, List<Variant> variants, QualityOption quality)

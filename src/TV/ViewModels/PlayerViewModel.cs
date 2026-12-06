@@ -245,19 +245,30 @@ public sealed partial class PlayerViewModel : ObservableObject, IDisposable
         CurrentMusicMedia?.AvailableQualities?.Where(option => option.IsAvailable && option.Height <= 0).ToArray() ?? [];
     internal Task SelectAudioQualityAsync(QualityOption quality) => ApplyQualityAsync(quality, refresh: false);
 
+    internal bool IsSeekThumbnailEligible() =>
+        _request is { Kind: PlaybackKind.Vod, IsIncomingCast: false } && _resolvedMedia is { IsMusic: false, IsDiscImage: false, Magnet: null } &&
+        !IsLivePlayback && !IsCasting && _services.Player.LastSnapshot.CanControlTimeline;
+
+    internal bool IsSeekThumbnailDecodeDeferred() =>
+        !IsSeekThumbnailEligible() || _resolvedMedia is not { } media || !_services.Thumbnails.IsLiveDecodeAllowed(media);
+
+    internal int GetSeekThumbnailDwellMs() => _services.Thumbnails.MainPlaybackActive ? 75 : 0;
+
+    internal void TryHarvestPassiveThumbnail(long positionMs, long durationMs, Func<byte[], int, int, bool> copyBgra)
+    {
+        if (!IsSeekThumbnailEligible() || _resolvedMedia is not { } media) return;
+        _services.Thumbnails.TryIngestPassiveFrame(media, positionMs, durationMs, copyBgra);
+    }
+
     internal SeekThumbnail? TryPeekSeekThumbnail(long positionMs, long durationMs)
     {
-        var available = _request is { Kind: PlaybackKind.Vod, IsIncomingCast: false } && _resolvedMedia is { IsMusic: false } &&
-            !IsLivePlayback && !IsCasting && _services.Player.LastSnapshot.CanControlTimeline;
-        if (!available || _resolvedMedia is not { } media) return null;
+        if (!IsSeekThumbnailEligible() || _resolvedMedia is not { } media) return null;
         return _services.Thumbnails.TryPeekCached(media, positionMs, durationMs, out var frame) ? frame : null;
     }
 
     internal Task<SeekThumbnail?> GetSeekThumbnailAsync(long positionMs, long durationMs, CancellationToken token)
     {
-        var available = _request is { Kind: PlaybackKind.Vod, IsIncomingCast: false } && _resolvedMedia is { IsMusic: false } &&
-            !IsLivePlayback && !IsCasting && _services.Player.LastSnapshot.CanControlTimeline;
-        if (!available || _resolvedMedia is not { } media) return Task.FromResult<SeekThumbnail?>(null);
+        if (!IsSeekThumbnailEligible() || _resolvedMedia is not { } media) return Task.FromResult<SeekThumbnail?>(null);
         return _services.Thumbnails.CaptureAsync(media, positionMs, durationMs, token);
     }
 
@@ -1152,6 +1163,8 @@ public sealed partial class PlayerViewModel : ObservableObject, IDisposable
         if (media.Magnet is { } magnet && !ReferenceEquals(magnet, retained?.Magnet)) _ = DisposeMagnetInBackgroundAsync(magnet);
         if (!_services.HasCloud) return;
         if (media.Url != retained?.Url) _services.Cloud.ReleaseMedia(media.Url);
+        if (!string.IsNullOrWhiteSpace(media.PreviewUrl) && media.PreviewUrl != retained?.PreviewUrl)
+            _services.Cloud.ReleaseMedia(media.PreviewUrl);
         foreach (var track in media.AudioTracks)
             if (retained?.AudioTracks.Contains(track) != true) _services.Cloud.ReleaseMedia(track.AbsoluteUri);
         foreach (var subtitle in media.Subtitles)
@@ -1874,6 +1887,10 @@ public sealed partial class PlayerViewModel : ObservableObject, IDisposable
                 !ReferenceEquals(request, _request) || _services.Player.IsStopping) return;
             var nowMs = PlaybackSeekCoordinator.NowMs();
             _services.Thumbnails.MainPlaybackActive = snapshot.State == VLCState.Playing;
+            _services.Thumbnails.AudioPipelineUnderPressure = _services.Player.IsAudioPipelineUnderPressure;
+            var mainHeight = snapshot.VideoFormat?.Height ?? _services.Player.CurrentVideoHeight;
+            _services.Thumbnails.ActiveMainVideoHeight = mainHeight;
+            if (mainHeight > 0 && _resolvedMedia is not null) _resolvedMedia.MainVideoHeight = mainHeight;
             var decision = _seek.EvaluateTick(snapshot, (long)PositionMs, nowMs, _isLocalFile);
             var positionPending = snapshot.PositionPending || _seek.ActiveSeekTargetMs >= 0;
             if (request.Kind == PlaybackKind.Vod && snapshot.LengthMs > 0)

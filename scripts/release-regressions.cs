@@ -3816,17 +3816,23 @@ await RepositoryAdaptationRegressions.RunAsync(args[0], Check);
         "PlayerViewModel restarts in software decoding and warms previews only while paused");
 
     using (var gated = new SeekThumbnailService())
-    using (var gateDeadline = new CancellationTokenSource(TimeSpan.FromSeconds(12)))
+    using (var gateDeadline = new CancellationTokenSource(TimeSpan.FromSeconds(18)))
     {
-        var media = new PlaybackRequest { Kind = PlaybackKind.Vod, Url = new Uri(thumbnailVideo).AbsoluteUri };
+        var heavy4k = new PlaybackRequest { Kind = PlaybackKind.Vod, Url = new Uri(thumbnailVideo).AbsoluteUri, MainVideoHeight = 2160 };
         gated.MainPlaybackActive = true;
-        await gated.PrepareAsync(media, 2000, 12000, gateDeadline.Token);
-        var duringPlayback = await gated.CaptureAsync(media, 2000, 12000, gateDeadline.Token);
-        var cachedDuringPlayback = gated.TryPeekCached(media, 2000, 12000, out _);
+        await gated.PrepareAsync(heavy4k, 2000, 12000, gateDeadline.Token);
+        var during4kPlayback = await gated.CaptureAsync(heavy4k, 2000, 12000, gateDeadline.Token);
+        var cachedDuring4kPlayback = gated.TryPeekCached(heavy4k, 2000, 12000, out _);
+        var pressured = new PlaybackRequest { Kind = PlaybackKind.Vod, Url = new Uri(thumbnailVideo).AbsoluteUri };
+        gated.AudioPipelineUnderPressure = true;
+        var duringAudioPressure = await gated.CaptureAsync(pressured, 2000, 12000, gateDeadline.Token);
+        gated.AudioPipelineUnderPressure = false;
+        var duringHealthyPlayback = await gated.CaptureAsync(pressured, 8000, 12000, gateDeadline.Token);
         gated.MainPlaybackActive = false;
-        var afterPause = await gated.CaptureAsync(media, 2000, 12000, gateDeadline.Token);
-        Check(duringPlayback is null && !cachedDuringPlayback && afterPause is not null,
-            "No preview frame is decoded or prepared while the main player renders audio, and decoding resumes once it stops");
+        var afterPause = await gated.CaptureAsync(heavy4k, 2000, 12000, gateDeadline.Token);
+        Check(during4kPlayback is null && !cachedDuring4kPlayback && duringAudioPressure is null &&
+              duringHealthyPlayback is not null && afterPause is not null,
+            "Heavy 4K and audio-pressured playback stay cache-only while playing and resume on pause, while healthy streams decode on hover during playback");
     }
 
     Check(windowSource218.Contains("Shutdown watchdog", StringComparison.Ordinal) &&
@@ -3973,6 +3979,96 @@ await RepositoryAdaptationRegressions.RunAsync(args[0], Check);
     var cueResult = HlsPlaylistCleaner.Analyze(cueAttrHls);
     Check(cueResult.Report is { Breaks: 1, RemovedSegments: 1 } && !cueResult.Playlist.Contains("ad.ts", StringComparison.Ordinal),
         "HlsPlaylistCleaner matches #EXT-X-CUE-IN with trailing attributes");
+}
+
+// --- 2.2.2-beta.3 W3 Regressions: tiered hover thumbnails, zero jump, no stale frame ---
+{
+    // 1. Tier 0: HLS extracts lightest SDR preview variant + I-Frame URI; DASH builds video-only preview manifest
+    const string multiHls = """
+        #EXTM3U
+        #EXT-X-I-FRAME-STREAM-INF:BANDWIDTH=120000,URI="iframes.m3u8"
+        #EXT-X-STREAM-INF:BANDWIDTH=18000000,RESOLUTION=3840x2160,VIDEO-RANGE=PQ,CODECS="hev1.2.4.L153.B0"
+        4k_hdr.m3u8
+        #EXT-X-STREAM-INF:BANDWIDTH=4500000,RESOLUTION=1920x1080,VIDEO-RANGE=SDR,CODECS="avc1.640028"
+        1080p.m3u8
+        #EXT-X-STREAM-INF:BANDWIDTH=650000,RESOLUTION=640x360,VIDEO-RANGE=SDR,CODECS="avc1.4d401e"
+        360p.m3u8
+        """;
+    var hlsSel = HlsManifest.SelectQualities(multiHls, new QualityOption("4K", 2160), hdrDisplay: true);
+    Check(hlsSel is { PreviewVariantUri: "360p.m3u8", IFramePlaylistUri: "iframes.m3u8" },
+        "HlsManifest extracts lightest SDR preview variant and I-Frame playlist alongside 4K HDR selection");
+
+    const string multiDash = """
+        <MPD xmlns="urn:mpeg:dash:schema:mpd:2011" type="static" mediaPresentationDuration="PT60S">
+          <Period>
+            <AdaptationSet contentType="video" mimeType="video/mp4">
+              <Representation id="v2160" height="2160" bandwidth="16000000" codecs="hev1.2.4.L150"/>
+              <Representation id="v360" height="360" bandwidth="450000" codecs="avc1.4d401e"/>
+            </AdaptationSet>
+            <AdaptationSet contentType="audio" mimeType="audio/mp4">
+              <Representation id="a128" bandwidth="128000" codecs="mp4a.40.2"/>
+            </AdaptationSet>
+          </Period>
+        </MPD>
+        """;
+    var dashSel = DashManifest.SelectQualities(multiDash, new Uri("https://cdn.example.invalid/dash/master.mpd"),
+        new QualityOption("自动", 0));
+    Check(dashSel?.PreviewManifest is { } previewMpd &&
+          previewMpd.Contains("v360", StringComparison.Ordinal) &&
+          !previewMpd.Contains("v2160", StringComparison.Ordinal) &&
+          !previewMpd.Contains("a128", StringComparison.Ordinal),
+        "DashManifest generates single-track lowest-bitrate video-only PreviewManifest stripping audio and 4K");
+
+    // 2. Tier 1: Passive watched-frame harvesting caches frame with zero decoder spin-up
+    using (var passiveSvc = new SeekThumbnailService())
+    {
+        var passiveReq = new PlaybackRequest { Kind = PlaybackKind.Vod, Url = "https://cdn.example.invalid/video.mp4", MainVideoHeight = 2160 };
+        var ingested = passiveSvc.TryIngestPassiveFrame(passiveReq, 12_500, 120_000, (dest, w, h) =>
+        {
+            dest[0] = 42; dest[1] = 84; dest[2] = 126; dest[3] = 255;
+            return true;
+        });
+        var coreField = typeof(SeekThumbnailService).GetField("_core", BindingFlags.Instance | BindingFlags.NonPublic);
+        Check(ingested && coreField?.GetValue(passiveSvc) is null &&
+              passiveSvc.TryPeekCached(passiveReq, 12_500, 120_000, out var hit) && hit is { Bgra: [42, 84, 126, 255, ..] },
+            "Tier 1 passive frame harvesting populates SeekThumbnailService cache without spawning any native decoder");
+    }
+
+    // 3. SeekThumbnailQueue: clears stale image on uncached bucket, invalidates across media change, avoids deferred retry
+    {
+        var clearedCount = 0;
+        var shownStamps = new List<long>();
+        var providerCalls = 0;
+        var tcs = new TaskCompletionSource<SeekThumbnail?>();
+        var f1 = new SeekThumbnail(1, 1, [0, 0, 0, 255], 1000);
+        var deferred = false;
+        var q = new SeekThumbnailQueue(f => shownStamps.Add(f.TimestampMs), () => clearedCount++)
+        {
+            CachePeek = (pos, _) => pos == 1000 ? f1 : null,
+            IsDecodeDeferred = () => deferred,
+            Provider = (pos, _, _) => { providerCalls++; return tcs.Task; }
+        };
+        q.Request(1000, 12000);
+        q.Request(5000, 12000); // uncached -> must clear stale frame immediately
+        Check(clearedCount == 1 && shownStamps.SequenceEqual(new long[] { 1000 }),
+            "SeekThumbnailQueue clears stale preview pixels immediately when hovering onto an uncached bucket");
+        q.InvalidateMedia(); // switch episode before tcs completes
+        tcs.SetResult(f1 with { TimestampMs = 5000 });
+        Check(shownStamps.SequenceEqual(new long[] { 1000 }),
+            "SeekThumbnailQueue.InvalidateMedia discards late completions from previous episode");
+        deferred = true;
+        q.Request(6000, 12000);
+        Check(providerCalls == 1,
+            "SeekThumbnailQueue skips pointless decode retries while IsDecodeDeferred is true");
+    }
+
+    // 4. Fixed thumbnail card layout has identical width/height across timestamps (zero 58/76 -> 208 jump)
+    var cardA = SeekPreviewPlacement.Compute(100, 800, 3_600_000, hasImage: true, timeText: "05:00");
+    var cardB = SeekPreviewPlacement.Compute(500, 800, 3_600_000, hasImage: true, timeText: "1:05:00");
+    Check(Math.Abs(cardA.PreviewWidth - cardB.PreviewWidth) < 0.01 &&
+          Math.Abs(cardA.PreviewHeight - cardB.PreviewHeight) < 0.01 &&
+          cardA.PreviewWidth == SeekPreviewPlacement.FullImageWidth,
+        "SeekPreviewPlacement holds fixed 16:9 card dimensions across timestamps without width jump");
 }
 
 Console.WriteLine($"{checks} checks passed");

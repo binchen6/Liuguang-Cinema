@@ -135,6 +135,9 @@ public sealed class PlaybackRequest
     [JsonIgnore] internal bool ForceSoftwareDecoding { get; set; }
     [JsonIgnore] internal bool IsDiscImage { get; set; }
     [JsonIgnore] internal bool UnwrapPngHlsSegments { get; set; }
+    [JsonIgnore] internal string? PreviewUrl { get; set; }
+    [JsonIgnore] internal Dictionary<string, string>? PreviewHeaders { get; set; }
+    [JsonIgnore] internal int MainVideoHeight { get; set; }
     [JsonIgnore] internal bool MagnetApproved { get; set; }
     [JsonIgnore] internal TV.Services.Playback.MagnetPlayback? Magnet { get; set; }
     public Uri? Danmaku { get; set; }
@@ -162,7 +165,11 @@ public sealed class PlaybackRequest
         HlsVodTimelineProvider = HlsVodTimelineProvider,
         SeekOnAudioTrackChange = SeekOnAudioTrackChange, UseAvformatDemuxer = UseAvformatDemuxer, IsDiscImage = IsDiscImage,
         ForceSoftwareDecoding = ForceSoftwareDecoding,
-        UnwrapPngHlsSegments = UnwrapPngHlsSegments, MagnetApproved = MagnetApproved
+        UnwrapPngHlsSegments = UnwrapPngHlsSegments,
+        PreviewUrl = PreviewUrl,
+        PreviewHeaders = PreviewHeaders is null ? null : new(PreviewHeaders, StringComparer.OrdinalIgnoreCase),
+        MainVideoHeight = MainVideoHeight,
+        MagnetApproved = MagnetApproved
     };
 }
 

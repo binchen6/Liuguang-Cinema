@@ -6,7 +6,7 @@ using TV.Models;
 namespace TV.Services.Playback;
 
 internal sealed record DashSelection(IReadOnlyList<QualityOption> Options, string? Manifest, QualityOption? SelectedQuality,
-    VideoColorKind ColorKind = VideoColorKind.Unknown, long SelectedBandwidthBps = 0);
+    VideoColorKind ColorKind = VideoColorKind.Unknown, long SelectedBandwidthBps = 0, string? PreviewManifest = null);
 
 internal static class DashManifest
 {
@@ -50,12 +50,13 @@ internal static class DashManifest
                 return bw > 0 ? option with { BandwidthBps = bw } : option;
             }).ToArray();
         var detectedColor = DetectColorKind(periods.SelectMany(period => period));
+        var previewManifest = BuildLightweightPreviewManifest(root, ns, address);
         if (!quality.IsSpecific && !quality.RequestsOriginal && maxBandwidthBps is not > 0)
-            return new DashSelection(options, null, null, detectedColor, options.FirstOrDefault()?.BandwidthBps ?? 0);
+            return new DashSelection(options, null, null, detectedColor, options.FirstOrDefault()?.BandwidthBps ?? 0, previewManifest);
         var selected = quality.IsSpecific || quality.RequestsOriginal
             ? options.FirstOrDefault(option => new VideoFormat(option.Height, option.FrameRate ?? 0).Matches(quality))
             : options.FirstOrDefault(option => !maxBandwidthBps.HasValue || option.BandwidthBps <= maxBandwidthBps.Value) ?? options.LastOrDefault();
-        if (selected is null) return new DashSelection(options, null, null, detectedColor);
+        if (selected is null) return new DashSelection(options, null, null, detectedColor, PreviewManifest: previewManifest);
 
         var baseUrls = root.Elements(ns + "BaseURL").ToArray();
         if (baseUrls.Length == 0)
@@ -83,7 +84,57 @@ internal static class DashManifest
                 if (!set.Elements(ns + "Representation").Any()) set.Remove();
         }
         return new DashSelection(options, root.ToString(SaveOptions.DisableFormatting), selected, DetectColorKind(chosenList),
-            chosenList.Select(r => r.Bandwidth).DefaultIfEmpty(0).Max());
+            chosenList.Select(r => r.Bandwidth).DefaultIfEmpty(0).Max(), previewManifest);
+    }
+
+    private static string? BuildLightweightPreviewManifest(XElement originalRoot, XNamespace ns, Uri address)
+    {
+        var clone = new XElement(originalRoot);
+        var baseUrls = clone.Elements(ns + "BaseURL").ToArray();
+        if (baseUrls.Length == 0)
+        {
+            var baseUri = new Uri(address, ".");
+            if (!string.IsNullOrEmpty(address.Query) && string.IsNullOrEmpty(baseUri.Query))
+                baseUri = new UriBuilder(baseUri) { Query = address.Query }.Uri;
+            clone.AddFirst(new XElement(ns + "BaseURL", baseUri.AbsoluteUri));
+        }
+        foreach (var baseUrl in baseUrls)
+        {
+            if (!Uri.TryCreate(address, baseUrl.Value.Trim(), out var origin) || origin.Scheme is not ("http" or "https") ||
+                origin.UserInfo.Length > 0) return null;
+            baseUrl.Value = origin.AbsoluteUri;
+        }
+
+        var keptAnyVideo = false;
+        foreach (var period in clone.Elements(ns + "Period").ToArray())
+        {
+            var sets = period.Elements(ns + "AdaptationSet").ToArray();
+            var videos = sets.SelectMany(set => set.Elements(ns + "Representation").Select(rep => ReadVideo(rep, set)))
+                .OfType<Representation>().ToArray();
+            if (videos.Length == 0) continue;
+            // Pick the lightest single MP4 video representation (<=720p, non-DV5 preferred) and strip audio/subtitle tracks
+            // so hover previews decode a single tiny track cleanly (LibVLC 3's mkv demuxer fails seeking WebM DASH SegmentBase).
+            var mp4Videos = videos.Where(v => v.MimeType.Contains("mp4", StringComparison.OrdinalIgnoreCase)).ToArray();
+            if (mp4Videos.Length == 0) return null;
+            var usable = mp4Videos.Where(v => v.ColorKind != VideoColorKind.DolbyVisionProfile5).DefaultIfEmpty(mp4Videos[0]).ToArray();
+            var light = usable.Where(v => v.Format.Height is > 0 and <= 720).DefaultIfEmpty().OfType<Representation>().ToArray();
+            var chosen = (light.Length > 0 ? light : usable)
+                .OrderBy(v => v.Bandwidth > 0 ? v.Bandwidth : long.MaxValue)
+                .ThenBy(v => v.Format.Height > 0 ? v.Format.Height : int.MaxValue)
+                .First();
+            keptAnyVideo = true;
+            foreach (var set in sets)
+            {
+                if (!ReferenceEquals(set, chosen.Set))
+                {
+                    set.Remove();
+                    continue;
+                }
+                foreach (var rep in set.Elements(ns + "Representation").ToArray())
+                    if (!ReferenceEquals(rep, chosen.Element)) rep.Remove();
+            }
+        }
+        return keptAnyVideo ? clone.ToString(SaveOptions.DisableFormatting) : null;
     }
 
     private static Representation? ReadVideo(XElement element, XElement set)
@@ -100,7 +151,7 @@ internal static class DashManifest
         if (type is null && mime is null && height == 0) return null;
         _ = long.TryParse(Attribute("bandwidth"), NumberStyles.None, CultureInfo.InvariantCulture, out var bandwidth);
         return new Representation(element, set, new VideoFormat(height, VideoFormat.ReadFrameRate(Attribute("frameRate"))),
-            bandwidth, ReadColorKind(element, set, Attribute("codecs") ?? string.Empty));
+            bandwidth, ReadColorKind(element, set, Attribute("codecs") ?? string.Empty), mime ?? string.Empty);
     }
 
     private static VideoColorKind ReadColorKind(XElement element, XElement set, string codecs)
@@ -132,5 +183,5 @@ internal static class DashManifest
         return kinds.Length == 1 ? kinds[0] : VideoColorKind.Unknown;
     }
 
-    private sealed record Representation(XElement Element, XElement Set, VideoFormat Format, long Bandwidth, VideoColorKind ColorKind);
+    private sealed record Representation(XElement Element, XElement Set, VideoFormat Format, long Bandwidth, VideoColorKind ColorKind, string MimeType);
 }

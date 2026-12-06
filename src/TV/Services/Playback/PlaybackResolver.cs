@@ -300,6 +300,22 @@ public sealed class PlaybackResolver(AppServices services)
                         {
                             await TryProbeUnlabeledHlsColorAsync(request, selection.Playlist ?? master, payload.FinalUri, getHdrOutput, token);
                         }
+                        if (!forDownload && !request.IsMusic && request.Kind == PlaybackKind.Vod &&
+                            selection.Playlist is not null &&
+                            !string.IsNullOrWhiteSpace(selection.PreviewVariantUri) &&
+                            Uri.TryCreate(payload.FinalUri, selection.PreviewVariantUri, out var previewUri) &&
+                            MediaRequestHeaders.IsHttpAddress(previewUri))
+                        {
+                            var origin = new Uri(request.Url);
+                            var previewHeaders = new Dictionary<string, string>(
+                                MediaRequestHeaders.ForTarget(request.Headers, origin, previewUri), StringComparer.OrdinalIgnoreCase);
+                            request.PreviewUrl = services.Cloud.ProxyMedia(
+                                new CloudPlayResult(previewUri.AbsoluteUri, previewHeaders, "application/vnd.apple.mpegurl")
+                                {
+                                    UnwrapPngHlsSegments = unwrapPngHlsSegments
+                                }, isLive: false, preserveTimeline: true);
+                            request.PreviewHeaders = null;
+                        }
                         if (selection.Playlist is { } selected)
                         {
                             var origin = new Uri(request.Url);
@@ -347,6 +363,15 @@ public sealed class PlaybackResolver(AppServices services)
                         await ApplyProbedColorAsync(request, new MediaColorInfo(selection.ColorKind), getHdrOutput, token);
                     if (quality.IsSpecific && selection.SelectedQuality is null)
                         throw new NotSupportedException($"该线路未提供 {quality.Name}。");
+                    if (!request.IsMusic && request.Kind == PlaybackKind.Vod && !string.IsNullOrWhiteSpace(selection.PreviewManifest))
+                    {
+                        var previewOrigin = new Uri(request.Url);
+                        var previewHeaders = MediaRequestHeaders.ForTarget(request.Headers, previewOrigin, payload.FinalUri);
+                        request.PreviewUrl = services.Cloud.ProxyMedia(
+                            new CloudPlayResult(payload.FinalUri.AbsoluteUri, previewHeaders, DashManifest.ContentType),
+                            selection.PreviewManifest);
+                        request.PreviewHeaders = null;
+                    }
                     if (selection.Manifest is { } selected)
                     {
                         var origin = new Uri(request.Url);

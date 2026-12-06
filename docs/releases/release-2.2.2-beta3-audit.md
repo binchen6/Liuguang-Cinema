@@ -4,7 +4,7 @@
 - **起手未提交改动核查**：工作区起手包含 5 个已修改文件（`BaiduCloudProvider.cs` 修复登录态分享 `share_uk` 与空根目录 `"/"` 规范化、`VodClientRouter.cs` + `VodCardViewModel.cs` + `VodViewModel.cs` 复用同源新鲜列表卡片补齐残缺详情字段、`scripts/release-regressions.cs` 对应回归用例）及未跟踪提示词 `docs/assets/提示词-2.2.2-beta3.md`；已保留现有改动，并发现 `BaiduCloudProvider.cs` 新增回归存在空 `Cookie` 头缺陷（已入账 `D6-00`）。
 - **目标版本**：`2.2.2-beta.3`
 - **隔离数据目录**：所有运行与测试统一使用 `artifacts/tmp/beta3-*` 作为 `TV_DATA_ROOT`，不污染正式用户数据。
-- **当前阶段**：W1 十域全量审计与 W2 播放/渲染/代理稳定性修复已完成，进入 W3 悬浮缩略图架构升级阶段。
+- **当前阶段**：W1 审计、W2 播放稳定性与 W3 悬浮缩略图架构升级已完成（4 类公网在线协议全绿通过），进入 W6 片头片尾全路径修复与交互重构阶段。
 
 ---
 
@@ -75,9 +75,9 @@
 | D3-07 | D3 | `CloudMediaProxy.cs:466-484,585-601,1036,1090-1117,1624-1637`, `CloudBlockCache.cs:580-666` | 高频切集/seek/退出并发或网盘 429 重试 | `ReleaseSegmentBudget` 锁外清零致账本泄漏；`ReleaseSession` 锁外释放 CTS 致 ODE；`_throughput` 切源不重置；`FetchBlockAsync` 持 `_providerGate` 睡眠 4s | P1 | 预算增减全入 `_segmentBudgetSync`；`ReleaseSession` 入 `session.Sync`；切源重置吞吐表；重试睡眠/刷新前释放 `_providerGate`；PNG 按魔数识别 | `release-regressions.cs` 513 项通过 | **已修复并验证** |
 | D3-08 | D3 | `SniffService.cs:31-50,145,158-331`, `WebViewRuntime.cs:25,59` | WebView2 进程崩溃或安装器超时 | 未订阅 `ProcessFailed` 致 `_ready` 永久卡死；异步卸载时竞态释放 `_gate`；超时不杀安装进程 | P2 | 订阅 `ProcessFailed` 重置实例；超时终止子进程；捕获 `undefined` 与安全取消 | `release-regressions.cs` 513 项通过 | **已修复并验证** |
 | D3-09 | D3 | `DnsResolverService.cs:29,38,117,125,152`, `SiteSessionStore.cs:67,92`, `GitHubMirrorService.cs:216` | 自定义 DNS 取消/IPv6/UDP 错；长时多源运行 | 每次连库查 DNS；多 IP 循环吞取消；UDP 不捕 `SocketException`；`SiteSessionStore` 无上限缓存 null 源；镜像下载每 64KB 建 CTS | P2 | 5s 内存配置缓存、修复取消与 UDP 故障转移、限制 `SiteSessionStore` 上限 256、复用读 CTS 并给镜像延迟加 15m TTL | `release-regressions.cs` 513 项通过 | **已修复并验证** |
-| D4-01 | D4/W3 | `SeekThumbnailService.cs:118,201-261`, `PlayerViewModel.cs:588,1854,1894`, `SeekThumbnailQueue.cs:22,66-82` | 播放中悬停未缓存桶或刚暂停 1.5s 内悬停 | `MainPlaybackActive` 门禁直接返回 `null` 退化纯时间气泡，触发队列二次空试 + 1.5s 退避且 `TogglePause` 不即时同步 | P1 | 架构升级：Tier 0 故事板/I-Frame + Tier 1 渲染器零开销被动采帧 + Tier 2 低码率/单线程仅关键帧安全解码（保留 4K/蓝牙抗争抢边界），即时同步暂停状态 | `release-regressions.cs` + `playback-stability` + 在线实测 | 待修复 |
-| D4-02 | D4/W3 | `SeekThumbnailService.cs:146,170-173,377-506,535-566,612-657` | 跨片同位置悬停；原生 stop 超时 3s | `core.TimeMs` 未重置致新片误采第 0 帧；超时放弃 `media` 未防终结器 UAF；`StalledCores` 永不回收且 3 次永久禁用预览 | P1 | `Volatile` 重置 `TimeMs=-1` 与 seek 代次校验；`ActiveMedia` 挂 `DecoderCore`；迟到结束自动回收释出 `StalledCores` 与计数 | `release-regressions.cs` 新增 | 待修复 |
-| D4-03 | D4/W3 | `PlayerSeekBar.xaml(.cs):38,172-256`, `SeekThumbnailQueue.cs:12-96`, `SeekThumbnailService.cs:111,568-571`, `PlayerPage.xaml.cs:2757` | 悬停/快速滑动/拖拽切集/3s 自动隐藏控制栏 | 卡片宽度 `58/76 -> 208` 跳变；新桶解码期残留旧位置帧；`_displayed` 无媒体代次；每帧 187KB LOH 分配 + UI 线程流拷贝；自动隐藏误调 `ResetPreview` 销毁位图 | P1 | 固定 `208×143` 占位壳；换桶即清/占位无残帧；队列加 `mediaGeneration`；32 槽固定 BGRA 缓冲池 + `uint32` alpha + `IBufferByteAccess` 拷贝；自动隐藏改调 `HidePreview` | `release-regressions.cs` 新增 + 实机验证 | 待修复 |
+| D4-01 | D4/W3 | `SeekThumbnailService.cs:118,201-261`, `PlayerViewModel.cs:588,1854,1894`, `SeekThumbnailQueue.cs:22,66-82` | 播放中悬停未缓存桶或刚暂停 1.5s 内悬停 | `MainPlaybackActive` 门禁直接返回 `null` 退化纯时间气泡，触发队列二次空试 + 1.5s 退避且 `TogglePause` 不即时同步 | P1 | 三级抗争抢架构：Tier 0 轻量化 SDR/单视频轨 MP4 预览清单 + Tier 1 渲染器零开销被动采帧 + Tier 2 `avcodec-threads=2`/`skip-frame=1` 播放态安全解码（保留 4K 单流与音频压力保护边界），暂停即时 `ClearBackoff` | `release-regressions.cs` 520 项 + 4 协议公网播放态全绿 | **已修复并在线验证** |
+| D4-02 | D4/W3 | `SeekThumbnailService.cs:146,170-173,377-506,535-566,612-657` | 跨片同位置悬停；原生 stop 超时 3s | `core.TimeMs` 未重置致新片误采第 0 帧；超时放弃 `media` 未防终结器 UAF；`StalledCores` 永不回收且 3 次永久禁用预览 | P1 | `Volatile` 重置 `TimeMs=-1` 与 `MediaEpoch` 代次校验；`ActiveMedia` 挂 `DecoderCore`；迟到停止自动 `ReclaimStalledCore` 恢复预算 | `release-regressions.cs` 520 项通过 | **已修复并验证** |
+| D4-03 | D4/W3 | `PlayerSeekBar.xaml(.cs):38,172-256`, `SeekThumbnailQueue.cs:12-96`, `SeekThumbnailService.cs:111,568-571`, `PlayerPage.xaml.cs:2757` | 悬停/快速滑动/拖拽切集/3s 自动隐藏控制栏 | 卡片宽度 `58/76 -> 208` 跳变；新桶解码期残留旧位置帧；`_displayed` 无媒体代次；每帧 187KB LOH 分配 + UI 线程流拷贝；自动隐藏误调 `ResetPreview` 销毁位图 | P1 | 固定 `208×143` 占位壳；换桶即清无残帧；队列加 `_mediaGeneration` + 75ms 播放防抖；32 槽 BGRA 缓冲池 + `uint32` alpha + `IBufferByteAccess` 拷贝；自动隐藏改调 `HidePreview` | `release-regressions.cs` 新增 5 项 W3 回归 | **已修复并验证** |
 | D4-04 | D4 | `PlayerViewModel.cs:1177-1210,1934,2089-2157` | 播放本地视频（含 `PlayerOnly`） | 本地文件每秒仍跑在线 ABR 与 `SmartPlaybackOrchestrator`，每秒 UI 线程新建 WinRT `DisplayInformation` 且 HUD 误显“锁画质大缓冲” | P2 | 本地/磁力路径剥离在线 ABR 与代理预算，缓存 HDR 显示器状态 | `release-regressions.cs` 513 项通过 | **已修复并验证** |
 | D4-05 | D4 | `MagnetPlayback.cs:74-96,154-208,339-347`, `MagnetMetadataWorker.cs:21` | 无 DHT 网络下磁力播放；边播边下/投送 | `OpenAsync` 丢弃所有 `magnet.AnnounceUrls` tracker；`SaveSelectedFileAsync` 持 `_streamGate` 达 45s 饿死 35s 读超时；硬编码 `TV.exe` | P1 | 保留并注入已解析 tracker；下载分片 128KB/15s 让出 `_streamGate`；用 `Environment.ProcessPath` 并同步释放 | `release-regressions.cs` 513 项通过 | **已修复并验证** |
 | D4-06 | D4 | `IsoMediaReader.cs:95,267-273,453-503` | 分片 >4GB 蓝光 ISO 或 AVDP 在 `lastSector-256` | 漏检 `lastSector-256` 且跳过 UDF Tag 258 (`extType==3`) 续链致截断 | P2 | 补 `lastSector-256`、支持有界 Tag 258 续链并按 `infoLength` 裁剪末段 | `release-regressions.cs` 513 项通过 | **已修复并验证** |
@@ -111,11 +111,16 @@
 
 ## 4. 改动清单（按逻辑模块）
 
-- **W2 播放稳定性、渲染与流协议治理**（含 `D1-01..D1-11`, `D2-01..D2-05`, `D3-01..D3-09`, `D4-04..D4-06`, `D6-00`）：
+- **W2 播放稳定性、渲染与流协议治理**（提交 `f77b9c4`，含 `D1-01..D1-11`, `D2-01..D2-05`, `D3-01..D3-09`, `D4-04..D4-06`, `D6-00`）：
   - 播放核心与音画同步：`PlayerService.cs`（去每 Tick 音量写回、保留 `RawFrameRate`/字幕延迟、`_stopping` 引用计数、HLS 时钟先于 `AwaitingPosition` 映射、`ReleaseStoppedInput` 清理分辨率与 `CurrentRequest`、`ReleaseVideoOutput` 先保引用再置空 `_libVLC`、去除非代理多轨流冗余 `:adaptive-use-access=true`）、`HlsVodTimeline.cs`（`NotifySeek` 预置断层基线）、`PlaybackPositionSync.cs`（短 seek 防回跳）、`PlaybackSeekCoordinator.cs`（倍速感知 settle、`SyncPauseIntent`、删除死字段 `SuggestLowerQuality`/`_stallEvents`/`HasPlayedMedia`）、`PlayerViewModel.cs` & `PlayerViewModel.Casting.cs`（本地文件彻底隔离在线 ABR/恢复、安全 CTS 生命周期、跨集保倍速、`SetClarityEnhancementAsync`、动态 SPU 延迟 50ms 节流、缓存 HDR 显示状态、删 6 处死成员）、`PlayerPage.xaml.cs`（`ReadCustomVideoMetrics` 帧预算修正、接入 `SetClarityEnhancementAsync`）。
   - 自定义渲染与色彩：`EnhancedVideoRenderer.cs`（缓冲池扩至 12/16 + retired 溢出分配根治 P0 `LockFrame` 空指针、禁 250ms 窃帧、`_callbacksIdle.Reset()` 入锁、`MaximumFrameLatency=1`、`_renderSync` 统一保护、`DetachCallbacks` 释放非托管帧、新增 `TryCaptureCurrentFrameBgra` 供 W3 被动采帧）、`SmartPlaybackOrchestrator.cs`（补 DV5）、`VideoColorRestorer.cs`（修 `ceilingPeak`）、`MediaColorProbe.cs`（MKV 止于 `Cluster`）。
   - 代理、流协议与基础设施：`CloudMediaProxy.cs` & `CloudBlockCache.cs` & `ProgressiveSegmentBuffer.cs`（预览 `TryShareAvailable`/`TryGetCachedPrefix` + 非破坏性 HLS 借用 + 单槽 `_previewGate` + 2MB Range 钳制、HTTP/1.1 Keep-Alive、直播 `#EXT-X-MEDIA-SEQUENCE` 单调序号与滑窗裁剪、向后 seek 淘汰与连续 `BufferedSeconds`、DASH `<BaseURL>` 重写与 `/media/{id}/{subpath}`、广播自适应配置/预算、原子化预算与锁定 `ReleaseSession`）、`DashManifest.cs`（CMAF + query 保留）、`HlsPlaylistCleaner.cs`（`#EXT-X-CUE-IN:`）、`PlaybackResolver.cs`（删 DASH 代理重拷头）、`SourceHttpClient.cs`、`IsoMediaReader.cs`（2MB 复用缓冲 + 取消 + `lastSector-256` + Tag 258）、`MagnetPlayback.cs` & `MagnetMetadataWorker.cs`、`SniffService.cs` & `WebViewRuntime.cs`、`DnsResolverService.cs` & `SiteSessionStore.cs` & `GitHubMirrorService.cs`、`BaiduCloudProvider.cs`（D6-00）。
   - 回归覆盖：`scripts/release-regressions.cs` 新增 12 项 W2 回归（总计 **513 项全部通过**）。
+- **W3 进度条悬浮缩略图架构升级与防闪跳治理**（含 `D4-01..D4-03` 及实测暴露的 `#EXT-X-BYTERANGE` 预取/预览流修补）：
+  - 三级抗争抢架构：`MediaModels.cs`、`HlsManifest.cs`（提取最轻 SDR 预览子流与 `#EXT-X-I-FRAME-STREAM-INF`）、`DashManifest.cs`（生成单视频轨最轻 MP4 `PreviewManifest`，规避 LibVLC 3 WebM DASH seek 缺陷）、`PlaybackResolver.cs`（为重编码/锁定画质流绑定代理 `PreviewUrl`）、`SeekThumbnailService.cs`（Tier 1 渲染器被动采帧 `TryIngestPassiveFrame`、Tier 2 播放态安全解码 `:avcodec-threads=2 :avcodec-skip-frame=1` 并严格保留 4K 单流与 `AudioPipelineUnderPressure` 音频保护边界、`Volatile` `TimeMs`/`MediaEpoch`、`ActiveMedia` 挂 `DecoderCore`、`ReclaimStalledCore` 自动回收卡死实例、32 槽 BGRA 缓冲池与 `uint32` alpha 填充）。
+  - UI/队列零跳变与零残帧：`SeekThumbnailQueue.cs`（`_mediaGeneration`、`clearDisplay` 即时清残帧、`IsDecodeDeferred` 免空试、75ms 播放防抖、`ClearBackoff`）、`PlayerSeekBar.xaml(.cs)`（固定 16:9 占位壳消除 `58/76 -> 208` 跳变、`IBufferByteAccess` 零流分配拷贝、`HidePreview` 保留位图）、`PlayerPage.xaml.cs` & `PlayerViewModel.cs`（接入被动采帧与音频压力同步，3s 自动隐藏改调 `HidePreview`）。
+  - 实测捕获深层根因并根除：`CloudMediaProxy.cs`（预览开区间 Range 先输出常驻前缀再平滑续接尾段且 `_previewGate` 仅限建连阶段，消除热解码器跳转死锁；`#EXT-X-BYTERANGE` 媒体清单禁用整文件无 Range 预取，消除 Apple fMP4 11s 跳转卡顿）。
+  - 回归覆盖：`scripts/release-regressions.cs` 新增 7 项 W3 回归（总计 **520 项通过**），`scripts/playback-stability-regressions.cs` 正式开启 `MainPlaybackActive = true` 实测播放态缩略图。
 
 ---
 
@@ -150,15 +155,17 @@
 
 ### 5.2 改动后验证（严格分级）
 
-- **构建通过**：W2 后 `Release x64` 通过（0 警告、0 错误，36.33s）。
-- **离线回归通过**：W2 后 `scripts/run-release-regressions.ps1` **513/513 通过**（含新增 12 项 W2 回归与 D6-00 修复）。
+- **构建通过**：W3 后 `Release x64` 通过（0 警告、0 错误，36.03s）。
+- **离线回归通过**：W3 后 `scripts/run-release-regressions.ps1` **520/520 通过**（含 W2 12 项 + W3 7 项新增回归）。
 - **接口解析通过**：待 W4/W7/W8 完成后汇总全量接口实测。
 - **短样本解码通过**：待 W4/W11 汇总。
-- **长时连续播放·拖动·音画同步在线实测通过（阶段记录 — W2 Shaka DASH 公网实测）**：
-  - `Shaka DASH` (`https://storage.googleapis.com/shaka-demo-assets/angel-one/dash.mpd`，`online-resolved` 自动画质 45s 压力测试)：
-    - 起播耗时：`11577 ms` → **`6342 ms`**（-45%）
-    - Seek 次数：`8` → **`16`**
-    - 最长跳转恢复：`10012 ms (FAIL)` → **`4112 ms (PASS)`**（-59%）
-    - 最长时钟间隔：`1971 ms` → **`1054 ms`**（-47%）
-    - 丢音频缓冲：`195` → **`0`**（-100%）
-    - 36/36 项在线压力检查全部 PASS；其余公网协议（Mux HLS / Blender MP4 / Apple fMP4 / 实机桌面 WinUI）将在 W3/W11 完成后全矩阵复测。
+- **长时连续播放·拖动·音画同步与播放态缩略图在线实测通过（W2+W3 四协议公网实测，`MainPlaybackActive=true`）**：
+
+| 源 / 协议 | 模式 | 起播(ms) | 持续(s) | Seek次数 | 最长时钟间隔(ms) | 最长跳转恢复(ms) | 丢音频缓冲 | 丢帧 | 播放态缩略图耗时(ms) | 结果 |
+| --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |
+| Mux HLS (`x36xhzz.m3u8`) | `online-resolved` (auto, proxy) | **1572** (原1914) | 45.6 | 16 | 1053 (原1066) | 2901 | **1** (播中0) | **0** | **887 / 1039 / 1516 / 1202** (原播中0%) | **PASS (36/36)** |
+| Shaka DASH (`angel-one/dash.mpd`) | `online-resolved` (auto) | **5697** (原11577) | 45.5 | **16** (原8) | **1065** (原1971) | **3975** (原**10012 FAIL**) | **11** (播中0, 原195) | 2 (原3) | **1750 / 1642 / 1187 / 2021** (原播中0%) | **PASS (36/36)** |
+| Blender MP4 1080p (`sintel_trailer-1080p.mp4`) | `online-resolved` (auto, proxy) | 5195 | 45.5 | 16 | **452** (原462) | **1024** (原1298) | **0** | **1** (原2) | **862 / 4171 / 633 / 1898** (原播中0%) | **PASS (36/36)** |
+| Apple fMP4 HLS (`img_bipbop_adv_example_fmp4/master.m3u8`) | `online-resolved` (auto, proxy) | **4110** (原4283) | 46.0 | 16 | **903** (原918) | 5974 | 13 | **0** | **2345 / 2935 / 1266 / 1632** (原播中0%) | **PASS (36/36)** |
+
+> 其余实机桌面 WinUI 4K/多音轨/实站点长时播放在 W11 汇总复测。

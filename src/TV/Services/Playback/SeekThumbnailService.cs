@@ -1,3 +1,4 @@
+using System.Collections.Concurrent;
 using System.Diagnostics;
 using System.Globalization;
 using System.Runtime.InteropServices;
@@ -110,19 +111,25 @@ internal sealed class SeekThumbnailService : IDisposable
     private const int Pitch = Width * 4;
     private const int FrameBytes = Pitch * Height;
     private const int MaxCacheEntries = 32; // <= ~5.9 MB ceiling
+    internal const int ThumbnailWidth = Width;
+    internal const int ThumbnailHeight = Height;
     private static readonly TimeSpan IdleReleaseDelay = TimeSpan.FromMinutes(2);
     internal const string PreviewUserAgent = "LiuguangSeekPreview/1.0";
     internal volatile bool SuspendRemoteCapture;
-    // A preview frame costs a second software decoder pass over the same stream. While the main player renders
-    // audio that load is what pushes libvlc's output past its flush threshold, so previews stay cache-only.
+    // Tracks whether the main player is actively rendering audio/video. Background PrepareAsync remains
+    // paused-only; live hover CaptureAsync uses tiered anti-contention (lightweight PreviewUrl or 1-thread
+    // keyframe-only decode) and falls back to cache/passive-only when audio is pressured or 4K single-rendition.
     internal volatile bool MainPlaybackActive;
+    internal volatile bool AudioPipelineUnderPressure;
+    internal volatile int ActiveMainVideoHeight;
 
-    private sealed class Capture(long targetMs, long toleranceMs, bool warm, long previousMs)
+    private sealed class Capture(long targetMs, long toleranceMs, bool warm, long previousMs, int mediaEpoch)
     {
         internal long TargetMs { get; } = targetMs;
         internal long ToleranceMs { get; } = toleranceMs;
         internal bool Warm { get; } = warm;
         internal long PreviousMs { get; } = previousMs;
+        internal int MediaEpoch { get; } = mediaEpoch;
         internal long StartedTick { get; } = Stopwatch.GetTimestamp();
         internal volatile bool SeekIssued;
         internal int FramesNearTarget = warm ? -1 : 0;
@@ -131,12 +138,13 @@ internal sealed class SeekThumbnailService : IDisposable
     }
 
     // One native decoder instance, kept as a unit so that a stalled core can be detached whole:
-    // its frame buffer and video callbacks stay alive with it while the service starts a fresh one.
+    // its active Media, frame buffer and video callbacks stay alive with it while the service starts a fresh one.
     private sealed class DecoderCore(LibVLC vlc, MediaPlayer player, nint frame)
     {
         internal LibVLC Vlc { get; } = vlc;
         internal MediaPlayer Player { get; } = player;
         internal nint Frame { get; } = frame;
+        internal Media? ActiveMedia { get; set; }
         // Referenced for as long as libvlc may still invoke the video callbacks.
         internal MediaPlayer.LibVLCVideoLockCb? Lock { get; set; }
         internal MediaPlayer.LibVLCVideoDisplayCb? Display { get; set; }
@@ -144,19 +152,22 @@ internal sealed class SeekThumbnailService : IDisposable
         // callback: libvlc_media_player_get_time needs the player lock that Stop() holds while it waits
         // for the video output thread to join, and that thread is the one running the callback.
         internal long TimeMs = -1;
+        internal int MediaEpoch;
     }
 
     private readonly SemaphoreSlim _gate = new(1, 1);
     private readonly object _cacheSync = new();
     private readonly Dictionary<string, LinkedListNode<(string Key, string Url, SeekThumbnail Frame)>> _cache = new(StringComparer.Ordinal);
     private readonly LinkedList<(string Key, string Url, SeekThumbnail Frame)> _lru = [];
+    private readonly ConcurrentStack<byte[]> _framePool = new();
     private readonly Timer _idleTimer;
     private readonly CancellationTokenSource _lifetime = new();
     private readonly CancellationToken _lifetimeToken;
     private DecoderCore? _core;
     private MediaPlayer? Player => _core?.Player;
-    private Media? _media;
-    private string? _activeUrl;
+    private string? _activeCaptureUrl;
+    private string? _activeSessionUrl;
+    private bool _activeKeyframeOnly;
     private volatile Capture? _capture;
     private volatile bool _disposed;
     private volatile bool _disabled;
@@ -165,8 +176,8 @@ internal sealed class SeekThumbnailService : IDisposable
     private long _lastSuspendLogMs;
     private long _lastPlaybackGateLogMs;
     private int _cacheVersion;
-    // Cores whose native stop never returned. They are parked for the remaining process lifetime:
-    // their input thread may still be running and calling the video callbacks, so nothing may be freed.
+    // Cores whose native stop exceeded NativeStopTimeout. Kept rooted until their background stop finishes,
+    // at which point ReclaimStalledCore disposes them and restores stalled budget cleanly.
     private static readonly List<DecoderCore> StalledCores = new();
     private static int _stalledCount;
     private const int MaxStalledCores = 3;
@@ -194,7 +205,49 @@ internal sealed class SeekThumbnailService : IDisposable
         return TryGetCached(BuildKey(request.Url, bucketMs), out frame);
     }
 
-    // Warm only one nearby frame, after main playback is healthy. Never queue
+    /// <summary>
+    /// Tier 1 zero-overhead passive harvesting: copies an already-decoded frame from the main renderer
+    /// when playback enters an uncached seek bucket, avoiding any second decoder or network I/O.
+    /// </summary>
+    internal bool TryIngestPassiveFrame(PlaybackRequest request, long positionMs, long durationMs,
+        Func<byte[], int, int, bool> copyBgra)
+    {
+        if (_disposed || !IsSupported(request) || positionMs < 0 || durationMs <= 0) return false;
+        var bucketMs = QuantizeBucketMs(positionMs, durationMs);
+        var key = BuildKey(request.Url, bucketMs);
+        if (TryGetCached(key, out _)) return false;
+        var version = Volatile.Read(ref _cacheVersion);
+        var buffer = RentFrameBuffer();
+        if (!copyBgra(buffer, Width, Height))
+        {
+            ReturnFrameBuffer(buffer);
+            return false;
+        }
+        Cache(key, request.Url, new SeekThumbnail(Width, Height, buffer, bucketMs), version);
+        return true;
+    }
+
+    internal bool IsLiveDecodeAllowed(PlaybackRequest request)
+    {
+        if (_disposed || _disabled || !IsSupported(request)) return false;
+        var captureUrl = ResolveCaptureUrl(request);
+        var isLocal = Uri.TryCreate(captureUrl, UriKind.Absolute, out var uri) && uri.IsFile;
+        if (SuspendRemoteCapture && !isLocal) return false;
+        if (!MainPlaybackActive) return true;
+        // Preserve 2.1.8/beta.2 Bluetooth & WASAPI audio protection: never open a second decoder
+        // while the main audio pipeline is experiencing starvation/drift or decoding a heavy single-rendition 4K stream.
+        if (AudioPipelineUnderPressure) return false;
+        var hasLightweightPreview = !string.IsNullOrWhiteSpace(request.PreviewUrl);
+        if (!hasLightweightPreview)
+        {
+            var effectiveHeight = Math.Max(request.MainVideoHeight, ActiveMainVideoHeight);
+            if (effectiveHeight >= 1440 || request.CurrentStreamBandwidthBps >= 12_000_000)
+                return false;
+        }
+        return true;
+    }
+
+    // Warm only one nearby frame, after main playback is paused. Never queue
     // background work ahead of a hover already waiting for the decoder.
     internal async Task PrepareAsync(PlaybackRequest request, long positionMs, long durationMs, CancellationToken token)
     {
@@ -204,8 +257,9 @@ internal sealed class SeekThumbnailService : IDisposable
         if (!await _gate.WaitAsync(0, cancellation.Token).ConfigureAwait(false)) return;
         try
         {
-            if (_disposed || _disabled || SuspendRemoteCapture) return;
-            if (string.Equals(_activeUrl, request.Url, StringComparison.Ordinal) &&
+            if (_disposed || _disabled || SuspendRemoteCapture || MainPlaybackActive) return;
+            var captureUrl = ResolveCaptureUrl(request);
+            if (string.Equals(_activeCaptureUrl, captureUrl, StringComparison.Ordinal) &&
                 Player?.State is VLCState.Playing or VLCState.Paused) return;
             _idleTimer.Change(Timeout.InfiniteTimeSpan, Timeout.InfiniteTimeSpan);
             var version = Volatile.Read(ref _cacheVersion);
@@ -233,7 +287,9 @@ internal sealed class SeekThumbnailService : IDisposable
         var key = BuildKey(request.Url, bucketMs);
         if (TryGetCached(key, out var cached)) return cached;
         if (_disabled) return null;
-        if (SuspendRemoteCapture && !(Uri.TryCreate(request.Url, UriKind.Absolute, out var localCheck) && localCheck.IsFile))
+        var captureUrl = ResolveCaptureUrl(request);
+        var isLocal = Uri.TryCreate(captureUrl, UriKind.Absolute, out var localCheck) && localCheck.IsFile;
+        if (SuspendRemoteCapture && !isLocal)
         {
             var now = Environment.TickCount64;
             var prev = Interlocked.Read(ref _lastSuspendLogMs);
@@ -241,12 +297,12 @@ internal sealed class SeekThumbnailService : IDisposable
                 Diagnostics.Log("缩略图捕获已暂停: 弱网护航中");
             return null;
         }
-        if (MainPlaybackActive)
+        if (!IsLiveDecodeAllowed(request))
         {
             var now = Environment.TickCount64;
             var prev = Interlocked.Read(ref _lastPlaybackGateLogMs);
             if (now - prev >= 30_000 && Interlocked.CompareExchange(ref _lastPlaybackGateLogMs, now, prev) == prev)
-                Diagnostics.Log("播放中仅显示已缓存的预览帧，暂停后可解码新帧");
+                Diagnostics.Log("高码率/音频保护中：播放时优先展示已缓存与已看画面，暂停后可解码新帧");
             return null;
         }
 
@@ -346,7 +402,9 @@ internal sealed class SeekThumbnailService : IDisposable
             {
                 if (_disposed || _core is null) return;
                 if (whenIdle && Environment.TickCount64 < _releaseAfterMs) return;
-                if (!string.IsNullOrEmpty(onlyUrl) && !string.Equals(_activeUrl, onlyUrl, StringComparison.Ordinal)) return;
+                if (!string.IsNullOrEmpty(onlyUrl) &&
+                    !string.Equals(_activeSessionUrl, onlyUrl, StringComparison.Ordinal) &&
+                    !string.Equals(_activeCaptureUrl, onlyUrl, StringComparison.Ordinal)) return;
                 await StopActiveMediaAsync().ConfigureAwait(false);
             }
             finally { _gate.Release(); }
@@ -364,25 +422,41 @@ internal sealed class SeekThumbnailService : IDisposable
 
     private static string BuildKey(string url, long bucketMs) => $"{url}|{bucketMs}";
 
+    private static string ResolveCaptureUrl(PlaybackRequest request) =>
+        !string.IsNullOrWhiteSpace(request.PreviewUrl) ? request.PreviewUrl : request.Url;
+
+    private static readonly Dictionary<string, string> EmptyHeaders = new(StringComparer.OrdinalIgnoreCase);
+
+    private static Dictionary<string, string> ResolveCaptureHeaders(PlaybackRequest request) =>
+        !string.IsNullOrWhiteSpace(request.PreviewUrl) ? (request.PreviewHeaders ?? EmptyHeaders) : request.Headers;
+
     private async Task<SeekThumbnail?> CaptureCoreAsync(PlaybackRequest request, long targetMs, long toleranceMs, CancellationToken token)
     {
         EnsureCore();
         var core = _core;
         if (core is null) return null;
         var player = core.Player;
-        var reuseWarm = string.Equals(_activeUrl, request.Url, StringComparison.Ordinal) &&
-            _media is not null &&
+        var captureUrl = ResolveCaptureUrl(request);
+        var captureHeaders = ResolveCaptureHeaders(request);
+        var isLocal = Uri.TryCreate(captureUrl, UriKind.Absolute, out var uri) && uri.IsFile;
+        var playingNow = MainPlaybackActive;
+        var wantNonRefSkip = playingNow && !isLocal && string.IsNullOrWhiteSpace(request.PreviewUrl);
+        var reuseWarm = string.Equals(_activeCaptureUrl, captureUrl, StringComparison.Ordinal) &&
+            core.ActiveMedia is not null &&
+            (!_activeKeyframeOnly || playingNow) &&
             player.State is VLCState.Playing or VLCState.Paused;
 
         if (!reuseWarm && !await StopActiveMediaAsync().ConfigureAwait(false)) return null;
         if (_core is not { } active) return null;
         core = active;
         player = core.Player;
-        var isLocal = Uri.TryCreate(request.Url, UriKind.Absolute, out var uri) && uri.IsFile;
         var warmTimeoutMs = isLocal ? 2600 : 4500;
         var coldTimeoutMs = isLocal ? 3500 : 6500;
-        var previousMs = reuseWarm ? player.Time : -1;
-        var capture = new Capture(targetMs, toleranceMs, reuseWarm, previousMs);
+        var previousMs = reuseWarm ? Volatile.Read(ref core.TimeMs) : -1;
+        if (reuseWarm && previousMs < 0) previousMs = player.Time;
+        var mediaEpoch = reuseWarm ? Volatile.Read(ref core.MediaEpoch) : Interlocked.Increment(ref core.MediaEpoch);
+        if (!reuseWarm) Volatile.Write(ref core.TimeMs, -1);
+        var capture = new Capture(targetMs, toleranceMs, reuseWarm, previousMs, mediaEpoch);
         _capture = capture;
         try
         {
@@ -397,31 +471,39 @@ internal sealed class SeekThumbnailService : IDisposable
                 return await capture.Result.Task.WaitAsync(TimeSpan.FromMilliseconds(warmTimeoutMs), token).ConfigureAwait(false);
             }
 
-            _media = new Media(core.Vlc, request.Url, FromType.FromLocation);
-            _media.AddOption(":no-audio");
-            _media.AddOption(":no-spu");
-            _media.AddOption(":no-video-title-show");
+            var media = new Media(core.Vlc, captureUrl, FromType.FromLocation);
+            core.ActiveMedia = media;
+            media.AddOption(":no-audio");
+            media.AddOption(":no-spu");
+            media.AddOption(":no-video-title-show");
             // A 288px preview needs one stable light rendition, not ABR ramp-up
             // and repeated decoder/segment switches toward the main video's quality.
-            _media.AddOption(":adaptive-logic=lowest");
-            _media.AddOption(":avcodec-threads=4");
-            _media.AddOption(":avcodec-fast");
-            _media.AddOption(":avcodec-skiploopfilter=all");
-            _media.AddOption(":network-caching=450");
-            _media.AddOption(":file-caching=250");
+            media.AddOption(":adaptive-logic=lowest");
+            media.AddOption(":adaptive-maxwidth=480");
+            media.AddOption(":adaptive-maxheight=360");
+            media.AddOption(":avcodec-threads=2");
+            // AVDISCARD_NONREF (=1) skips only non-reference B-frames (~40-50% decode reduction)
+            // without breaking H.264/HEVC reference chains or triggering LibVLC buffer deadlocks.
+            if (wantNonRefSkip) media.AddOption(":avcodec-skip-frame=1");
+            media.AddOption(":avcodec-fast");
+            media.AddOption(":avcodec-skiploopfilter=all");
+            media.AddOption(":network-caching=450");
+            media.AddOption(":file-caching=250");
             if (targetMs > 0)
-                _media.AddOption(":start-time=" + (targetMs / 1000d).ToString("F3", CultureInfo.InvariantCulture));
+                media.AddOption(":start-time=" + (targetMs / 1000d).ToString("F3", CultureInfo.InvariantCulture));
             var isLoopback = uri is { IsLoopback: true };
             if (isLoopback)
-                _media.AddOption($":http-user-agent={PreviewUserAgent}");
-            foreach (var (key, value) in request.Headers)
+                media.AddOption($":http-user-agent={PreviewUserAgent}");
+            foreach (var (key, value) in captureHeaders)
             {
-                if (!isLoopback && key.Equals("User-Agent", StringComparison.OrdinalIgnoreCase)) _media.AddOption($":http-user-agent={value}");
+                if (!isLoopback && key.Equals("User-Agent", StringComparison.OrdinalIgnoreCase)) media.AddOption($":http-user-agent={value}");
                 else if (key.Equals("Referer", StringComparison.OrdinalIgnoreCase) || key.Equals("Referrer", StringComparison.OrdinalIgnoreCase))
-                    _media.AddOption($":http-referrer={value}");
+                    media.AddOption($":http-referrer={value}");
             }
-            _activeUrl = request.Url;
-            player.Media = _media;
+            _activeCaptureUrl = captureUrl;
+            _activeSessionUrl = request.Url;
+            _activeKeyframeOnly = wantNonRefSkip;
+            player.Media = media;
             capture.SeekIssued = true;
             if (!player.Play())
             {
@@ -453,46 +535,57 @@ internal sealed class SeekThumbnailService : IDisposable
 
     /// <summary>
     /// Stops the active media within a bounded wait. Returns false when the native input thread did not
-    /// finish: the stalled core is then detached and the service continues without previews for this call.
+    /// finish: the stalled core is then detached whole (keeping ActiveMedia alive) and reclaimed automatically
+    /// once its background stop completes.
     /// </summary>
     private async Task<bool> StopActiveMediaAsync()
     {
         var core = _core;
-        var media = _media;
-        _media = null;
-        _activeUrl = null;
+        _activeCaptureUrl = null;
+        _activeSessionUrl = null;
+        _activeKeyframeOnly = false;
         if (core is null) return true;
+        Volatile.Write(ref core.TimeMs, -1);
+        Interlocked.Increment(ref core.MediaEpoch);
         try
         {
             var busy = core.Player.State is VLCState.Playing or VLCState.Paused or VLCState.Buffering or VLCState.Opening;
-            if (busy && !await StopNativeAsync(core.Player).ConfigureAwait(false))
+            if (busy)
             {
-                DetachCore(core);
-                return false;
+                var (completed, stopTask) = await StopNativeAsync(core.Player).ConfigureAwait(false);
+                if (!completed)
+                {
+                    DetachCore(core, stopTask);
+                    return false;
+                }
             }
+            var media = core.ActiveMedia;
+            core.ActiveMedia = null;
             media?.Dispose();
             return true;
         }
         catch (Exception ex)
         {
             Diagnostics.Log("缩略图解码器停止: " + ex.GetType().Name);
+            var media = core.ActiveMedia;
+            core.ActiveMedia = null;
             media?.Dispose();
             return true;
         }
     }
 
     // libvlc's Stop() joins the input thread. When that thread is stuck in a read that cannot be
-    // interrupted the call never returns, so it is isolated on a worker and bounded by a timeout.
-    private static async Task<bool> StopNativeAsync(MediaPlayer player)
+    // interrupted the call never returns promptly, so it is isolated on a worker and bounded by a timeout.
+    private static async Task<(bool Completed, Task StopTask)> StopNativeAsync(MediaPlayer player)
     {
         var stop = Task.Run(() => { try { player.Stop(); } catch (Exception ex) { Diagnostics.Log("缩略图解码器停止: " + ex.GetType().Name); } });
         var finished = await Task.WhenAny(stop, Task.Delay(NativeStopTimeout)).ConfigureAwait(false);
-        if (ReferenceEquals(finished, stop)) return true;
+        if (ReferenceEquals(finished, stop)) return (true, stop);
         Diagnostics.Log($"缩略图解码器停止超过 {NativeStopTimeout.TotalSeconds:0} 秒无响应");
-        return false;
+        return (false, stop);
     }
 
-    private void DetachCore(DecoderCore core)
+    private void DetachCore(DecoderCore core, Task? pendingStop = null)
     {
         if (!ReferenceEquals(_core, core)) return;
         _core = null;
@@ -501,8 +594,37 @@ internal sealed class SeekThumbnailService : IDisposable
         if (count >= MaxStalledCores)
         {
             _disabled = true;
-            Diagnostics.Log("缩略图解码器反复无响应，本次运行已停用进度条预览");
+            Diagnostics.Log("缩略图解码器反复无响应，暂时停用进度条预览直至卡死线程恢复");
         }
+        if (pendingStop is not null)
+        {
+            _ = pendingStop.ContinueWith(_ => ReclaimStalledCore(core), CancellationToken.None,
+                TaskContinuationOptions.ExecuteSynchronously, TaskScheduler.Default);
+        }
+    }
+
+    private unsafe void ReclaimStalledCore(DecoderCore core)
+    {
+        bool removed;
+        lock (StalledCores) removed = StalledCores.Remove(core);
+        if (!removed) return;
+        try
+        {
+            core.ActiveMedia?.Dispose();
+            core.ActiveMedia = null;
+            core.Player.Dispose();
+            NativeMemory.AlignedFree((void*)core.Frame);
+#pragma warning disable CA1816 // Intentional: prevent LibVLC 3 GC finalizer crash on custom-callback native instance
+            GC.SuppressFinalize(core.Vlc);
+#pragma warning restore CA1816
+        }
+        catch (Exception ex)
+        {
+            Diagnostics.Log("缩略图卡死实例回收异常: " + ex.GetType().Name);
+        }
+        var remaining = Interlocked.Decrement(ref _stalledCount);
+        if (remaining < MaxStalledCores && !_disposed)
+            _disabled = false;
     }
 
     private unsafe void EnsureCore()
@@ -516,7 +638,7 @@ internal sealed class SeekThumbnailService : IDisposable
         core.Display = (_, picture) => DisplayFrame(core, picture);
         player.SetVideoFormat("RV32", Width, Height, Pitch);
         player.SetVideoCallbacks(core.Lock, null, core.Display);
-        player.TimeChanged += (_, e) => core.TimeMs = e.Time;
+        player.TimeChanged += (_, e) => Volatile.Write(ref core.TimeMs, e.Time);
         player.EncounteredError += (_, _) => FailCapture(core);
         player.EndReached += (_, _) => FailCapture(core);
         _core = core;
@@ -527,12 +649,27 @@ internal sealed class SeekThumbnailService : IDisposable
         if (ReferenceEquals(_core, core)) _capture?.Result.TrySetException(new IOException("无法读取目标时间的视频帧。"));
     }
 
+    private byte[] RentFrameBuffer() => _framePool.TryPop(out var buffer) ? buffer : new byte[FrameBytes];
+
+    private void ReturnFrameBuffer(byte[]? buffer)
+    {
+        if (buffer is { Length: FrameBytes } && _framePool.Count < MaxCacheEntries + 4)
+            _framePool.Push(buffer);
+    }
+
+    private static void SetOpaqueAlpha(byte[] bgra)
+    {
+        var pixels = MemoryMarshal.Cast<byte, uint>(bgra.AsSpan());
+        for (var i = 0; i < pixels.Length; i++) pixels[i] |= 0xFF000000u;
+    }
+
     private void DisplayFrame(DecoderCore core, nint picture)
     {
         var capture = _capture;
         if (capture is null || !ReferenceEquals(core, _core) || !capture.SeekIssued || capture.Result.Task.IsCompleted || picture == 0) return;
+        if (Volatile.Read(ref core.MediaEpoch) != capture.MediaEpoch) return;
 
-        var decodedMs = core.TimeMs;
+        var decodedMs = Volatile.Read(ref core.TimeMs);
         if (decodedMs < 0) return;
 
         var nearTarget = Math.Abs(decodedMs - capture.TargetMs) <= capture.ToleranceMs;
@@ -565,14 +702,18 @@ internal sealed class SeekThumbnailService : IDisposable
             }
         }
 
-        var bytes = new byte[FrameBytes];
+        var bytes = RentFrameBuffer();
         Marshal.Copy(picture, bytes, 0, bytes.Length);
         // RV32 reserves this byte as padding. WinUI interprets it as premultiplied alpha.
-        for (var alpha = 3; alpha < bytes.Length; alpha += 4) bytes[alpha] = byte.MaxValue;
+        SetOpaqueAlpha(bytes);
         if (capture.Result.TrySetResult(new SeekThumbnail(Width, Height, bytes, decodedMs)))
         {
             var elapsedMs = Stopwatch.GetElapsedTime(capture.StartedTick).TotalMilliseconds;
             Diagnostics.Log($"缩略图捕获成功: {Width}x{Height}, target={capture.TargetMs}ms, decoded={decodedMs}ms, elapsed={elapsedMs:0}ms");
+        }
+        else
+        {
+            ReturnFrameBuffer(bytes);
         }
     }
 
@@ -605,6 +746,7 @@ internal sealed class SeekThumbnailService : IDisposable
             {
                 _lru.RemoveLast();
                 _cache.Remove(last.Value.Key);
+                ReturnFrameBuffer(last.Value.Frame.Bgra);
             }
         }
     }
@@ -626,23 +768,28 @@ internal sealed class SeekThumbnailService : IDisposable
             _idleTimer.Dispose();
             var core = _core;
             _core = null;
-            var media = _media;
-            _media = null;
-            _activeUrl = null;
+            _activeCaptureUrl = null;
+            _activeSessionUrl = null;
             lock (_cacheSync)
             {
                 _cache.Clear();
                 _lru.Clear();
             }
+            while (_framePool.TryPop(out _)) { }
             if (core is null) return;
             var active = core.Player.State is VLCState.Playing or VLCState.Paused or VLCState.Buffering or VLCState.Opening;
-            if (active && !StopNativeAsync(core.Player).GetAwaiter().GetResult())
+            if (active)
             {
-                Diagnostics.Log("缩略图解码器停止超时，退出时保留其原生实例");
-                DetachCore(core);
-                return;
+                var (completed, stopTask) = StopNativeAsync(core.Player).GetAwaiter().GetResult();
+                if (!completed)
+                {
+                    Diagnostics.Log("缩略图解码器停止超时，退出时保留其原生实例");
+                    DetachCore(core, stopTask);
+                    return;
+                }
             }
-            media?.Dispose();
+            core.ActiveMedia?.Dispose();
+            core.ActiveMedia = null;
             core.Player.Dispose();
             NativeMemory.AlignedFree((void*)core.Frame);
 #pragma warning disable CA1816 // Intentional: prevent LibVLC 3 GC finalizer crash on custom-callback native instance

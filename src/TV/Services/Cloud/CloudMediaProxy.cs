@@ -97,7 +97,6 @@ public sealed partial class CloudMediaProxy : IDisposable
     private const int MaxProxySessions = 16384;
     private const int MaxRequestHeaderBytes = 32 * 1024;
     private const long PreviewMaxCachedPrefixBytes = 2L * 1024 * 1024;
-    private const long PreviewMaxUpstreamRangeBytes = 2L * 1024 * 1024;
 
     private long _dynamicMaxGlobalCacheBytes = MaxHlsSegmentCacheBytes;
     private long _dynamicMaxOwnerCacheBytes = MaxOwnerHlsSegmentCacheBytes;
@@ -107,7 +106,7 @@ public sealed partial class CloudMediaProxy : IDisposable
     private readonly ConcurrentDictionary<CloudProviderKind, SemaphoreSlim> _gates = new();
     private readonly SemaphoreSlim _mediaRangeGate = new(10);
     private readonly SemaphoreSlim _hlsPrefetchGate = new(4);
-    private readonly SemaphoreSlim _previewGate = new(1, 1);
+    private readonly SemaphoreSlim _previewGate = new(2, 2);
     private readonly SemaphoreSlim _connections = new(64);
     private readonly ConcurrentDictionary<string, SegmentDownload> _segmentPrefetches = new(StringComparer.Ordinal);
     private readonly Dictionary<string, long> _segmentOwnerBytes = new(StringComparer.Ordinal);
@@ -737,21 +736,22 @@ public sealed partial class CloudMediaProxy : IDisposable
             if (served.Handled) return served.KeepAlive;
         }
 
-        // A preview may borrow resident bytes (including a bounded prefix of open-ended Range: bytes=X-)
-        // without ever fetching missing tail bytes into or evicting playback blocks.
+        // A preview may borrow resident bytes from CloudBlockCache without ever fetching missing tail
+        // bytes into or evicting playback blocks. For open-ended Range: bytes=X- requests (such as
+        // LibVLC's HTTP/prefetch demuxer reading an MP4 moov header then closing to seek), advertise
+        // the full remaining Content-Length and stream resident RAM prefix first, opening upstream
+        // ONLY if the client continues reading past the cached prefix (preserving RFC 9110 & VLC seek).
         List<ReadOnlyMemory<byte>>? previewBytes = null;
+        long previewCachedEnd = -1;
         if (!head && session.BlockCache is { IsDisposed: false } existingCache &&
             TryResolveClientRange(range, existingCache.TotalLength, out var rStart, out var rEnd, out var clientHasRange))
         {
             var canServeFromCache = !isPreviewRequest;
             if (isPreviewRequest)
             {
-                previewBytes = existingCache.TryGetCachedPrefix(rStart, rEnd, PreviewMaxCachedPrefixBytes, out var cachedEnd);
-                if (previewBytes is not null && (clientHasRange || cachedEnd == existingCache.TotalLength - 1))
-                {
-                    rEnd = cachedEnd;
+                previewBytes = existingCache.TryGetCachedPrefix(rStart, rEnd, PreviewMaxCachedPrefixBytes, out previewCachedEnd);
+                if (previewBytes is not null)
                     canServeFromCache = true;
-                }
             }
             if (canServeFromCache)
             {
@@ -765,12 +765,42 @@ public sealed partial class CloudMediaProxy : IDisposable
                 if (clientHasRange) cacheHeaders["Content-Range"] = $"bytes {rStart}-{rEnd}/{existingCache.TotalLength}";
                 if (existingCache.EntityTag is { } etag) cacheHeaders["ETag"] = etag.ToString();
                 var replyLen = rEnd - rStart + 1;
+                var fullCacheHit = previewBytes is null || previewCachedEnd >= rEnd;
                 await WriteResponseHeadAsync(stream, clientHasRange ? 206 : 200, clientHasRange ? "Partial Content" : "OK",
-                    existingCache.ContentType, replyLen, cacheHeaders, keepAlive: allowKeepAlive).ConfigureAwait(false);
+                    existingCache.ContentType, replyLen, cacheHeaders, keepAlive: allowKeepAlive && fullCacheHit).ConfigureAwait(false);
                 if (previewBytes is not null)
                 {
                     foreach (var bytes in previewBytes) await stream.WriteAsync(bytes, _cts.Token).ConfigureAwait(false);
-                    return allowKeepAlive;
+                    if (fullCacheHit) return allowKeepAlive;
+                    // Client still connected after resident prefix: stream remaining tail via pass-through without populating BlockCache.
+                    if (stream is NetworkStream net && !net.Socket.Connected) return false;
+                    var tailStart = previewCachedEnd + 1;
+                    var tailLen = rEnd - tailStart + 1;
+                    var tailOrigin = new Uri(session.Result.Url);
+                    (HttpResponseMessage Response, Uri FinalUri, IReadOnlyDictionary<string, string> Headers) tailUpstream;
+                    await _previewGate.WaitAsync(_cts.Token).ConfigureAwait(false);
+                    try
+                    {
+                        tailUpstream = await SendUpstreamAsync(HttpMethod.Get, tailOrigin, session.ResolvedUri ?? tailOrigin,
+                            session.ResolvedHeaders ?? session.Result.Headers, $"bytes={tailStart}-{rEnd}", null).ConfigureAwait(false);
+                    }
+                    finally
+                    {
+                        try { _previewGate.Release(); } catch (ObjectDisposedException) { }
+                    }
+                    if (tailUpstream.Response.StatusCode == HttpStatusCode.PartialContent &&
+                        tailUpstream.Response.Content.Headers.ContentRange?.From == tailStart)
+                    {
+                        var tailSupportsResume = tailUpstream.Response.Headers.AcceptRanges.Any(v => v.Equals("bytes", StringComparison.OrdinalIgnoreCase)) ||
+                            tailUpstream.Response.StatusCode == HttpStatusCode.PartialContent;
+                        await CopyPassThroughWithResumeAsync(tailUpstream.Response, stream, session, tailOrigin, tailUpstream.FinalUri,
+                            tailUpstream.Headers, null, tailSupportsResume, tailStart, tailLen, isPreviewRequest: true).ConfigureAwait(false);
+                    }
+                    else
+                    {
+                        tailUpstream.Response.Dispose();
+                    }
+                    return false;
                 }
                 else
                 {
@@ -782,196 +812,196 @@ public sealed partial class CloudMediaProxy : IDisposable
         }
 
         // 3. Issue upstream request (reusing cached resolved CDN URI if valid).
-        // Preview misses are serialized through a 1-slot gate and clamped to <= 2 MB on open-ended Range requests.
-        var previewSlotTaken = false;
+        // Preview upstream connects are bounded by _previewGate (released immediately once headers arrive
+        // so a paused warm decoder never deadlocks a subsequent seek connection on the same session).
+        var upstreamAgent = isPreviewRequest ? null : agent;
+        var origin = new Uri(session.Result.Url);
+        var upstreamUri = session.ResolvedUri ?? origin;
+        var upstreamHeaders = session.ResolvedHeaders ?? session.Result.Headers;
+        var planned = head || isPreviewRequest ? null : PlanBlockFetch(session, range);
+        (HttpResponseMessage Response, Uri FinalUri, IReadOnlyDictionary<string, string> Headers) upstream;
         if (isPreviewRequest && !head)
         {
             await _previewGate.WaitAsync(_cts.Token).ConfigureAwait(false);
-            previewSlotTaken = true;
-            range = ClampPreviewRange(range);
+            try
+            {
+                upstream = await SendUpstreamAsync(HttpMethod.Get, origin, upstreamUri, upstreamHeaders, range, upstreamAgent).ConfigureAwait(false);
+            }
+            finally
+            {
+                try { _previewGate.Release(); } catch (ObjectDisposedException) { }
+            }
         }
-        try
+        else
         {
-            var upstreamAgent = isPreviewRequest ? null : agent;
-            var origin = new Uri(session.Result.Url);
-            var upstreamUri = session.ResolvedUri ?? origin;
-            var upstreamHeaders = session.ResolvedHeaders ?? session.Result.Headers;
-            var planned = head || isPreviewRequest ? null : PlanBlockFetch(session, range);
-            var upstream = await SendUpstreamAsync(head ? HttpMethod.Head : HttpMethod.Get, origin, upstreamUri, upstreamHeaders,
+            upstream = await SendUpstreamAsync(head ? HttpMethod.Head : HttpMethod.Get, origin, upstreamUri, upstreamHeaders,
                 planned?.InitialRange ?? range, upstreamAgent).ConfigureAwait(false);
+        }
 
+        if (planned is not null && !AcceptInitialRange(upstream.Response, planned))
+        {
+            if (upstream.Response.StatusCode != HttpStatusCode.OK)
+            {
+                upstream.Response.Dispose();
+                upstream = await SendUpstreamAsync(HttpMethod.Get, origin, upstreamUri, upstreamHeaders, range, upstreamAgent).ConfigureAwait(false);
+            }
+            planned = null;
+        }
+
+        if (session.Refresh is not null &&
+            ((!isPreviewRequest && session.Result.ExpiresAt <= DateTimeOffset.UtcNow) ||
+            (int)upstream.Response.StatusCode is 401 or 403 or 412))
+        {
+            upstream.Response.Dispose();
+            var refreshed = await session.Refresh(_cts.Token).ConfigureAwait(false);
+            if (!isPreviewRequest)
+            {
+                lock (session.Sync)
+                {
+                    session.Result = refreshed;
+                    session.ResolvedUri = null;
+                    session.ResolvedHeaders = null;
+                    session.BlockCache?.Dispose();
+                    session.BlockCache = null;
+                }
+            }
+            origin = new Uri(refreshed.Url);
+            planned = head || isPreviewRequest ? null : PlanBlockFetch(session, range);
+            upstream = await SendUpstreamAsync(head ? HttpMethod.Head : HttpMethod.Get, origin, origin, refreshed.Headers,
+                planned?.InitialRange ?? range, upstreamAgent).ConfigureAwait(false);
             if (planned is not null && !AcceptInitialRange(upstream.Response, planned))
             {
                 if (upstream.Response.StatusCode != HttpStatusCode.OK)
                 {
                     upstream.Response.Dispose();
-                    upstream = await SendUpstreamAsync(HttpMethod.Get, origin, upstreamUri, upstreamHeaders, range, upstreamAgent).ConfigureAwait(false);
+                    upstream = await SendUpstreamAsync(HttpMethod.Get, origin, origin, refreshed.Headers, range, upstreamAgent).ConfigureAwait(false);
                 }
                 planned = null;
             }
+        }
 
-            if (session.Refresh is not null &&
-                ((!isPreviewRequest && session.Result.ExpiresAt <= DateTimeOffset.UtcNow) ||
-                (int)upstream.Response.StatusCode is 401 or 403 or 412))
+        // Cache resolved redirect target so future seeks/blocks skip 302 hops
+        if (!isPreviewRequest && upstream.Response.IsSuccessStatusCode)
+        {
+            session.ResolvedUri = upstream.FinalUri;
+            session.ResolvedHeaders = upstream.Headers;
+        }
+
+        var response = upstream.Response;
+        var disposeResponseHere = true;
+        try
+        {
+            var contentType = ResolveContentType(response, session.Result.ContentType);
+            var length = response.Content.Headers.ContentLength ?? -1;
+            var sessionHeaders = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
+            foreach (var name in new[] { "Content-Range", "ETag", "Last-Modified", "Content-Disposition" })
+                if (response.Headers.TryGetValues(name, out var values) || response.Content.Headers.TryGetValues(name, out values))
+                    sessionHeaders[name] = string.Join(',', values);
+
+            if (HlsManifest.IsPlaylist(upstream.FinalUri.AbsoluteUri, contentType) || HlsManifest.IsPlaylist(session.Result.Url, session.Result.ContentType))
             {
-                upstream.Response.Dispose();
-                var refreshed = await session.Refresh(_cts.Token).ConfigureAwait(false);
-                if (!isPreviewRequest)
+                if (head || !response.IsSuccessStatusCode)
                 {
-                    lock (session.Sync)
-                    {
-                        session.Result = refreshed;
-                        session.ResolvedUri = null;
-                        session.ResolvedHeaders = null;
-                        session.BlockCache?.Dispose();
-                        session.BlockCache = null;
-                    }
+                    var headLen = head ? -1 : 0;
+                    await WriteResponseHeadAsync(stream, (int)response.StatusCode, response.ReasonPhrase ?? "OK", contentType, headLen, keepAlive: allowKeepAlive && headLen >= 0).ConfigureAwait(false);
+                    return allowKeepAlive && headLen >= 0;
                 }
-                origin = new Uri(refreshed.Url);
-                planned = head || isPreviewRequest ? null : PlanBlockFetch(session, range);
-                upstream = await SendUpstreamAsync(head ? HttpMethod.Head : HttpMethod.Get, origin, origin, refreshed.Headers,
-                    planned?.InitialRange ?? range, upstreamAgent).ConfigureAwait(false);
-                if (planned is not null && !AcceptInitialRange(upstream.Response, planned))
+                await response.Content.LoadIntoBufferAsync(4 * 1024 * 1024, _cts.Token).ConfigureAwait(false);
+                var text = await response.Content.ReadAsStringAsync(_cts.Token).ConfigureAwait(false);
+                if (!HlsManifest.IsManifest(text))
                 {
-                    if (upstream.Response.StatusCode != HttpStatusCode.OK)
-                    {
-                        upstream.Response.Dispose();
-                        upstream = await SendUpstreamAsync(HttpMethod.Get, origin, origin, refreshed.Headers, range, upstreamAgent).ConfigureAwait(false);
-                    }
-                    planned = null;
-                }
-            }
-
-            // Cache resolved redirect target so future seeks/blocks skip 302 hops
-            if (!isPreviewRequest && upstream.Response.IsSuccessStatusCode)
-            {
-                session.ResolvedUri = upstream.FinalUri;
-                session.ResolvedHeaders = upstream.Headers;
-            }
-
-            var response = upstream.Response;
-            var disposeResponseHere = true;
-            try
-            {
-                var contentType = ResolveContentType(response, session.Result.ContentType);
-                var length = response.Content.Headers.ContentLength ?? -1;
-                var sessionHeaders = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
-                foreach (var name in new[] { "Content-Range", "ETag", "Last-Modified", "Content-Disposition" })
-                    if (response.Headers.TryGetValues(name, out var values) || response.Content.Headers.TryGetValues(name, out values))
-                        sessionHeaders[name] = string.Join(',', values);
-
-                if (HlsManifest.IsPlaylist(upstream.FinalUri.AbsoluteUri, contentType) || HlsManifest.IsPlaylist(session.Result.Url, session.Result.ContentType))
-                {
-                    if (head || !response.IsSuccessStatusCode)
-                    {
-                        var headLen = head ? -1 : 0;
-                        await WriteResponseHeadAsync(stream, (int)response.StatusCode, response.ReasonPhrase ?? "OK", contentType, headLen, keepAlive: allowKeepAlive && headLen >= 0).ConfigureAwait(false);
-                        return allowKeepAlive && headLen >= 0;
-                    }
-                    await response.Content.LoadIntoBufferAsync(4 * 1024 * 1024, _cts.Token).ConfigureAwait(false);
-                    var text = await response.Content.ReadAsStringAsync(_cts.Token).ConfigureAwait(false);
-                    if (!HlsManifest.IsManifest(text))
-                    {
-                        await WriteResponseHeadAsync(stream, 502, "Bad Gateway", "text/plain", 0, keepAlive: allowKeepAlive).ConfigureAwait(false);
-                        return allowKeepAlive;
-                    }
-                    var bytes = Encoding.UTF8.GetBytes(RewritePlaylist(text, upstream.FinalUri, session, out var cleanup,
-                        skipColdStart: isPreviewRequest));
-                    await WriteResponseHeadAsync(stream, 200, "OK", "application/vnd.apple.mpegurl", bytes.Length, keepAlive: allowKeepAlive).ConfigureAwait(false);
-                    await stream.WriteAsync(bytes, _cts.Token).ConfigureAwait(false);
-                    if (cleanup is not null) Interlocked.CompareExchange(ref session.Cleanup.Report, cleanup, null);
+                    await WriteResponseHeadAsync(stream, 502, "Bad Gateway", "text/plain", 0, keepAlive: allowKeepAlive).ConfigureAwait(false);
                     return allowKeepAlive;
                 }
-
-                if (DashManifest.IsPlaylist(upstream.FinalUri.AbsoluteUri, contentType) || isDashPlaylist)
-                {
-                    if (head || !response.IsSuccessStatusCode)
-                    {
-                        var headLen = head ? -1 : 0;
-                        await WriteResponseHeadAsync(stream, (int)response.StatusCode, response.ReasonPhrase ?? "OK", contentType, headLen, keepAlive: allowKeepAlive && headLen >= 0).ConfigureAwait(false);
-                        return allowKeepAlive && headLen >= 0;
-                    }
-                    await response.Content.LoadIntoBufferAsync(4 * 1024 * 1024, _cts.Token).ConfigureAwait(false);
-                    var text = await response.Content.ReadAsStringAsync(_cts.Token).ConfigureAwait(false);
-                    var bytes = Encoding.UTF8.GetBytes(RewriteDashManifest(text, upstream.FinalUri, session));
-                    await WriteResponseHeadAsync(stream, 200, "OK", DashManifest.ContentType, bytes.Length, keepAlive: allowKeepAlive).ConfigureAwait(false);
-                    await stream.WriteAsync(bytes, _cts.Token).ConfigureAwait(false);
-                    return allowKeepAlive;
-                }
-
-                if (head)
-                {
-                    await WriteResponseHeadAsync(stream, (int)response.StatusCode, response.ReasonPhrase ?? "OK", contentType, length, sessionHeaders, keepAlive: allowKeepAlive && length >= 0).ConfigureAwait(false);
-                    return allowKeepAlive && length >= 0;
-                }
-
-                var statusCode = (int)response.StatusCode;
-                var reason = response.ReasonPhrase ?? "OK";
-                if (range is null && response.StatusCode == HttpStatusCode.PartialContent &&
-                    response.Content.Headers.ContentRange is { Unit: "bytes", From: 0, To: { } endByte, Length: { } total } &&
-                    endByte == total - 1 && length == total)
-                {
-                    sessionHeaders.Remove("Content-Range");
-                    statusCode = 200;
-                    reason = "OK";
-                }
-
-                // 4. Initialize shared CloudBlockCache on first valid rangeable response and stream progressively!
-                if (planned is not null && response.Content.Headers.ContentRange is { Length: { } totalLength } received && totalLength > planned.BlockSize)
-                {
-                    var cache = EnsureBlockCache(session, origin, upstream.FinalUri, upstream.Headers, totalLength, contentType, response.Headers.ETag, planned.BlockSize);
-                    var end = Math.Min(planned.ClientEnd ?? totalLength - 1, totalLength - 1);
-                    var blockStart = planned.BlockIndex * cache.BlockSize;
-                    var expectedBlockLen = (int)Math.Min(cache.BlockSize, totalLength - blockStart);
-
-                    // Seed the exact block we just opened so zero bytes are wasted!
-                    if (received.From == blockStart && received.To == blockStart + expectedBlockLen - 1)
-                    {
-                        var initialStream = await response.Content.ReadAsStreamAsync(_cts.Token).ConfigureAwait(false);
-                        cache.SeedFromStream(planned.BlockIndex, initialStream, expectedBlockLen, response);
-                        disposeResponseHere = false;
-                    }
-
-                    if (planned.ClientHasRange) sessionHeaders["Content-Range"] = $"bytes {planned.Start}-{end}/{totalLength}";
-                    else sessionHeaders.Remove("Content-Range");
-                    statusCode = planned.ClientHasRange ? 206 : 200;
-                    reason = planned.ClientHasRange ? "Partial Content" : "OK";
-                    length = end - planned.Start + 1;
-
-                    await WriteResponseHeadAsync(stream, statusCode, reason, contentType, length, sessionHeaders, keepAlive: allowKeepAlive).ConfigureAwait(false);
-                    await using var rangeStream = cache.OpenRangeStream(planned.Start, end);
-                    var copied = await CopyToClientAsync(rangeStream, stream, applyReadIdleTimeout: false).ConfigureAwait(false);
-                    return allowKeepAlive && copied == length;
-                }
-
-                if (isPngWrappedSegment && statusCode == 200)
-                {
-                    await using var pngSource = await response.Content.ReadAsStreamAsync(_cts.Token).ConfigureAwait(false);
-                    await SendPngWrappedSegmentAsync(stream, pngSource, length, contentType, sessionHeaders).ConfigureAwait(false);
-                    return false;
-                }
-                var useKeepAlive = allowKeepAlive && length >= 0;
-                await WriteResponseHeadAsync(stream, statusCode, reason, contentType, length, sessionHeaders, keepAlive: useKeepAlive).ConfigureAwait(false);
-                var supportsResume = response.StatusCode == HttpStatusCode.PartialContent ||
-                    response.Headers.AcceptRanges.Any(v => v.Equals("bytes", StringComparison.OrdinalIgnoreCase));
-                var resumeBaseOffset = response.Content.Headers.ContentRange?.From ?? 0L;
-                var completed = await CopyPassThroughWithResumeAsync(
-                    response, stream, session, origin, upstream.FinalUri, upstream.Headers, upstreamAgent,
-                    supportsResume, resumeBaseOffset, length, isPreviewRequest).ConfigureAwait(false);
-                disposeResponseHere = false;
-                return useKeepAlive && completed;
+                var bytes = Encoding.UTF8.GetBytes(RewritePlaylist(text, upstream.FinalUri, session, out var cleanup,
+                    skipColdStart: isPreviewRequest));
+                await WriteResponseHeadAsync(stream, 200, "OK", "application/vnd.apple.mpegurl", bytes.Length, keepAlive: allowKeepAlive).ConfigureAwait(false);
+                await stream.WriteAsync(bytes, _cts.Token).ConfigureAwait(false);
+                if (cleanup is not null) Interlocked.CompareExchange(ref session.Cleanup.Report, cleanup, null);
+                return allowKeepAlive;
             }
-            finally
+
+            if (DashManifest.IsPlaylist(upstream.FinalUri.AbsoluteUri, contentType) || isDashPlaylist)
             {
-                if (disposeResponseHere) response.Dispose();
+                if (head || !response.IsSuccessStatusCode)
+                {
+                    var headLen = head ? -1 : 0;
+                    await WriteResponseHeadAsync(stream, (int)response.StatusCode, response.ReasonPhrase ?? "OK", contentType, headLen, keepAlive: allowKeepAlive && headLen >= 0).ConfigureAwait(false);
+                    return allowKeepAlive && headLen >= 0;
+                }
+                await response.Content.LoadIntoBufferAsync(4 * 1024 * 1024, _cts.Token).ConfigureAwait(false);
+                var text = await response.Content.ReadAsStringAsync(_cts.Token).ConfigureAwait(false);
+                var bytes = Encoding.UTF8.GetBytes(RewriteDashManifest(text, upstream.FinalUri, session));
+                await WriteResponseHeadAsync(stream, 200, "OK", DashManifest.ContentType, bytes.Length, keepAlive: allowKeepAlive).ConfigureAwait(false);
+                await stream.WriteAsync(bytes, _cts.Token).ConfigureAwait(false);
+                return allowKeepAlive;
             }
+
+            if (head)
+            {
+                await WriteResponseHeadAsync(stream, (int)response.StatusCode, response.ReasonPhrase ?? "OK", contentType, length, sessionHeaders, keepAlive: allowKeepAlive && length >= 0).ConfigureAwait(false);
+                return allowKeepAlive && length >= 0;
+            }
+
+            var statusCode = (int)response.StatusCode;
+            var reason = response.ReasonPhrase ?? "OK";
+            if (range is null && response.StatusCode == HttpStatusCode.PartialContent &&
+                response.Content.Headers.ContentRange is { Unit: "bytes", From: 0, To: { } endByte, Length: { } total } &&
+                endByte == total - 1 && length == total)
+            {
+                sessionHeaders.Remove("Content-Range");
+                statusCode = 200;
+                reason = "OK";
+            }
+
+            // 4. Initialize shared CloudBlockCache on first valid rangeable response and stream progressively!
+            if (planned is not null && response.Content.Headers.ContentRange is { Length: { } totalLength } received && totalLength > planned.BlockSize)
+            {
+                var cache = EnsureBlockCache(session, origin, upstream.FinalUri, upstream.Headers, totalLength, contentType, response.Headers.ETag, planned.BlockSize);
+                var end = Math.Min(planned.ClientEnd ?? totalLength - 1, totalLength - 1);
+                var blockStart = planned.BlockIndex * cache.BlockSize;
+                var expectedBlockLen = (int)Math.Min(cache.BlockSize, totalLength - blockStart);
+
+                // Seed the exact block we just opened so zero bytes are wasted!
+                if (received.From == blockStart && received.To == blockStart + expectedBlockLen - 1)
+                {
+                    var initialStream = await response.Content.ReadAsStreamAsync(_cts.Token).ConfigureAwait(false);
+                    cache.SeedFromStream(planned.BlockIndex, initialStream, expectedBlockLen, response);
+                    disposeResponseHere = false;
+                }
+
+                if (planned.ClientHasRange) sessionHeaders["Content-Range"] = $"bytes {planned.Start}-{end}/{totalLength}";
+                else sessionHeaders.Remove("Content-Range");
+                statusCode = planned.ClientHasRange ? 206 : 200;
+                reason = planned.ClientHasRange ? "Partial Content" : "OK";
+                length = end - planned.Start + 1;
+
+                await WriteResponseHeadAsync(stream, statusCode, reason, contentType, length, sessionHeaders, keepAlive: allowKeepAlive).ConfigureAwait(false);
+                await using var rangeStream = cache.OpenRangeStream(planned.Start, end);
+                var copied = await CopyToClientAsync(rangeStream, stream, applyReadIdleTimeout: false).ConfigureAwait(false);
+                return allowKeepAlive && copied == length;
+            }
+
+            if (isPngWrappedSegment && statusCode == 200)
+            {
+                await using var pngSource = await response.Content.ReadAsStreamAsync(_cts.Token).ConfigureAwait(false);
+                await SendPngWrappedSegmentAsync(stream, pngSource, length, contentType, sessionHeaders).ConfigureAwait(false);
+                return false;
+            }
+            var useKeepAlive = allowKeepAlive && length >= 0;
+            await WriteResponseHeadAsync(stream, statusCode, reason, contentType, length, sessionHeaders, keepAlive: useKeepAlive).ConfigureAwait(false);
+            var supportsResume = response.StatusCode == HttpStatusCode.PartialContent ||
+                response.Headers.AcceptRanges.Any(v => v.Equals("bytes", StringComparison.OrdinalIgnoreCase));
+            var resumeBaseOffset = response.Content.Headers.ContentRange?.From ?? 0L;
+            var completed = await CopyPassThroughWithResumeAsync(
+                response, stream, session, origin, upstream.FinalUri, upstream.Headers, upstreamAgent,
+                supportsResume, resumeBaseOffset, length, isPreviewRequest).ConfigureAwait(false);
+            disposeResponseHere = false;
+            return useKeepAlive && completed;
         }
         finally
         {
-            if (previewSlotTaken)
-            {
-                try { _previewGate.Release(); } catch (ObjectDisposedException) { }
-            }
+            if (disposeResponseHere) response.Dispose();
         }
     }
 
@@ -1003,58 +1033,46 @@ public sealed partial class CloudMediaProxy : IDisposable
             targetUri = new UriBuilder(targetUri) { Query = baseUri.Query }.Uri;
 
         var range = incoming.GetValueOrDefault("Range");
-        var previewSlotTaken = false;
+        var upstreamAgent = isPreviewRequest ? null : agent;
+        (HttpResponseMessage Response, Uri FinalUri, IReadOnlyDictionary<string, string> Headers) upstream;
         if (isPreviewRequest && !head)
         {
             await _previewGate.WaitAsync(_cts.Token).ConfigureAwait(false);
-            previewSlotTaken = true;
-            range = ClampPreviewRange(range);
-        }
-        try
-        {
-            var upstreamAgent = isPreviewRequest ? null : agent;
-            var upstream = await SendUpstreamAsync(head ? HttpMethod.Head : HttpMethod.Get, baseUri, targetUri,
-                baseSession.Result.Headers, range, upstreamAgent).ConfigureAwait(false);
-            using var response = upstream.Response;
-            var contentType = ResolveContentType(response, null);
-            var length = response.Content.Headers.ContentLength ?? -1;
-            var headers = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
-            foreach (var name in new[] { "Content-Range", "ETag", "Last-Modified" })
-                if (response.Headers.TryGetValues(name, out var values) || response.Content.Headers.TryGetValues(name, out values))
-                    headers[name] = string.Join(',', values);
-            if (head)
+            try
             {
-                await WriteResponseHeadAsync(stream, (int)response.StatusCode, response.ReasonPhrase ?? "OK", contentType, length, headers,
-                    keepAlive: allowKeepAlive && length >= 0).ConfigureAwait(false);
-                return allowKeepAlive && length >= 0;
+                upstream = await SendUpstreamAsync(HttpMethod.Get, baseUri, targetUri,
+                    baseSession.Result.Headers, range, upstreamAgent).ConfigureAwait(false);
             }
-            var useKeepAlive = allowKeepAlive && length >= 0;
-            await WriteResponseHeadAsync(stream, (int)response.StatusCode, response.ReasonPhrase ?? "OK", contentType, length, headers,
-                keepAlive: useKeepAlive).ConfigureAwait(false);
-            await using var source = await response.Content.ReadAsStreamAsync(_cts.Token).ConfigureAwait(false);
-            var copied = await CopyToClientAsync(source, stream, measureThroughput: !isPreviewRequest, applyReadIdleTimeout: true,
-                maxBytes: length >= 0 ? length : -1).ConfigureAwait(false);
-            return useKeepAlive && copied == length;
-        }
-        finally
-        {
-            if (previewSlotTaken)
+            finally
             {
                 try { _previewGate.Release(); } catch (ObjectDisposedException) { }
             }
         }
-    }
-
-    private static string? ClampPreviewRange(string? range)
-    {
-        if (string.IsNullOrWhiteSpace(range)) return range;
-        if (RangeHeaderValue.TryParse(range, out var parsed) && parsed.Unit == "bytes" &&
-            parsed.Ranges.Count == 1 && parsed.Ranges.Single() is { From: { } from, To: null } &&
-            from >= 0 && from <= long.MaxValue - PreviewMaxUpstreamRangeBytes)
+        else
         {
-            return $"bytes={from}-{from + PreviewMaxUpstreamRangeBytes - 1}";
+            upstream = await SendUpstreamAsync(head ? HttpMethod.Head : HttpMethod.Get, baseUri, targetUri,
+                baseSession.Result.Headers, range, upstreamAgent).ConfigureAwait(false);
         }
-        return range;
+        using var response = upstream.Response;
+        var contentType = ResolveContentType(response, null);
+        var length = response.Content.Headers.ContentLength ?? -1;
+        var headers = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
+        foreach (var name in new[] { "Content-Range", "ETag", "Last-Modified" })
+            if (response.Headers.TryGetValues(name, out var values) || response.Content.Headers.TryGetValues(name, out values))
+                headers[name] = string.Join(',', values);
+        if (head)
+        {
+            await WriteResponseHeadAsync(stream, (int)response.StatusCode, response.ReasonPhrase ?? "OK", contentType, length, headers,
+                keepAlive: allowKeepAlive && length >= 0).ConfigureAwait(false);
+            return allowKeepAlive && length >= 0;
+        }
+        var useKeepAlive = allowKeepAlive && length >= 0;
+        await WriteResponseHeadAsync(stream, (int)response.StatusCode, response.ReasonPhrase ?? "OK", contentType, length, headers,
+            keepAlive: useKeepAlive).ConfigureAwait(false);
+        await using var source = await response.Content.ReadAsStreamAsync(_cts.Token).ConfigureAwait(false);
+        var copied = await CopyToClientAsync(source, stream, measureThroughput: !isPreviewRequest, applyReadIdleTimeout: true,
+            maxBytes: length >= 0 ? length : -1).ConfigureAwait(false);
+        return useKeepAlive && copied == length;
     }
 
     private CloudBlockCache EnsureBlockCache(Session session, Uri origin, Uri resolved, IReadOnlyDictionary<string, string> headers,
@@ -1686,9 +1704,10 @@ public sealed partial class CloudMediaProxy : IDisposable
                 break;
             }
         }
-        var hasWrappedSegments = session.Result.UnwrapPngHlsSegments && isMediaPlaylist &&
-            !Array.Exists(lines, static line => line.TrimStart().StartsWith("#EXT-X-BYTERANGE:", StringComparison.OrdinalIgnoreCase));
-        var enableLookahead = isMediaPlaylist && _smartPrefetch();
+        var hasByteRange = isMediaPlaylist &&
+            Array.Exists(lines, static line => line.TrimStart().StartsWith("#EXT-X-BYTERANGE:", StringComparison.OrdinalIgnoreCase));
+        var hasWrappedSegments = session.Result.UnwrapPngHlsSegments && isMediaPlaylist && !hasByteRange;
+        var enableLookahead = isMediaPlaylist && !hasByteRange && _smartPrefetch();
         var pendingDuration = 0d;
         for (var i = 0; i < lines.Length; i++)
         {

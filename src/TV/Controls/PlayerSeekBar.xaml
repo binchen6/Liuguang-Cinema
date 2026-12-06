@@ -45,7 +45,12 @@
                             </Grid.RowDefinitions>
                             <Border x:Name="PreviewImageHost" Grid.Row="0" CornerRadius="9,9,0,0" Background="#FF0B0C0F"
                                     Visibility="Collapsed">
-                                <Image x:Name="PreviewImage" Stretch="UniformToFill" AutomationProperties.Name="进度缩略图" />
+                                <Grid>
+                                    <FontIcon x:Name="PreviewPlaceholder" Glyph="&#xE714;" FontSize="20"
+                                              Foreground="#30FFFFFF" HorizontalAlignment="Center" VerticalAlignment="Center" />
+                                    <Image x:Name="PreviewImage" Stretch="UniformToFill" Opacity="0"
+                                           AutomationProperties.Name="进度缩略图" />
+                                </Grid>
                             </Border>
                             <TextBlock x:Name="PreviewTime" Grid.Row="1" Text="00:00" Style="{StaticResource MonoMetaText}"
                                        Foreground="#FFF8F7F2" FontWeight="SemiBold"
