@@ -31,8 +31,11 @@ public sealed class VodClientRouter
     private readonly INativeVodProvider _java;
     private readonly ConditionalWeakTable<SourceSite, ConcurrentDictionary<string, (DateTimeOffset Expires, CmsResponse Result)>> _catalogs = new();
     private readonly ConditionalWeakTable<SourceSite, ConcurrentDictionary<string, (DateTimeOffset Expires, CmsResponse Result)>> _searches = new();
+    private readonly ConditionalWeakTable<SourceSite, ConcurrentDictionary<string, (DateTimeOffset Expires, VodItem Result)>> _details = new();
     private readonly ConditionalWeakTable<SourceSite, ConcurrentDictionary<string, Lazy<Task<CmsResponse>>>> _catalogReads = new();
     private readonly ConditionalWeakTable<SourceSite, ConcurrentDictionary<string, Lazy<Task<CmsResponse>>>> _searchReads = new();
+    private readonly ConditionalWeakTable<SourceSite, ConcurrentDictionary<string, Lazy<Task<VodItem>>>> _detailReads = new();
+    private static readonly TimeSpan DetailCacheLifetime = TimeSpan.FromMinutes(4);
 
     public VodClientRouter(
         CmsClient cms,
@@ -138,25 +141,25 @@ public sealed class VodClientRouter
             : _py is not null && PySpiderClient.Supports(site) ? _py.GetCategoryAsync(site, categoryId, page, filters, token)
             : site.Type == 3 ? _spider.GetCategoryAsync(site, categoryId, page, filters, token)
             : _cms.GetCategoryAsync(site, categoryId, page, token);
-        if (page != 1) return ReadAsync(cancellationToken);
-        var key = JsonSerializer.Serialize(new { categoryId, Filters = filters?.OrderBy(pair => pair.Key, StringComparer.Ordinal) });
+        if (page is < 1 or > 3) return ReadAsync(cancellationToken);
+        var key = JsonSerializer.Serialize(new { categoryId, page, Filters = filters?.OrderBy(pair => pair.Key, StringComparer.Ordinal) });
         return ReadCatalogAsync(site, key, ReadAsync, cancellationToken);
     }
 
     private async Task<CmsResponse> ReadCatalogAsync(SourceSite site, string key, Func<CancellationToken, Task<CmsResponse>> read, CancellationToken token)
     {
         token.ThrowIfCancellationRequested();
-        if (site.Tool != SourceTool.None || _repoPack?.CanHandle(site) == true) return await read(token).ConfigureAwait(false);
+        if (site.Tool != SourceTool.None) return await read(token).ConfigureAwait(false);
         var entries = _catalogs.GetOrCreateValue(site);
         var now = DateTimeOffset.UtcNow;
         if (entries.TryGetValue(key, out var cached) && cached.Expires > now) return cached.Result;
         var pendingReads = _catalogReads.GetOrCreateValue(site);
-        var result = await SharedRequests.ReadAsync(pendingReads, key, () => ReadSharedAsync(read), token).ConfigureAwait(false);
+        var result = await SharedRequests.ReadAsync(pendingReads, key, () => ReadSharedAsync(site, read), token).ConfigureAwait(false);
         token.ThrowIfCancellationRequested();
         if (result.List.Count is > 0 and <= 240)
         {
-            if (entries.Count >= 18)
-                foreach (var item in entries.OrderBy(entry => entry.Value.Expires).Take(5)) entries.TryRemove(item.Key, out _);
+            if (entries.Count >= 24)
+                foreach (var item in entries.OrderBy(entry => entry.Value.Expires).Take(6)) entries.TryRemove(item.Key, out _);
             entries[key] = (DateTimeOffset.UtcNow.AddSeconds(60), result);
         }
         return result;
@@ -173,9 +176,10 @@ public sealed class VodClientRouter
             : site.Type == 3 ? _spider.SearchAsync(site, keyword, page, token)
             : _cms.SearchAsync(site, keyword, page, token), cancellationToken);
 
-    private static async Task<CmsResponse> ReadSharedAsync(Func<CancellationToken, Task<CmsResponse>> read)
+    private static async Task<T> ReadSharedAsync<T>(SourceSite site, Func<CancellationToken, Task<T>> read)
     {
-        using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(20));
+        var timeoutSeconds = site.Timeout > 0 ? Math.Clamp(site.Timeout, 8, 30) : 20;
+        using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(timeoutSeconds));
         return await read(timeout.Token).ConfigureAwait(false);
     }
 
@@ -186,7 +190,7 @@ public sealed class VodClientRouter
         var entries = _searches.GetOrCreateValue(site);
         if (entries.TryGetValue(key, out var cached) && cached.Expires > DateTimeOffset.UtcNow) return cached.Result;
         var pendingReads = _searchReads.GetOrCreateValue(site);
-        var result = await SharedRequests.ReadAsync(pendingReads, key, () => ReadSharedAsync(read), token).ConfigureAwait(false);
+        var result = await SharedRequests.ReadAsync(pendingReads, key, () => ReadSharedAsync(site, read), token).ConfigureAwait(false);
         token.ThrowIfCancellationRequested();
         if (result.List.Count > 0)
         {
@@ -197,12 +201,68 @@ public sealed class VodClientRouter
         return result;
     }
 
-    public Task<VodItem> GetDetailAsync(SourceSite site, string id, CancellationToken cancellationToken = default) =>
-        TryResolveProvider(site, out var native) ? DispatchAsync(site, native, p => p.GetDetailAsync(site, id, cancellationToken), cancellationToken)
-            : _js is not null && JsSpiderClient.Supports(site) ? _js.GetDetailAsync(site, id, cancellationToken)
-            : _py is not null && PySpiderClient.Supports(site) ? _py.GetDetailAsync(site, id, cancellationToken)
-            : site.Type == 3 ? _spider.GetDetailAsync(site, id, cancellationToken)
-            : _cms.GetDetailAsync(site, id, cancellationToken);
+    public void SeedDetailCache(SourceSite site, VodItem detail)
+    {
+        if (site is null || string.IsNullOrWhiteSpace(detail.Id) || string.IsNullOrWhiteSpace(detail.PlayUrl)) return;
+        var entries = _details.GetOrCreateValue(site);
+        if (entries.Count >= 64)
+            foreach (var item in entries.OrderBy(entry => entry.Value.Expires).Take(16)) entries.TryRemove(item.Key, out _);
+        entries[detail.Id] = (DateTimeOffset.UtcNow + DetailCacheLifetime, detail.Copy());
+    }
+
+    public async Task<VodItem> GetDetailAsync(SourceSite site, string id, CancellationToken cancellationToken = default)
+    {
+        cancellationToken.ThrowIfCancellationRequested();
+        var entries = _details.GetOrCreateValue(site);
+        var now = DateTimeOffset.UtcNow;
+        if (!string.IsNullOrEmpty(id) && entries.TryGetValue(id, out var cached) && cached.Expires > now)
+            return cached.Result.Copy();
+
+        Task<VodItem> FetchAsync(CancellationToken token) => TryResolveProvider(site, out var native)
+            ? DispatchAsync(site, native, p => p.GetDetailAsync(site, id, token), token)
+            : _js is not null && JsSpiderClient.Supports(site) ? _js.GetDetailAsync(site, id, token)
+            : _py is not null && PySpiderClient.Supports(site) ? _py.GetDetailAsync(site, id, token)
+            : site.Type == 3 ? _spider.GetDetailAsync(site, id, token)
+            : _cms.GetDetailAsync(site, id, token);
+
+        var pending = _detailReads.GetOrCreateValue(site);
+        var raw = string.IsNullOrEmpty(id)
+            ? await FetchAsync(cancellationToken).ConfigureAwait(false)
+            : await SharedRequests.ReadAsync(pending, id, () => ReadSharedAsync(site, FetchAsync), cancellationToken).ConfigureAwait(false);
+        var detail = CompleteDetail(site, id, raw, null);
+        cancellationToken.ThrowIfCancellationRequested();
+        // Reuse only fresh cards already read from this exact source instance. No extra
+        // network requests or long-lived metadata cache are needed to complete a partial response.
+        now = DateTimeOffset.UtcNow;
+        foreach (var cache in new[] { _searches, _catalogs })
+        {
+            if (!cache.TryGetValue(site, out var listEntries)) continue;
+            foreach (var entry in listEntries.Values.Where(entry => entry.Expires > now).OrderByDescending(entry => entry.Expires))
+                foreach (var card in entry.Result.List.Where(card => string.Equals(card.Id, id, StringComparison.Ordinal)))
+                    detail = CompleteDetail(site, id, detail, card);
+        }
+        if (!string.IsNullOrEmpty(id) && !string.IsNullOrWhiteSpace(detail.PlayUrl))
+            SeedDetailCache(site, detail);
+        return detail;
+    }
+
+    internal static VodItem CompleteDetail(SourceSite site, string id, VodItem response, VodItem? card)
+    {
+        var detail = response.Copy();
+        if (string.IsNullOrWhiteSpace(detail.Id)) detail.Id = id;
+        if (string.IsNullOrWhiteSpace(detail.SiteKey)) detail.SiteKey = site.Key;
+        if (detail.SiteKey == site.Key && string.IsNullOrWhiteSpace(detail.SiteName)) detail.SiteName = site.Name;
+        if (string.IsNullOrWhiteSpace(id) || card is null || detail.Id != id || card.Id != id || detail.SiteKey != site.Key || card.SiteKey != site.Key) return detail;
+        if (string.IsNullOrWhiteSpace(detail.Name)) detail.Name = card.Name;
+        if (string.IsNullOrWhiteSpace(detail.Picture)) detail.Picture = card.Picture;
+        if (string.IsNullOrWhiteSpace(detail.Remarks)) detail.Remarks = card.Remarks;
+        if (string.IsNullOrWhiteSpace(detail.Year)) detail.Year = card.Year;
+        if (string.IsNullOrWhiteSpace(detail.Area)) detail.Area = card.Area;
+        if (string.IsNullOrWhiteSpace(detail.SiteRating)) detail.SiteRating = card.SiteRating;
+        if (string.IsNullOrWhiteSpace(detail.TypeId)) detail.TypeId = card.TypeId;
+        if (string.IsNullOrWhiteSpace(detail.TypeName)) detail.TypeName = card.TypeName;
+        return detail;
+    }
 
     public Task<SpiderPlayResult> ResolvePlayAsync(SourceSite site, string flag, string id, string? cloudProvider = null, CancellationToken cancellationToken = default) =>
         TryResolveProvider(site, out var native) && native is INativePlaybackProvider playback

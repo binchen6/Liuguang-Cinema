@@ -7,6 +7,7 @@ using CommunityToolkit.Mvvm.Input;
 using TV.Models;
 using TV.Services;
 using TV.Services.Http;
+using TV.Services.Playback;
 using TV.Services.Vod;
 
 namespace TV.ViewModels;
@@ -319,22 +320,33 @@ public sealed partial class SearchViewModel(AppServices services, Action<VodCard
         open(details[0]);
     }
 
-    private static bool SameWork(VodItem left, VodItem right)
+    internal static bool SameWork(VodItem left, VodItem right)
     {
-        return GetWorkKey(left) is { } key && key == GetWorkKey(right) &&
-            CompatibleMetadata(left.Area, right.Area) && CompatibleMetadata(left.Director, right.Director);
+        if (GetWorkKey(left) is not { } leftKey || GetWorkKey(right) is not { } rightKey) return false;
+        if (leftKey.Name != rightKey.Name) return false;
+        if (leftKey.Type.Length > 0 && rightKey.Type.Length > 0 && leftKey.Type != rightKey.Type) return false;
+        if (leftKey.Year.Length == 4 && rightKey.Year.Length == 4 && leftKey.Year != rightKey.Year) return false;
+        return CompatibleArea(left.Area, right.Area) && SearchScoring.ShareCompatibleDirector(left.Director, right.Director);
     }
 
     private static WorkKey? GetWorkKey(VodItem item)
     {
-        if (item.Year.Length != 4 || !item.Year.All(char.IsAsciiDigit)) return null;
-        var name = SearchScoring.Normalize(item.Name);
-        var type = SearchScoring.Normalize(item.TypeName);
-        return name.Length > 0 && type.Length > 0 ? new(name, item.Year, type) : null;
+        var folded = MediaMatching.FoldTraditionalChinese(PlaybackParsing.CleanTitle(item.Name));
+        var (baseTitle, season) = MediaMatching.ExtractBaseAndSeason(folded);
+        var name = SearchScoring.Normalize(baseTitle);
+        if (name.Length == 0) return null;
+        if (season is >= 2) name += $"#s{season.Value}";
+        var year = item.Year.Length == 4 && item.Year.All(char.IsAsciiDigit) ? item.Year : string.Empty;
+        var type = SearchScoring.CanonicalType(item);
+        return new(name, year, type);
     }
 
-    private static bool CompatibleMetadata(string left, string right) =>
-        string.IsNullOrWhiteSpace(left) || string.IsNullOrWhiteSpace(right) || SearchScoring.Normalize(left) == SearchScoring.Normalize(right);
+    private static bool CompatibleArea(string left, string right)
+    {
+        var normLeft = SearchScoring.NormalizeArea(left);
+        var normRight = SearchScoring.NormalizeArea(right);
+        return normLeft.Length == 0 || normRight.Length == 0 || normLeft == normRight;
+    }
 
     private void UpdateGroupRows(SearchGroup group)
     {
@@ -369,8 +381,11 @@ public sealed partial class SearchViewModel(AppServices services, Action<VodCard
 
     private bool TryMergeVisibleWork(WorkKey key, VodCardViewModel card)
     {
-        if (!_visibleWorks.TryGetValue(key, out var works))
-            _visibleWorks[key] = works = [];
+        // Bucket by canonical title + coarse type so an entry missing Year can still coalesce with a dated entry
+        // while SameWork strictly rejects conflicting 4-digit years.
+        var bucketKey = new WorkKey(key.Name, string.Empty, key.Type);
+        if (!_visibleWorks.TryGetValue(bucketKey, out var works))
+            _visibleWorks[bucketKey] = works = [];
         var matches = works.Where(sources => sources.All(source =>
             source.Item.SiteKey != card.Item.SiteKey && SameWork(source.Item, card.Item))).Take(2).ToArray();
         if (matches.Length != 1)

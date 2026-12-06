@@ -15,13 +15,16 @@ public sealed partial class VodCardViewModel : ObservableObject
     {
         Item = item;
         _services = services;
+        SourceSite = services.Config.FindSite(item.SiteKey);
     }
 
     public VodItem Item { get; private set; }
+    internal SourceSite? SourceSite { get; }
     [ObservableProperty] private BitmapImage? _poster;
     [ObservableProperty] private string _rating = string.Empty;
     [ObservableProperty] private bool _isMetadataLoading;
     internal double SearchScore { get; init; }
+    internal bool HasPreloadedDetail { get; set; }
     internal IReadOnlyList<VodCardViewModel> MatchedSources { get; set; } = [];
     public string SourceName => Item.SiteName;
     public string SearchSourceLabel => SearchSourceCount > 1 ? $"{SearchSourceCount} 个片源" : SourceName;

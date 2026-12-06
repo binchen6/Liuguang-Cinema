@@ -4262,6 +4262,66 @@ await RepositoryAdaptationRegressions.RunAsync(args[0], Check);
         "SubtitleFileCodec.RetimeCues preserves intentional overlapping multi-speaker cues");
 }
 
+// --- 2.2.2-beta.3 W8 Regressions: Detail Page Auto Aggregation, Detail/Page Caching & Cross-Site Work Matching ---
+{
+    // 1. VodClientRouter detail caching, SeedDetailCache, and multi-page category caching (pages 1..3)
+    var w8DetailFixture = new PartialDetailCmsFixture();
+    using var w8Http = new SourceHttpClient(w8DetailFixture);
+    using var w8Runtime = new SpiderRuntime(database);
+    var w8Router = new VodClientRouter(new CmsClient(w8Http), new SpiderVodClient(w8Runtime), new NativeVodProviderRouter([]));
+    var w8Site = new SourceSite { Key = "w8-cache", Name = "缓存源", Type = 4, Api = "https://w8.example.invalid/api" };
+    var firstDetail = await w8Router.GetDetailAsync(w8Site, "known");
+    var secondDetail = await w8Router.GetDetailAsync(w8Site, "known");
+    Check(w8DetailFixture.DetailReads == 1 && firstDetail.PlayUrl == secondDetail.PlayUrl && !ReferenceEquals(firstDetail, secondDetail),
+        "VodClientRouter caches playable detail responses for reuse and returns defensive copies");
+
+    var seeded = new VodItem { Id = "preloaded-99", Name = "预载剧集", PlayFrom = "极速线", PlayUrl = "第1集$https://media.example.invalid/p99.mp4", SiteKey = w8Site.Key, SiteName = w8Site.Name };
+    w8Router.SeedDetailCache(w8Site, seeded);
+    var fromSeed = await w8Router.GetDetailAsync(w8Site, "preloaded-99");
+    Check(w8DetailFixture.DetailReads == 1 && fromSeed.Name == "预载剧集" && fromSeed.PlayUrl == seeded.PlayUrl,
+        "VodClientRouter.SeedDetailCache enables zero-network instant detail switches");
+
+    // 2. SourceRecoveryService candidate site filtering and cross-site work matching
+    var filteredSites = SourceRecoveryService.SelectCandidateSites(
+    [
+        new SourceSite { Key = "cur", Name = "当前", Type = 1, Api = "https://a.invalid", Searchable = 1 },
+        new SourceSite { Key = "push", Name = "推送", Type = 3, Api = "csp_Push", Searchable = 1 },
+        new SourceSite { Key = "douban", Name = "豆瓣", Type = 3, Api = "csp_Douban", Searchable = 1 },
+        new SourceSite { Key = "ok1", Name = "主站1", Type = 1, Api = "https://ok1.invalid", Searchable = 1 },
+        new SourceSite { Key = "nosearch", Name = "禁搜", Type = 1, Api = "https://no.invalid", Searchable = 0 }
+    ], "cur", 12);
+    Check(filteredSites.Count == 1 && filteredSites[0].Key == "ok1",
+        "SourceRecoveryService filters out current, push, douban, and non-searchable sites up front");
+
+    var srcShow = new VodItem { Id = "1", Name = "慶餘年 第二季", Year = "2024", TypeName = "国产剧", Area = "中国大陆", Director = "孙皓" };
+    var candSame = new VodItem { Id = "2", Name = "庆余年 第2季", Year = "", TypeName = "电视剧", Area = "内地", Director = "孙皓 / 李明" };
+    var candWrongSeason = new VodItem { Id = "3", Name = "庆余年", Year = "2019", TypeName = "电视剧" };
+    var candWrongType = new VodItem { Id = "4", Name = "庆余年 第二季", Year = "2024", TypeName = "电影" };
+    Check(SourceRecoveryService.Matches(srcShow, candSame, PlaybackParsing.CleanTitle(srcShow.Name)) &&
+          !SourceRecoveryService.Matches(srcShow, candWrongSeason, PlaybackParsing.CleanTitle(srcShow.Name)) &&
+          !SourceRecoveryService.Matches(srcShow, candWrongType, PlaybackParsing.CleanTitle(srcShow.Name)),
+        "SourceRecoveryService matches cross-site Traditional/Simplified and coarse-type equivalents while rejecting wrong season/type");
+
+    Check(SearchScoring.CanonicalType(srcShow) == "电视剧" && SearchScoring.CanonicalType(candSame) == "电视剧" &&
+          SearchScoring.NormalizeArea("中国大陆") == SearchScoring.NormalizeArea("内地") &&
+          SearchScoring.ShareCompatibleDirector("孙皓", "孙皓 / 李明"),
+        "SearchScoring normalizes coarse types, regions, and multi-director strings for cross-site aggregation");
+
+    // 3. Progressive cloud expansion detection & DetailPage automatic aggregation wiring
+    Check(CloudDriveService.ContainsUnexpandedShareUrl("夸克$https://pan.quark.cn/s/abc123") &&
+          !CloudDriveService.ContainsUnexpandedShareUrl("极速线$https://cdn.example.invalid/1.m3u8"),
+        "CloudDriveService.ContainsUnexpandedShareUrl distinguishes unexpanded cloud links from direct playable lines");
+
+    var vodVmSource = File.ReadAllText(Path.Combine(Directory.GetCurrentDirectory(), "src", "TV", "ViewModels", "VodViewModel.cs"));
+    var detailXamlSource = File.ReadAllText(Path.Combine(Directory.GetCurrentDirectory(), "src", "TV", "Views", "DetailPage.xaml"));
+    Check(vodVmSource.Contains("TriggerAutoAggregateSources(card, detail)", StringComparison.Ordinal) &&
+          vodVmSource.Contains("ExpandCloudSharesProgressivelyAsync", StringComparison.Ordinal) &&
+          vodVmSource.Contains("card.HasPreloadedDetail", StringComparison.Ordinal) &&
+          detailXamlSource.Contains("AutomationProperties.Name=\"查找换源\"", StringComparison.Ordinal) &&
+          detailXamlSource.Contains("AutoSourceStatus", StringComparison.Ordinal),
+        "DetailPage automatically triggers cancellable background source aggregation, preserves manual refresh button, and reuses preloaded candidates");
+}
+
 Console.WriteLine($"{checks} checks passed");
 
 static string EncryptTvBoxAesHex(string plainText, string key, string iv)

@@ -248,9 +248,9 @@
                                 <TextBlock Text="01 · SOURCES" Style="{StaticResource EyebrowText}" />
                                 <TextBlock Text="来源与线路" Style="{StaticResource SectionTitleText}" />
                             </StackPanel>
-                            <Button x:Name="FindSourcesButton" Grid.Column="1" Content="查找换源" Style="{StaticResource SecondaryButtonStyle}"
+                            <Button x:Name="FindSourcesButton" Grid.Column="1" Content="{Binding FindSourcesButtonText}" Style="{StaticResource SecondaryButtonStyle}"
                                     Command="{Binding FindSourcesCommand}" VerticalAlignment="Center"
-                                    AutomationProperties.Name="查找换源" ToolTipService.ToolTip="搜索同名、同年份且包含播放线路的其他站点" />
+                                    AutomationProperties.Name="查找换源" ToolTipService.ToolTip="重新搜索并刷新同名有效片源（进入详情页已自动后台整合）" />
                         </Grid>
                         <Border Height="1" Background="{ThemeResource DividerBrush}" />
                         <Grid ColumnSpacing="{StaticResource SpaceMini}">
@@ -268,6 +268,13 @@
                                                      SelectedItem="{Binding SelectedLine, Mode=TwoWay}"
                                                      MinWidth="0" HorizontalAlignment="Stretch" />
                         </Grid>
+                        <StackPanel Orientation="Horizontal" Spacing="{StaticResource SpaceMini}"
+                                    Visibility="{Binding AutoSourceStatus, Converter={StaticResource StringToVisibility}}">
+                            <ProgressRing Width="16" Height="16" IsActive="{Binding IsFindingSources}"
+                                          Visibility="{Binding IsFindingSources, Converter={StaticResource BoolToVisibility}}" />
+                            <TextBlock Text="{Binding AutoSourceStatus}" Style="{StaticResource MetaText}"
+                                       VerticalAlignment="Center" />
+                        </StackPanel>
                         <StackPanel Orientation="Horizontal" Spacing="{StaticResource SpaceMini}"
                                     Visibility="{Binding IsDetailLoading, Converter={StaticResource BoolToVisibility}}">
                             <ProgressRing Width="20" Height="20" IsActive="{Binding IsDetailLoading}" />

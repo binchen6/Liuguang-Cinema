@@ -4,7 +4,7 @@
 - **起手未提交改动核查**：工作区起手包含 5 个已修改文件（`BaiduCloudProvider.cs` 修复登录态分享 `share_uk` 与空根目录 `"/"` 规范化、`VodClientRouter.cs` + `VodCardViewModel.cs` + `VodViewModel.cs` 复用同源新鲜列表卡片补齐残缺详情字段、`scripts/release-regressions.cs` 对应回归用例）及未跟踪提示词 `docs/assets/提示词-2.2.2-beta3.md`；已保留现有改动，并发现 `BaiduCloudProvider.cs` 新增回归存在空 `Cookie` 头缺陷（已入账 `D6-00`）。
 - **目标版本**：`2.2.2-beta.3`
 - **隔离数据目录**：所有运行与测试统一使用 `artifacts/tmp/beta3-*` 作为 `TV_DATA_ROOT`，不污染正式用户数据。
-- **当前阶段**：W1 审计、W2 播放稳定性、W3 悬浮缩略图、W6 片头片尾、W7 弹幕/中继/源站扩充与 AI/外挂字幕修复已完成（6 弹幕源实测全通），进入 W8 详情页自动片源整合与缓存提速阶段。
+- **当前阶段**：W1 审计、W2 播放稳定性、W3 悬浮缩略图、W6 片头片尾、W7 弹幕/中继/字幕、W8 详情页自动片源整合与缓存提速已完成，进入 W4+W5 爬虫引擎性能治理与七仓 1.0.2 资源包阶段。
 
 ---
 
@@ -96,7 +96,7 @@
 | D7-01 | D7/W5 | `engine/catvod/.../Bridge.java:30-31,78,86,98,111`, `ExternalJarLoader.java:65,164,285,416`, `SpiderRuntime.cs:78,204,208` | 并发请求单站、多仓切换、慢/异常 JAR、大响应 | `computeIfAbsent` 持桶锁做 270s 转换；`synchronized(spider)` 全站串行；无界缓存致 Metaspace OOM；3–4 次 JSON 编解码；SerialGC + TieredStopAtLevel=1；`raw-origin` 永不过期、`jvm` 无 LRU；写入取消不重启 JVM | P1 | `CompletableFuture` 移出桶锁、仅初始化加锁、`SPIDERS`/`loadedJars` 有界 LRU + close/destroy、直写 raw JSON、升级 G1GC + 允许 C2、磁盘缓存 TTL/ETag/LRU、流式哈希 | `run-catvod-regressions.ps1` + W5 前后基准 | 待修复 |
 | D7-02 | D7 | `JsSpiderClient.cs:200-204,285,1270`, `SpiderRuntime.cs:31-40`, `SourceConfigService.cs:179,428-479` | 远程仓配置 `file://` JS、AES IV>16B、删本地仓 | 远程仓可借 `file://` 读任意本地文件（绕过 `ExternalSpiderPolicy`）；AES IV 超 16 字节崩；删本地仓漏删 `repositories/<id>` 泄漏 256MB | P1 | `file://` 经 `ExternalSpiderPolicy` 严审来源；IV 严限 16B；删仓清理目录与锁内按 ID 更新 | `release-regressions.cs` 新增 | 待修复 |
 | D7-03 | D7/W4 | `Assets/RepoPacks/manifest.json`, `TV.csproj:33-37`, `RepoPackService.cs:207,530`, `RepoPackVodProvider.cs:18,236`, `repopacks-work/scripts/*` | 七仓适配包导入、线路排序与补充直播、打包校验 | 随包清单仅 5 项且含孤儿 `y456y` ZIP、缺 `aowu`/`wangerxiao`、`fantaitang` 口径冲突；`preferredFlag`/`lives` 全未接入；仓库无打包/校验脚本；FishGuard 38 项 ARM64 JNI 属外部原生约束 | P1 | 接入 `preferredFlag` 与 `lives` 路由；补全可复现打包与 `--verify-sha` 校验脚本；产出七仓 1.0.2 正式包并同步随包资产；明确 FishGuard 边界并优化能原生/通用适配的站点 | `run-pack-import-smoke` + `run-reference-sweep` + 回归 | 待修复 |
-| D7-04 | D7/W8 | `DetailPage.xaml:251`, `VodViewModel.cs:120-150,612-668`, `SourceRecoveryService.cs:14-42`, `SearchViewModel.cs:305-338`, `VodClientRouter.cs:141,149,178,200` | 从首页/搜索/历史进入详情页与切源 | 仅手动「查找换源」无自动整合；并发硬编码 3 无视 `search.concurrency`；`GetWorkKey` 过严；`SelectDetailAsync` 全串行且切源丢弃已拉详情重查；详情/多页无缓存 | P1 | 详情页后台自动整合多站片源（保留手动重新查找）；遵循 `search.concurrency`；新增详情缓存 + `SharedRequests` 去重 + 切源零请求复用；并行首屏 DB/详情与渐进云盘展开；优化同作品聚合 | `release-regressions.cs` + 在线首屏对比 | 待修复 |
+| D7-04 | D7/W8 | `DetailPage.xaml:251`, `VodViewModel.cs:120-150,612-668`, `SourceRecoveryService.cs:14-42`, `SearchViewModel.cs:305-338`, `VodClientRouter.cs:141,149,178,200` | 从首页/搜索/历史进入详情页与切源 | 仅手动「查找换源」无自动整合；并发硬编码 3 无视 `search.concurrency`；`GetWorkKey` 过严；`SelectDetailAsync` 全串行且切源丢弃已拉详情重查；详情/多页无缓存 | P1 | 详情页后台自动整合多站片源（保留手动重新查找）；遵循 `search.concurrency`；新增 4 分钟详情缓存 + `SharedRequests` 去重 + 切源零请求复用；并行首屏 DB/详情与渐进云盘展开；优化同作品聚合 | `release-regressions.cs` 新增 7 项 W8 回归（548/548） | **已修复并验证（待实机 UI 复测）** |
 | D7-05 | D7 | `UniversalProtocolVodProvider.cs:274`, `CmsClient.cs:58,133`, `AndroidAppVodProvider.cs:86,134`, `WoggNativeProvider.cs:29,404`, `VodViewModel.cs:1134`, `VodCardViewModel.cs:80` | 通用协议解析器、畸形 JSONP、多网盘站并发搜索 | `sep = Contains('?') ? "" : ""` 永不插分隔符；JSONP 缺 `)` 崩；`WoggNativeProvider` 全局单锁 3.1s 串行 12+ 独立域名且漏释 `BrowsingContext`；`OnConfigChanged` `async void` 无捕获 | P2 | 修分隔符、防越界、按主机分锁 + `HtmlParser`、加 `try/catch` 与卡片归属校验 | `release-regressions.cs` 新增 | 待修复 |
 | D8-01 | D8 | `EpgService.cs:30-38,107-120`, `LiveViewModel.cs:92,275,290`, `LiveService.cs:194,222` | 退出时 EPG 在途、XMLTV `display-name`、跨组切台 | `Dispose()` 提前释放 `_lifetime` 致 ODE；忽略 `<channel><display-name>`；`PlayChannel` 用引用相等丢跨组备用线；无取消 EPG 请求 | P1 | 仅 Cancel 不抢先 Dispose `_lifetime`；解析 `display-name` 映射；按频道名匹配全量线路；为 EPG 增加 CTS | `release-regressions.cs` 新增 | 待修复 |
 | D8-02 | D8 | `CastInterface.cs:21-34`, `OutgoingCast.cs:67-103,159,186`, `DlnaRenderer.cs:234`, `UpnpEventing.cs:130`, `CastPage.xaml.cs:80-106` | 单块异常虚拟网卡开投屏；投送失败/清空/切页 | 单网卡 `GetIPv4Properties` 异常中断全部投屏；`OutgoingCast` 音量未 clamp 且错后未清理；空 `CurrentURI` 报错；`CastPage.OnUnloaded` 漏释 `_music` 与 CTS | P1 | 逐网卡隔离异常；修复 `OutgoingCast`/`DlnaRenderer`/`UpnpEventing` 边界；`CastPage.OnUnloaded` 完整清理 | `release-regressions.cs` 新增 | 待修复 |
@@ -132,6 +132,11 @@
   - 智能匹配提速提准、特殊弹幕与渲染性能：`MediaMatching.cs` 新增繁简折叠；`DanDanPlayService.cs` 与 `AggregateDanmakuMatching` 强制罚分后置信度门限与年份奖惩；`DanmakuService.cs` 升级 800ms 对冲并发匹配（18s 总预算严格保优先级）、支持 mode 6 逆向、安全提取 mode 7 文本、过滤 mode 8/9 代码弹幕、全时间轴均匀采样；`DanmakuTimeline.cs` 对称超前/滞后 rebase；`DanmakuOverlay.cs` 画刷 alpha 消除 4K 离屏表面、支持逆向弹幕、投送挂起、底部弹幕服从显示区域与半数淘汰 LRU；`CleanupService.cs`/`AppServices.cs`/`PlayerPage.xaml.cs` 打通 `forceMatch` 与缓存清理穿透内存缓存。
   - AI 与外挂字幕：`RealtimeSubtitleService.cs` 新增 `SessionStopped` 事件、2 路翻译限流与非阻塞 `Dispose`；`ProcessAudioLoopbackCapture.cs` 安全移交 COM 原生缓冲释放；`SubtitleFileCodec.cs` 保留多说话人重叠字幕与 16MB 保护；`AudioExtractionService.cs` 新增 30s 停滞看门狗；`PlayerViewModel.cs` 切轨清空外挂状态并加 `_loadGeneration` 防跨集竞态。
   - 回归覆盖：`scripts/release-regressions.cs` 新增 17 项 W7/D5 回归（总计 **545 项含 `-VerifyDefaultService` 全部通过**，0 警告 0 错误）。
+- **W8 详情页自动跨站整合、多级缓存与首屏并行提速**（含 `D7-04` 及 `VodViewModel` `OnConfigChanged` 异常安全）：
+  - 路由缓存与去重：`VodClientRouter.cs` 新增 4 分钟有界详情缓存（每站上限 64 条，返回防御副本）+ `SharedRequests` 并发去重 + `SeedDetailCache`；扩展分类缓存至 1–3 页并允许资源包普通站复用目录缓存；`ReadSharedAsync` 遵循站点 `Timeout`；保留同源新鲜列表卡片补齐残缺详情。
+  - 换源并发与精准聚合：`SourceRecoveryService.cs` 读取 `search.concurrency`（1–36，默认 6）、前置过滤 `Push`/`MyDrive`/`Douban`/禁搜站点、全链路传递 `deadline.Token`、单站首中即止并提前达上限取消、支持渐进式回调 `onCandidateFound` 与繁简/季数/粗类同作品匹配；`SearchScoring.cs` 新增 `CanonicalType`/`NormalizeArea`/`ShareCompatibleDirector`；`SearchViewModel.cs` 放宽同作品跨站合并规则（允许单侧缺年份但严拒冲突年份）。
+  - 详情页体验：`VodViewModel.cs` / `VodCardViewModel.cs` / `DetailPage.xaml` 进入详情页后自动后台可取消整合多站片源（带 5 分钟作品级缓存，流式回填「片源」选择器，保留手动「查找换源/重新查找」按钮及 UIA 名称）；已预载候选切源 0ms 零网络请求；并行查询收藏/历史与详情加载；含直连线路时优先渲染并后台渐进展开网盘分享；`OnConfigChanged` 补全 `try/catch`。
+  - 回归覆盖：`scripts/release-regressions.cs` 新增 7 项 W8 回归（总计 **548 项通过**，0 警告 0 错误）。
 
 ---
 
@@ -166,8 +171,8 @@
 
 ### 5.2 改动后验证（严格分级）
 
-- **构建通过**：W7 后 `Release x64` 通过（0 警告、0 错误，35.33s）。
-- **离线回归 + 默认弹幕线上验证通过**：W7 后 `scripts/run-release-regressions.ps1 -VerifyDefaultService` **545/545 通过**，`node --test server/dandanplay-relay/worker.test.mjs` **16/16 通过**。
+- **构建通过**：W8 后 `Release x64` 通过（0 警告、0 错误）。
+- **离线回归通过**：W8 后 `scripts/run-release-regressions.ps1` **548/548 通过**（含 W8 7 项详情缓存/自动整合/跨站同作品回归）；`node --test server/dandanplay-relay/worker.test.mjs` **16/16 通过**。
 - **接口解析通过（W7 六大弹幕源端到端实时拉取验证）**：
   - **弹弹play 默认中继**（`https://danmaku.cryoconite.cn`）：`你的名字` → **5,993 条弹幕**（改动前本地构建 `HasDefaultService=false` 0 条）。
   - **哔哩哔哩（WBI + `buvid3` + `Int64`）**：`凡人修仙传` → **3,600 条弹幕**（验证超 `Int32.MaxValue` 的 64 位 `aid=117728945965738`/`cid=44174216400` 可正常解析拉取，改动前全部静默归 0）。

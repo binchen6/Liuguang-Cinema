@@ -209,9 +209,18 @@ public sealed class CloudDriveService : IDisposable
         if (_mediaProxy.IsValueCreated) _mediaProxy.Value.ReleaseAddress(address);
     }
 
+    public static bool ContainsUnexpandedShareUrl(string? playUrl) =>
+        !string.IsNullOrEmpty(playUrl) &&
+        (playUrl.Contains("pan.quark.cn", StringComparison.OrdinalIgnoreCase) ||
+         playUrl.Contains("drive.uc.cn", StringComparison.OrdinalIgnoreCase) ||
+         playUrl.Contains("aliyundrive.com", StringComparison.OrdinalIgnoreCase) ||
+         playUrl.Contains("alipan.com", StringComparison.OrdinalIgnoreCase) ||
+         playUrl.Contains("pan.baidu.com", StringComparison.OrdinalIgnoreCase) ||
+         playUrl.Contains("yun.baidu.com", StringComparison.OrdinalIgnoreCase));
+
     public async Task<VodItem> ExpandAsync(VodItem item, CancellationToken cancellationToken = default)
     {
-        if (!item.PlayUrl.Contains("pan.quark.cn", StringComparison.OrdinalIgnoreCase) && !item.PlayUrl.Contains("drive.uc.cn", StringComparison.OrdinalIgnoreCase) && !item.PlayUrl.Contains("aliyundrive.com", StringComparison.OrdinalIgnoreCase) && !item.PlayUrl.Contains("alipan.com", StringComparison.OrdinalIgnoreCase) && !item.PlayUrl.Contains("pan.baidu.com", StringComparison.OrdinalIgnoreCase) && !item.PlayUrl.Contains("yun.baidu.com", StringComparison.OrdinalIgnoreCase)) return item;
+        if (!ContainsUnexpandedShareUrl(item.PlayUrl)) return item;
         var lines = PlaybackParsing.ParseLines(item);
         using var limiter = new SemaphoreSlim(2);
         var tasks = lines.Select(async line =>

@@ -1,4 +1,5 @@
 using System.Collections.Concurrent;
+using System.Globalization;
 using TV.Models;
 using TV.Services.Playback;
 
@@ -6,40 +7,97 @@ namespace TV.Services.Vod;
 
 public sealed class SourceRecoveryService(AppServices services)
 {
-    public async Task<IReadOnlyList<VodItem>> FindAsync(VodItem source, CancellationToken token, int limit = 6)
+    public Task<IReadOnlyList<VodItem>> FindAsync(VodItem source, CancellationToken token, int limit = 6) =>
+        FindAsync(source, limit, onCandidateFound: null, token);
+
+    public async Task<IReadOnlyList<VodItem>> FindAsync(
+        VodItem source,
+        int limit,
+        Action<VodItem>? onCandidateFound,
+        CancellationToken token = default)
     {
-        var config = services.Config.Current ?? await services.Config.LoadAsync(false, token);
+        var config = services.Config.Current ?? await services.Config.LoadAsync(false, token).ConfigureAwait(false);
         var wanted = PlaybackParsing.CleanTitle(source.Name);
         if (wanted.Length == 0) return [];
-        var sites = config.Sites.Where(site => site.IsSupported && site.Searchable != 0 && site.Key != source.SiteKey &&
-            !Native.MyDriveVodProvider.Supports(site)).Take(12);
+
+        var concurrency = await ReadConcurrencyAsync(token).ConfigureAwait(false);
+        var sites = SelectCandidateSites(config.Sites, source.SiteKey, maxSites: Math.Max(14, limit * 3));
+        if (sites.Count == 0) return [];
+
+        using var earlyStop = CancellationTokenSource.CreateLinkedTokenSource(token);
         var found = new ConcurrentBag<(VodItem Item, double Score)>();
-        await Parallel.ForEachAsync(sites, new ParallelOptions { MaxDegreeOfParallelism = 3, CancellationToken = token }, async (site, cancellationToken) =>
+        var emittedSites = new ConcurrentDictionary<string, byte>(StringComparer.OrdinalIgnoreCase);
+        var emittedCount = 0;
+
+        try
         {
-            try
-            {
-                using var deadline = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
-                deadline.CancelAfter(TimeSpan.FromSeconds(Math.Clamp(site.Timeout, 5, 12)));
-                var result = await services.Vod.SearchAsync(site, source.Name, 1, deadline.Token);
-                foreach (var item in result.List.Take(8))
+            await Parallel.ForEachAsync(sites,
+                new ParallelOptions { MaxDegreeOfParallelism = concurrency, CancellationToken = earlyStop.Token },
+                async (site, cancellationToken) =>
                 {
-                    if (!Matches(source, item, wanted)) continue;
-                    var detail = await services.Vod.GetDetailAsync(site, item.Id, cancellationToken);
-                    if (string.IsNullOrWhiteSpace(detail.PlayUrl)) continue;
-                    detail.SiteKey = site.Key;
-                    detail.SiteName = site.Name;
-                    if (string.IsNullOrWhiteSpace(detail.Picture)) detail.Picture = source.BestPicture;
-                    if (string.IsNullOrWhiteSpace(detail.Content)) detail.Content = source.Description;
-                    found.Add((detail, SearchScoring.Score(source.Name, detail)));
-                }
-            }
-            catch (Exception ex) when (!cancellationToken.IsCancellationRequested)
-            {
-                Diagnostics.Log($"换源检索失败 ({site.Key}): {ex.GetType().Name}");
-            }
-        });
+                    try
+                    {
+                        using var deadline = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
+                        deadline.CancelAfter(TimeSpan.FromSeconds(Math.Clamp(site.Timeout > 0 ? site.Timeout : 8, 5, 12)));
+                        var result = await services.Vod.SearchAsync(site, wanted, 1, deadline.Token).ConfigureAwait(false);
+                        foreach (var item in result.List.Take(8))
+                        {
+                            if (!Matches(source, item, wanted)) continue;
+                            var detail = await services.Vod.GetDetailAsync(site, item.Id, deadline.Token).ConfigureAwait(false);
+                            if (string.IsNullOrWhiteSpace(detail.PlayUrl)) continue;
+                            detail.SiteKey = site.Key;
+                            detail.SiteName = site.Name;
+                            if (string.IsNullOrWhiteSpace(detail.Picture)) detail.Picture = source.BestPicture;
+                            if (string.IsNullOrWhiteSpace(detail.Content)) detail.Content = source.Description;
+                            services.Vod.SeedDetailCache(site, detail);
+                            found.Add((detail, SearchScoring.Score(wanted, detail)));
+                            if (emittedSites.TryAdd(site.Key, 0))
+                            {
+                                onCandidateFound?.Invoke(detail);
+                                if (Interlocked.Increment(ref emittedCount) >= limit)
+                                    await earlyStop.CancelAsync().ConfigureAwait(false);
+                            }
+                            break;
+                        }
+                    }
+                    catch (OperationCanceledException) when (earlyStop.IsCancellationRequested) { }
+                    catch (Exception ex) when (!cancellationToken.IsCancellationRequested)
+                    {
+                        Diagnostics.Log($"换源检索失败 ({site.Key}): {ex.GetType().Name}");
+                    }
+                }).ConfigureAwait(false);
+        }
+        catch (OperationCanceledException) when (!token.IsCancellationRequested && earlyStop.IsCancellationRequested)
+        {
+            // Early stop triggered once enough playable alternate sources were collected.
+        }
+
         return found.OrderByDescending(candidate => candidate.Score).Select(candidate => candidate.Item)
             .DistinctBy(item => item.SiteKey, StringComparer.OrdinalIgnoreCase).Take(limit).ToArray();
+    }
+
+    internal static List<SourceSite> SelectCandidateSites(IEnumerable<SourceSite> allSites, string excludeSiteKey, int maxSites) =>
+        allSites
+            .Where(site => site.IsSupported && site.Searchable != 0 &&
+                !string.Equals(site.Key, excludeSiteKey, StringComparison.OrdinalIgnoreCase) &&
+                site.Tool == SourceTool.None &&
+                !Native.MyDriveVodProvider.Supports(site) &&
+                !Native.PushVodProvider.Supports(site) &&
+                !site.Api.Contains("Douban", StringComparison.OrdinalIgnoreCase) &&
+                !site.Api.Contains("DouDou", StringComparison.OrdinalIgnoreCase))
+            .Take(maxSites)
+            .ToList();
+
+    private async Task<int> ReadConcurrencyAsync(CancellationToken token)
+    {
+        try
+        {
+            var saved = await services.Database.GetSettingAsync("search.concurrency", token).ConfigureAwait(false);
+            if (int.TryParse(saved, NumberStyles.Integer, CultureInfo.InvariantCulture, out var parsed))
+                return Math.Clamp(parsed, 1, 36);
+        }
+        catch (Exception) { }
+        return 6;
     }
 
     public PlaybackRequest Switch(PlaybackRequest current, VodItem source)
@@ -97,12 +155,21 @@ public sealed class SourceRecoveryService(AppServices services)
         return copy;
     }
 
-    private static bool Matches(VodItem source, VodItem candidate, string wanted)
+    internal static bool Matches(VodItem source, VodItem candidate, string wanted)
     {
-        if (SearchScoring.Normalize(PlaybackParsing.CleanTitle(candidate.Name)) != SearchScoring.Normalize(wanted) || candidate.Id.Length == 0) return false;
+        if (candidate.Id.Length == 0) return false;
+        var sourceFolded = MediaMatching.FoldTraditionalChinese(wanted);
+        var candFolded = MediaMatching.FoldTraditionalChinese(PlaybackParsing.CleanTitle(candidate.Name));
+        var (sourceBase, sourceSeason) = MediaMatching.ExtractBaseAndSeason(sourceFolded);
+        var (candBase, candSeason) = MediaMatching.ExtractBaseAndSeason(candFolded);
+        if (SearchScoring.Normalize(candBase) != SearchScoring.Normalize(sourceBase)) return false;
+        if ((sourceSeason ?? 1) != (candSeason ?? 1)) return false;
         if (source.Year.Length == 4 && candidate.Year.Length == 4 && source.Year != candidate.Year) return false;
-        if (source.TypeName.Length > 0 && candidate.TypeName.Length > 0 &&
-            !SearchScoring.MatchesType(candidate, source.TypeName) && !SearchScoring.MatchesType(source, candidate.TypeName)) return false;
+        var sourceType = SearchScoring.CanonicalType(source);
+        var candType = SearchScoring.CanonicalType(candidate);
+        if (sourceType.Length > 0 && candType.Length > 0 && sourceType != candType &&
+            !SearchScoring.MatchesType(candidate, source.TypeName) && !SearchScoring.MatchesType(source, candidate.TypeName))
+            return false;
         return true;
     }
 }
