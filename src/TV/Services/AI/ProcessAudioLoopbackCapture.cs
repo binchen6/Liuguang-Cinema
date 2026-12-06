@@ -205,7 +205,6 @@ internal sealed class ProcessAudioLoopbackCapture : IDisposable
         var paramSize = Marshal.SizeOf<AudioClientActivationParams>();
         var paramPtr = Marshal.AllocCoTaskMem(paramSize);
         var pvPtr = Marshal.AllocCoTaskMem(Marshal.SizeOf<PropVariantBlob>());
-        var completed = false;
         IActivateAudioInterfaceAsyncOperation? operation = null;
         try
         {
@@ -218,39 +217,34 @@ internal sealed class ProcessAudioLoopbackCapture : IDisposable
             };
             Marshal.StructureToPtr(pv, pvPtr, false);
 
-            var handler = new ActivateCompletionHandler();
+            var handler = new ActivateCompletionHandler(pvPtr, paramPtr);
             try
             {
                 var iid = typeof(IAudioClient).GUID;
                 var hr = ActivateAudioInterfaceAsync(VirtualAudioDeviceProcessLoopback, ref iid, pvPtr, handler, out operation);
                 if (hr < 0)
                 {
-                    completed = true;
+                    handler.FreeNativeBuffersNow();
                     return null;
                 }
-                var result = handler.WaitResult(TimeSpan.FromSeconds(3));
-                completed = handler.Completed;
-                return result;
+                return handler.WaitResult(TimeSpan.FromSeconds(3));
             }
             finally
             {
-                // COM 激活回调可能在等待超时后才从系统线程触发：仅在回调已运行时释放事件句柄，避免原生回调内抛 ObjectDisposedException
-                if (handler.Completed)
-                {
-                    completed = true;
-                    handler.Dispose();
-                }
+                // Release native activation buffers safely once COM callback finishes (even if late after timeout).
+                handler.ReleaseCallerOwnership();
                 if (operation is not null && Marshal.IsComObject(operation))
                     Marshal.ReleaseComObject(operation);
             }
         }
-        finally
+        catch
         {
-            if (completed)
+            if (operation is null)
             {
                 Marshal.FreeCoTaskMem(pvPtr);
                 Marshal.FreeCoTaskMem(paramPtr);
             }
+            throw;
         }
     }
 
@@ -418,13 +412,16 @@ internal sealed class ProcessAudioLoopbackCapture : IDisposable
         int GetActivateResult(out int activateResult, [MarshalAs(UnmanagedType.IUnknown)] out object? activatedInterface);
     }
 
-    private sealed class ActivateCompletionHandler : IActivateAudioInterfaceCompletionHandler, IDisposable
+    private sealed class ActivateCompletionHandler(nint pvPtr, nint paramPtr) : IActivateAudioInterfaceCompletionHandler, IDisposable
     {
         private readonly ManualResetEventSlim _done = new(false);
         private int _completed;
+        private int _callerReleased;
+        private nint _pvPtr = pvPtr;
+        private nint _paramPtr = paramPtr;
         private IAudioClient? _result;
 
-        public bool Completed => Volatile.Read(ref _completed) == 1;
+        public void Dispose() => ReleaseCallerOwnership();
 
         public int ActivateCompleted(IActivateAudioInterfaceAsyncOperation activateOperation)
         {
@@ -439,6 +436,16 @@ internal sealed class ProcessAudioLoopbackCapture : IDisposable
                 Volatile.Write(ref _completed, 1);
                 try { _done.Set(); }
                 catch (ObjectDisposedException) { }
+                if (Volatile.Read(ref _callerReleased) != 0)
+                {
+                    if (_result is { } lateClient)
+                    {
+                        _result = null;
+                        try { Marshal.ReleaseComObject(lateClient); } catch { }
+                    }
+                    FreeNativeBuffersNow();
+                    try { _done.Dispose(); } catch { }
+                }
             }
             return 0;
         }
@@ -446,10 +453,26 @@ internal sealed class ProcessAudioLoopbackCapture : IDisposable
         public IAudioClient? WaitResult(TimeSpan timeout)
         {
             _done.Wait(timeout);
-            return _result;
+            return Volatile.Read(ref _completed) != 0 ? _result : null;
         }
 
-        public void Dispose() => _done.Dispose();
+        public void ReleaseCallerOwnership()
+        {
+            Volatile.Write(ref _callerReleased, 1);
+            if (Volatile.Read(ref _completed) != 0)
+            {
+                FreeNativeBuffersNow();
+                try { _done.Dispose(); } catch { }
+            }
+        }
+
+        public void FreeNativeBuffersNow()
+        {
+            var pv = Interlocked.Exchange(ref _pvPtr, 0);
+            var param = Interlocked.Exchange(ref _paramPtr, 0);
+            if (pv != 0) Marshal.FreeCoTaskMem(pv);
+            if (param != 0) Marshal.FreeCoTaskMem(param);
+        }
     }
 
     [ComImport, Guid("A95664D2-9614-4F35-A746-DE8DB63617E6"), InterfaceType(ComInterfaceType.InterfaceIsIUnknown)]

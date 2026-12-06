@@ -22,6 +22,7 @@ public sealed class RealtimeSubtitleService : IDisposable
     private long _currentTurnStartMs;
     private long _captionVersion;
     private readonly SemaphoreSlim _lifecycle = new(1, 1);
+    private readonly SemaphoreSlim _translateGate = new(2, 2);
 
     public RealtimeSubtitleService(BailianSubtitleService bailian)
     {
@@ -31,6 +32,7 @@ public sealed class RealtimeSubtitleService : IDisposable
     public bool IsRunning => _runner is { IsCompleted: false };
     public event EventHandler<LiveCaptionUpdate>? CaptionUpdated;
     public event EventHandler<string>? StatusChanged;
+    public event EventHandler<string?>? SessionStopped;
 
     public IReadOnlyList<SubtitleCue> GetRecordedCues()
     {
@@ -105,12 +107,25 @@ public sealed class RealtimeSubtitleService : IDisposable
     {
         var sender = SendAudioLoopAsync(socket, audio, lifetime.Token);
         var receiver = ReceiveLoopAsync(socket, config, lifetime.Token);
-        try { await Task.WhenAny(sender, receiver, capture.Completion).ConfigureAwait(false); }
+        string? stopReason = null;
+        try
+        {
+            var finished = await Task.WhenAny(sender, receiver, capture.Completion).ConfigureAwait(false);
+            if (!lifetime.IsCancellationRequested)
+            {
+                stopReason = ReferenceEquals(finished, capture.Completion)
+                    ? "实时字幕音频采集已中断。"
+                    : "实时字幕连接已断开。";
+            }
+        }
         finally
         {
+            var unexpected = !lifetime.IsCancellationRequested;
             await lifetime.CancelAsync().ConfigureAwait(false);
             try { await Task.WhenAll(sender, receiver).ConfigureAwait(false); }
             finally { capture.Dispose(); }
+            if (unexpected)
+                SessionStopped?.Invoke(this, stopReason);
         }
     }
 
@@ -305,8 +320,12 @@ public sealed class RealtimeSubtitleService : IDisposable
     private async Task TranslateCompletedCueAsync(int cueIndex, long startMs, long endMs, string final,
         AiSubtitleConfig config, long version, CancellationToken token)
     {
+        var entered = false;
         try
         {
+            await _translateGate.WaitAsync(token).ConfigureAwait(false);
+            entered = true;
+            if (token.IsCancellationRequested) return;
             var translated = await _bailian.TranslateSingleLineAsync(final, config, token).ConfigureAwait(false);
             if (token.IsCancellationRequested || string.IsNullOrWhiteSpace(translated)) return;
             lock (_recordSync)
@@ -328,6 +347,10 @@ public sealed class RealtimeSubtitleService : IDisposable
         catch (Exception ex)
         {
             Diagnostics.Log($"Realtime caption translation skipped: {ex.GetType().Name}");
+        }
+        finally
+        {
+            if (entered) _translateGate.Release();
         }
     }
 
@@ -357,6 +380,21 @@ public sealed class RealtimeSubtitleService : IDisposable
 
     public void Dispose()
     {
-        try { StopAsync().GetAwaiter().GetResult(); } catch { }
+        var cts = Interlocked.Exchange(ref _cts, null);
+        try { cts?.Cancel(); } catch (ObjectDisposedException) { }
+        var capture = Interlocked.Exchange(ref _capture, null);
+        var socket = Interlocked.Exchange(ref _socket, null);
+        var runner = Interlocked.Exchange(ref _runner, null);
+        // Never block the UI thread synchronously for seconds during window teardown.
+        _ = Task.Run(async () =>
+        {
+            try { capture?.Dispose(); } catch { }
+            if (runner is not null)
+            {
+                try { await runner.WaitAsync(TimeSpan.FromSeconds(1)).ConfigureAwait(false); } catch { }
+            }
+            try { socket?.Dispose(); } catch { }
+            try { cts?.Dispose(); } catch { }
+        });
     }
 }

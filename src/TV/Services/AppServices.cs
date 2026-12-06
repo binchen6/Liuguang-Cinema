@@ -77,7 +77,7 @@ public sealed class AppServices : IDisposable
         _bilibiliAccount = new Lazy<BilibiliAccountService>(() => new BilibiliAccountService(Database, _dns.Value));
         _danmaku = new Lazy<DanmakuService>(() => new DanmakuService(_http.Value));
         _danDanPlay = new Lazy<DanDanPlayService>(() => new DanDanPlayService(_http.Value, Database));
-        _aggregateDanmaku = new Lazy<AggregateDanmakuService>(() => new AggregateDanmakuService(_http.Value));
+        _aggregateDanmaku = new Lazy<AggregateDanmakuService>(() => new AggregateDanmakuService(_http.Value, Database));
         _bailianSubtitle = new Lazy<BailianSubtitleService>(() => new BailianSubtitleService(Database, _dns.Value));
         _realtimeSubtitle = new Lazy<RealtimeSubtitleService>(() => new RealtimeSubtitleService(_bailianSubtitle.Value));
         _player = new Lazy<PlayerService>(() => new PlayerService());
@@ -124,8 +124,16 @@ public sealed class AppServices : IDisposable
         _cleanup = new Lazy<CleanupService>(() => new CleanupService(Database)
         {
             ReadVideoMemoryCache = ReadLiveVideoMemoryCache,
-            ClearVideoMemoryCache = ClearLiveVideoMemoryCache
+            ClearVideoMemoryCache = ClearLiveVideoMemoryCache,
+            ClearDanmakuMemoryCache = ClearLiveDanmakuMemoryCache
         });
+    }
+
+    private void ClearLiveDanmakuMemoryCache()
+    {
+        if (_danDanPlay.IsValueCreated) _danDanPlay.Value.ClearCache();
+        if (_onlineMedia.IsValueCreated) _onlineMedia.Value.ClearCache();
+        if (_aggregateDanmaku.IsValueCreated) _aggregateDanmaku.Value.ResetHealth();
     }
 
     private (long Bytes, int Items, IReadOnlyList<(string Name, string Detail, long Bytes)> Entries) ReadLiveVideoMemoryCache()

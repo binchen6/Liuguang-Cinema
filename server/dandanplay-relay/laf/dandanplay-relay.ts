@@ -30,9 +30,9 @@ function allowRate(key: string, max: number, windowMs: number): boolean {
 export default async function (ctx: FunctionContext) {
   const req = ctx.request;
   const res = ctx.response;
-  const appId = process.env.DANDANPLAY_APP_ID || "";
-  const secret = process.env.DANDANPLAY_APP_SECRET || "";
-  const backup = process.env.DANDANPLAY_BACKUP_SECRET || "";
+  const appId = (process.env.DANDANPLAY_APP_ID || "").trim();
+  const secret = (process.env.DANDANPLAY_APP_SECRET || "").trim();
+  const backup = (process.env.DANDANPLAY_BACKUP_SECRET || process.env.DANDANPLAY_APP_SECRET2 || "").trim();
 
   const rawPath = String(req.path || "/").replace(/^\/dandanplay(?=\/|$)/, "") || "/";
   if (req.method === "GET" && rawPath === "/health") {
@@ -42,7 +42,7 @@ export default async function (ctx: FunctionContext) {
     return res.status(503).json({ success: false, errorMessage: "默认弹幕服务暂不可用。" });
   }
 
-  const clientIp = String(req.headers["x-real-ip"] || req.headers["x-forwarded-for"] || req.ip || "unknown").split(",")[0].trim();
+  const clientIp = String(req.ip || req.headers["x-real-ip"] || "unknown").split(",")[0].trim();
   if (!allowRate("c:" + clientIp, 60, 60_000) || !allowRate("svc", 600, 60_000)) {
     return res.status(429).json({ success: false, errorMessage: "弹幕请求过于频繁，请稍后重试。" });
   }
@@ -139,8 +139,16 @@ export default async function (ctx: FunctionContext) {
     if (!upstream.ok) {
       return res.status(upstream.status === 429 ? 429 : 502).json({ success: false, errorMessage: "弹弹play 服务暂不可用。" });
     }
+    const contentType = upstream.headers.get("Content-Type") || "";
+    const declaredLength = Number(upstream.headers.get("Content-Length"));
+    if (!/^application\/json(?:\s*;|$)/i.test(contentType) || declaredLength > 12 * 1024 * 1024) {
+      return res.status(502).json({ success: false, errorMessage: "弹弹play 返回了无法读取的响应。" });
+    }
     const text = await upstream.text();
-    res.setHeader("Content-Type", "application/json");
+    if (Buffer.byteLength(text, "utf8") > 12 * 1024 * 1024) {
+      return res.status(502).json({ success: false, errorMessage: "弹弹play 返回了无法读取的响应。" });
+    }
+    res.setHeader("Content-Type", "application/json; charset=utf-8");
     res.setHeader("Cache-Control", "no-store");
     res.setHeader("X-Content-Type-Options", "nosniff");
     return res.status(200).send(text);

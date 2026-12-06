@@ -217,3 +217,148 @@ test("Node.js standalone server adapter serves /health and signed API routes cle
   assert.equal(search.body.animes[0].animeId, 9);
   assert.equal(search.headers["cache-control"], "no-store");
 });
+
+test("trims whitespace-padded secrets and fails over on upstream 401 as well as 403", async () => {
+  const seenSecrets = [];
+  globalThis.fetch = async (url, options) => {
+    const ts = options.headers["X-Timestamp"];
+    assert.match(ts, /^\d{10,}$/);
+    assert.equal(options.headers["X-AppId"], "fixture-app");
+    const expectedPrimary = createHash("sha256").update("fixture-app" + ts + url.pathname + "fixture-primary").digest("base64");
+    const expectedBackup = createHash("sha256").update("fixture-app" + ts + url.pathname + "fixture-backup").digest("base64");
+    if (options.headers["X-Signature"] === expectedPrimary) {
+      seenSecrets.push("primary");
+      return new Response(null, { status: 401 });
+    }
+    assert.equal(options.headers["X-Signature"], expectedBackup);
+    seenSecrets.push("backup");
+    return Response.json({ success: true, animes: [{ animeId: 1, animeTitle: "Trimmed" }] });
+  };
+  const paddedEnv = {
+    ...credentials,
+    DANDANPLAY_APP_ID: "  fixture-app\r\n",
+    DANDANPLAY_APP_SECRET: "\tfixture-primary \n",
+    DANDANPLAY_BACKUP_SECRET: " fixture-backup ",
+  };
+  const res = await worker.fetch(request("/api/v2/search/episodes?anime=Trimmed"), paddedEnv);
+  assert.equal(res.status, 200);
+  assert.deepEqual(seenSecrets, ["primary", "backup"]);
+});
+
+test("returns 502 with X-Relay-Outcome upstream-403 when both primary and backup fail", async () => {
+  let calls = 0;
+  globalThis.fetch = async () => {
+    calls++;
+    return new Response(null, { status: 403 });
+  };
+  const res = await worker.fetch(request("/api/v2/search/episodes?anime=Denied"), credentials);
+  assert.equal(res.status, 502);
+  assert.equal(res.headers.get("X-Relay-Outcome"), "upstream-403");
+  assert.equal(calls, 2);
+});
+
+test("ignores spoofed forwarding headers on Cloudflare, EdgeOne, ESA, and Node adapters", async () => {
+  globalThis.fetch = async () => Response.json({ success: true, animes: [] });
+
+  // Cloudflare Worker: missing CF-Connecting-IP must be rejected even if X-Forwarded-For is spoofed.
+  const cfSpoof = new Request("https://relay.example/api/v2/search/episodes?anime=test", {
+    headers: { "X-Forwarded-For": "1.2.3.4", "X-Real-IP": "1.2.3.4" },
+  });
+  assert.equal((await worker.fetch(cfSpoof, credentials)).status, 503);
+
+  // EdgeOne: rotating X-Forwarded-For must NOT bypass EO-Connecting-IP rate limit.
+  const eoEnv = { ...bareCredentials, CLIENT_RATE_LIMIT: "1" };
+  const eo1 = new Request("https://edgeone.example/api/v2/search/episodes?anime=a", {
+    headers: { "EO-Connecting-IP": "198.51.100.40", "X-Forwarded-For": "10.0.0.1" },
+  });
+  const eo2 = new Request("https://edgeone.example/api/v2/search/episodes?anime=a", {
+    headers: { "EO-Connecting-IP": "198.51.100.40", "X-Forwarded-For": "10.0.0.2" },
+  });
+  assert.equal((await edgeOneRequest({ request: eo1, env: eoEnv })).status, 200);
+  assert.equal((await edgeOneRequest({ request: eo2, env: eoEnv })).status, 429);
+
+  // ESA: rotating X-Forwarded-For must NOT bypass Ali-CDN-Real-IP rate limit.
+  resetMemoryRateLimits();
+  const esa1 = new Request("https://esa.example/api/v2/search/episodes?anime=a", {
+    headers: { "Ali-CDN-Real-IP": "203.0.113.55", "X-Forwarded-For": "10.0.0.3" },
+  });
+  const esa2 = new Request("https://esa.example/api/v2/search/episodes?anime=a", {
+    headers: { "Ali-CDN-Real-IP": "203.0.113.55", "X-Forwarded-For": "10.0.0.4" },
+  });
+  assert.equal((await esaWorker.fetch(esa1, eoEnv)).status, 200);
+  assert.equal((await esaWorker.fetch(esa2, eoEnv)).status, 429);
+
+  // Node without TRUST_PROXY: rotating X-Forwarded-For must NOT bypass socket.remoteAddress.
+  resetMemoryRateLimits();
+  async function invokeNode(xff) {
+    let status = 0;
+    const req = { method: "GET", url: "/api/v2/search/episodes?anime=a", headers: { host: "relay.local", "x-forwarded-for": xff }, socket: { remoteAddress: "198.51.100.99" } };
+    const res = { headersSent: false, writeHead(c) { status = c; this.headersSent = true; }, write() {}, end() {}, destroy() {} };
+    await handleNodeRequest(req, res, eoEnv);
+    return status;
+  }
+  assert.equal(await invokeNode("10.0.0.5"), 200);
+  assert.equal(await invokeNode("10.0.0.6"), 429);
+});
+
+test("aborts upstream streams exceeding 12 MB even without Content-Length", async () => {
+  const chunk = new Uint8Array(1024 * 1024);
+  chunk.fill(0x20);
+  let sent = 0;
+  const stream = new ReadableStream({
+    pull(controller) {
+      if (sent >= 13) { controller.close(); return; }
+      sent++;
+      controller.enqueue(chunk);
+    },
+  });
+  globalThis.fetch = async () => new Response(stream, {
+    status: 200,
+    headers: { "Content-Type": "application/json" },
+  });
+  const res = await worker.fetch(request("/api/v2/comment/100?withRelated=true&chConvert=1"), credentials);
+  assert.equal(res.status, 200);
+  await assert.rejects(() => res.arrayBuffer(), /size limit/i);
+});
+
+test("reports timeout and upstream-unreachable outcomes cleanly", async () => {
+  globalThis.fetch = async () => {
+    const err = new Error("timed out");
+    err.name = "TimeoutError";
+    throw err;
+  };
+  const timedOut = await worker.fetch(request("/api/v2/search/episodes?anime=slow"), credentials);
+  assert.equal(timedOut.status, 502);
+  assert.equal(timedOut.headers.get("X-Relay-Outcome"), "timeout");
+
+  globalThis.fetch = async () => { throw new TypeError("fetch failed"); };
+  const unreachable = await worker.fetch(request("/api/v2/search/episodes?anime=down"), credentials);
+  assert.equal(unreachable.status, 502);
+  assert.equal(unreachable.headers.get("X-Relay-Outcome"), "upstream-unreachable");
+});
+
+test("Node adapter destroys response instead of appending error JSON when stream fails mid-body", async () => {
+  let step = 0;
+  const stream = new ReadableStream({
+    pull(controller) {
+      if (step++ === 0) controller.enqueue(new TextEncoder().encode('{"animes":['));
+      else controller.error(new Error("mid-stream break"));
+    },
+  });
+  globalThis.fetch = async () => new Response(stream, { status: 200, headers: { "Content-Type": "application/json" } });
+  let destroyed = false;
+  let ended = false;
+  const written = [];
+  const req = { method: "GET", url: "/api/v2/search/episodes?anime=stream", headers: { host: "relay.local" }, socket: { remoteAddress: "198.51.100.77" } };
+  const res = {
+    headersSent: false,
+    writeHead() { this.headersSent = true; },
+    write(c) { written.push(Buffer.from(c).toString("utf8")); },
+    end(c) { ended = true; if (c) written.push(Buffer.from(c).toString("utf8")); },
+    destroy() { destroyed = true; },
+  };
+  await handleNodeRequest(req, res, bareCredentials);
+  assert.equal(destroyed, true);
+  assert.equal(ended, false);
+  assert.equal(written.join(""), '{"animes":[');
+});

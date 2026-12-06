@@ -125,14 +125,31 @@ public sealed class AudioExtractionService
 
             try
             {
+                var lastProgressAt = Environment.TickCount64;
+                var lastPosition = -1f;
+                long lastFileBytes = -1;
+                const long StallTimeoutMs = 30_000;
+
                 while (!tcs.Task.IsCompleted)
                 {
                     await Task.WhenAny(tcs.Task, Task.Delay(350, token)).ConfigureAwait(false);
                     var pos = player.Position;
+                    long currentBytes = File.Exists(outputPath) ? new FileInfo(outputPath).Length : 0;
                     if (pos is > 0f and <= 1f)
                         progress?.Report(new AiSubtitleProgress($"正在提取音轨 ({pos * 100:0}%)…", pos * 100));
-                    if (File.Exists(outputPath) && new FileInfo(outputPath).Length > MaxUploadAudioBytes)
+                    if (currentBytes > MaxUploadAudioBytes)
                         throw new InvalidOperationException("提取的音频文件超过 95 MB 临时上传上限，建议使用实时字幕模式。");
+
+                    if (pos > lastPosition + 0.0005f || currentBytes > lastFileBytes)
+                    {
+                        lastPosition = pos;
+                        lastFileBytes = currentBytes;
+                        lastProgressAt = Environment.TickCount64;
+                    }
+                    else if (Environment.TickCount64 - lastProgressAt >= StallTimeoutMs)
+                    {
+                        throw new TimeoutException("音轨提取超过 30 秒无进展，已自动中止。");
+                    }
                 }
                 await tcs.Task.ConfigureAwait(false);
             }

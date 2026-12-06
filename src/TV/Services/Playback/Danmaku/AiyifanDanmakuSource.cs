@@ -10,18 +10,21 @@ namespace TV.Services.Playback;
 // MD5 为爱壹帆接口的协议签名要求（vv 校验），非安全用途，豁免弱哈希告警。
 #pragma warning disable CA5351
 
-/// <summary>爱壹帆（yfsp.tv）聚合弹幕源：标题搜索 → 分集 → 弹幕，签名口径与 dango-manifests/aiyifan 一致。</summary>
+/// <summary>爱壹帆（iyf.tv）聚合弹幕源：标题搜索 → 分集 → 弹幕，使用新主站 iyf.tv 签名与内嵌剧集列表。</summary>
 internal sealed class AiyifanDanmakuSource(SourceHttpClient http) : IAggregateDanmakuSource, IDisposable
 {
     public string Id => "aiyifan";
     public string DisplayName => "爱壹帆";
 
-    private const string DesktopUa = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0 Safari/537.36";
-    private const string HomePage = "https://www.yfsp.tv/";
+    private const string DesktopUa = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36";
+    private const string HomePage = "https://www.iyf.tv/";
+    private const string ApiHost = "https://m10.iyf.tv";
     private static readonly TimeSpan ConfigLifetime = TimeSpan.FromMinutes(10);
     private readonly SemaphoreSlim _configGate = new(1, 1);
     private (string PublicKey, string PrivateKey)? _config;
     private DateTimeOffset _configExpiresAt = DateTimeOffset.MinValue;
+
+    private sealed record AiyifanSeries(string Id, string Title, string? Year, List<AggregateEpisode> EmbeddedEpisodes);
 
     public void Dispose() => _configGate.Dispose();
 
@@ -33,13 +36,13 @@ internal sealed class AiyifanDanmakuSource(SourceHttpClient http) : IAggregateDa
         if (identity.BaseTitle.Length >= 2 && !identity.BaseTitle.Equals(wanted, StringComparison.OrdinalIgnoreCase))
             queries.Add(identity.BaseTitle);
 
-        AggregateSeries? series = null;
+        AiyifanSeries? series = null;
         var bestScore = 0d;
         foreach (var query in queries)
         {
             foreach (var candidate in await SearchAsync(query, token).ConfigureAwait(false))
             {
-                var score = AggregateDanmakuMatching.ScoreSeries(identity, candidate.Title, out _);
+                var score = AggregateDanmakuMatching.ScoreSeries(identity, candidate.Title, out _, candidate.Year);
                 if (score > bestScore)
                 {
                     bestScore = score;
@@ -48,10 +51,12 @@ internal sealed class AiyifanDanmakuSource(SourceHttpClient http) : IAggregateDa
             }
             if (bestScore >= AggregateDanmakuMatching.StrongMatchScore) break;
         }
-        if (series is null || bestScore < AggregateDanmakuMatching.MinTitleRelevanceScore)
+        if (series is null || bestScore < AggregateDanmakuMatching.MinAcceptedScore)
             throw new DanmakuNotMatchedException("没有标题相符的节目。");
 
-        var episodes = await LoadEpisodesAsync(series.Id, token).ConfigureAwait(false);
+        var episodes = series.EmbeddedEpisodes.Count > 0
+            ? series.EmbeddedEpisodes
+            : await LoadEpisodesAsync(series.Id, token).ConfigureAwait(false);
         var episode = AggregateDanmakuMatching.SelectEpisode(episodes, identity, episodeName, episodeIndex)
             ?? throw new DanmakuNotMatchedException("节目下没有可用的分集。");
         var comments = await LoadCommentsAsync(episode.Id, token).ConfigureAwait(false);
@@ -84,13 +89,15 @@ internal sealed class AiyifanDanmakuSource(SourceHttpClient http) : IAggregateDa
     private async Task<string> GetStringAsync(string url, CancellationToken token) =>
         Encoding.UTF8.GetString((await http.GetBytesAsync(url, new Dictionary<string, string>
         {
-            ["User-Agent"] = DesktopUa
-        }, cancellationToken: token).ConfigureAwait(false)).Content);
+            ["User-Agent"] = DesktopUa,
+            ["Referer"] = HomePage,
+            ["Origin"] = "https://www.iyf.tv"
+        }, cancellationToken: token, requestTimeout: TimeSpan.FromSeconds(8)).ConfigureAwait(false)).Content);
 
     private static string BuildQuery(IEnumerable<(string Key, string Value)> pairs) => string.Join('&',
         pairs.Select(pair => Uri.EscapeDataString(pair.Key) + "=" + Uri.EscapeDataString(pair.Value)));
 
-    private async Task<List<AggregateSeries>> SearchAsync(string query, CancellationToken token)
+    private async Task<List<AiyifanSeries>> SearchAsync(string query, CancellationToken token)
     {
         var (publicKey, privateKey) = await GetConfigAsync(token).ConfigureAwait(false);
         var canon = $"tags={query}&orderby=4&page=1&size=10&desc=1&isserial=-1";
@@ -101,16 +108,63 @@ internal sealed class AiyifanDanmakuSource(SourceHttpClient http) : IAggregateDa
         ]);
         var payload = await GetStringAsync("https://rankv21.tripdata.app/v3/list/briefsearch?" + queryText, token).ConfigureAwait(false);
         using var document = JsonDocument.Parse(payload);
-        var result = new List<AggregateSeries>();
-        foreach (var item in ReadArray(document.RootElement, "data", "info", "result"))
+        var result = new List<AiyifanSeries>();
+        foreach (var item in ReadSearchItems(document.RootElement))
         {
             var id = Text(item, "contxt");
+            if (id.Length == 0) id = Text(item, "key");
             var title = PlaybackParsing.StripHtml(Text(item, "title"));
             if (id.Length == 0 || title.Length == 0) continue;
             var year = Text(item, "postTime");
-            result.Add(new AggregateSeries(id, title, null, year.Length >= 4 ? year[..4] : null));
+            var embedded = ReadEmbeddedPlayList(item);
+            result.Add(new AiyifanSeries(id, title, year.Length >= 4 ? year[..4] : null, embedded));
         }
         return result;
+    }
+
+    private static JsonElement[] ReadSearchItems(JsonElement root)
+    {
+        if (!root.TryGetProperty("data", out var data) || data.ValueKind != JsonValueKind.Object ||
+            !data.TryGetProperty("info", out var info))
+            return [];
+        if (info.ValueKind == JsonValueKind.Array)
+        {
+            var items = new List<JsonElement>();
+            foreach (var entry in info.EnumerateArray())
+            {
+                if (entry.ValueKind == JsonValueKind.Object &&
+                    entry.TryGetProperty("result", out var res) && res.ValueKind == JsonValueKind.Array)
+                    items.AddRange(res.EnumerateArray());
+            }
+            return [.. items];
+        }
+        if (info.ValueKind == JsonValueKind.Object &&
+            info.TryGetProperty("result", out var legacyRes) && legacyRes.ValueKind == JsonValueKind.Array)
+            return [.. legacyRes.EnumerateArray()];
+        return [];
+    }
+
+    private static List<AggregateEpisode> ReadEmbeddedPlayList(JsonElement item)
+    {
+        var episodes = new List<AggregateEpisode>();
+        if (!item.TryGetProperty("languagesPlayList", out var lp) || lp.ValueKind != JsonValueKind.Object ||
+            !lp.TryGetProperty("playList", out var playList))
+            return episodes;
+        if (playList.ValueKind == JsonValueKind.Array)
+        {
+            var index = 0;
+            foreach (var entry in playList.EnumerateArray())
+            {
+                index++;
+                if (entry.ValueKind != JsonValueKind.Object) continue;
+                var epKey = Text(entry, "key");
+                if (epKey.Length == 0) continue;
+                var name = Text(entry, "name");
+                var num = int.TryParse(name, out var parsed) ? parsed : MediaMatching.EpisodeNumber(name);
+                episodes.Add(new AggregateEpisode(epKey, name.Length > 0 ? name : $"第{num ?? index}集", num));
+            }
+        }
+        return episodes;
     }
 
     private async Task<List<AggregateEpisode>> LoadEpisodesAsync(string vid, CancellationToken token)
@@ -122,25 +176,43 @@ internal sealed class AiyifanDanmakuSource(SourceHttpClient http) : IAggregateDa
             ("cinema", "1"), ("vid", vid), ("lsk", "1"), ("taxis", "0"), ("cid", "0,1,4,152"),
             ("vv", Signature(publicKey, canon, privateKey)), ("pub", publicKey)
         ]);
-        var payload = await GetStringAsync("https://m10.yfsp.tv/v3/video/languagesplaylist?" + queryText, token).ConfigureAwait(false);
+        var payload = await GetStringAsync(ApiHost + "/v3/video/languagesplaylist?" + queryText, token).ConfigureAwait(false);
         using var document = JsonDocument.Parse(payload);
         var episodes = new List<AggregateEpisode>();
-        var playList = document.RootElement;
-        foreach (var segment in (string[])["data", "info", "playList"])
+        if (!document.RootElement.TryGetProperty("data", out var data) || data.ValueKind != JsonValueKind.Object ||
+            !data.TryGetProperty("info", out var info))
+            return episodes;
+        var infoObj = info.ValueKind == JsonValueKind.Array && info.GetArrayLength() > 0 ? info[0] : info;
+        if (infoObj.ValueKind != JsonValueKind.Object || !infoObj.TryGetProperty("playList", out var playList))
+            return episodes;
+
+        if (playList.ValueKind == JsonValueKind.Array)
         {
-            if (playList.ValueKind != JsonValueKind.Object || !playList.TryGetProperty(segment, out playList)) return episodes;
+            var index = 0;
+            foreach (var entry in playList.EnumerateArray())
+            {
+                index++;
+                if (entry.ValueKind != JsonValueKind.Object) continue;
+                var epKey = Text(entry, "key");
+                if (epKey.Length == 0) continue;
+                var name = Text(entry, "name");
+                var num = int.TryParse(name, out var parsed) ? parsed : MediaMatching.EpisodeNumber(name);
+                episodes.Add(new AggregateEpisode(epKey, name.Length > 0 ? name : $"第{num ?? index}集", num));
+            }
+            return episodes;
         }
+
         if (playList.ValueKind != JsonValueKind.Object) return episodes;
-        var index = 0;
+        var idx = 0;
         foreach (var property in playList.EnumerateObject())
         {
-            index++;
+            idx++;
             var entry = property.Value;
             if (entry.ValueKind != JsonValueKind.Object) continue;
             var name = Text(entry, "name");
             var number = int.TryParse(Text(entry, "id"), out var parsed) ? parsed : (int?)null;
             episodes.Add(new AggregateEpisode(property.Name,
-                name.Length > 0 ? name : $"第{number ?? index}集", number));
+                name.Length > 0 ? name : $"第{number ?? idx}集", number));
         }
         return episodes;
     }
@@ -155,7 +227,7 @@ internal sealed class AiyifanDanmakuSource(SourceHttpClient http) : IAggregateDa
             ("region", "GL."), ("device", "0"), ("isMasterSupport", "1"),
             ("vv", Signature(publicKey, playCanon, privateKey)), ("pub", publicKey)
         ]);
-        var playPayload = await GetStringAsync("https://m10.yfsp.tv/v3/video/play?" + playQuery, token).ConfigureAwait(false);
+        var playPayload = await GetStringAsync(ApiHost + "/v3/video/play?" + playQuery, token).ConfigureAwait(false);
         using var playDocument = JsonDocument.Parse(playPayload);
         var uniqueKey = string.Empty;
         if (playDocument.RootElement.TryGetProperty("data", out var playData) &&
@@ -170,7 +242,7 @@ internal sealed class AiyifanDanmakuSource(SourceHttpClient http) : IAggregateDa
             ("cinema", "1"), ("page", "1"), ("size", "30000"), ("uniqueKey", uniqueKey),
             ("vv", Signature(publicKey, barCanon, privateKey)), ("pub", publicKey)
         ]);
-        var barPayload = await GetStringAsync("https://m10.yfsp.tv/api/video/getBarrage?" + barQuery, token).ConfigureAwait(false);
+        var barPayload = await GetStringAsync(ApiHost + "/api/video/getBarrage?" + barQuery, token).ConfigureAwait(false);
         using var barDocument = JsonDocument.Parse(barPayload);
         var comments = new List<DanmakuEntry>();
         foreach (var item in ReadArray(barDocument.RootElement, "data", "info"))
@@ -182,12 +254,10 @@ internal sealed class AiyifanDanmakuSource(SourceHttpClient http) : IAggregateDa
             var position = int.TryParse(Text(item, "position"), System.Globalization.NumberStyles.Integer,
                 System.Globalization.CultureInfo.InvariantCulture, out var pos) ? pos : 0;
             if (!AggregateDanmakuMatching.TryParseColor(Text(item, "color"), out var rgb)) rgb = 0xFFFFFF;
-            comments.Add(new DanmakuEntry(seconds, text, rgb,
-                AggregateDanmakuMatching.ModeOf(position == 1 ? 5 : 1)));
-            if (comments.Count >= 30_000) break;
+            var mode = position switch { 1 => DanmakuMode.Top, 2 => DanmakuMode.Bottom, _ => DanmakuMode.Scroll };
+            comments.Add(new DanmakuEntry(seconds, text, rgb, mode));
         }
-        comments.Sort(static (a, b) => a.Seconds.CompareTo(b.Seconds));
-        return [.. comments];
+        return DanmakuService.NormalizeAndDownsample(comments);
     }
 
     private static JsonElement[] ReadArray(JsonElement root, params string[] path)

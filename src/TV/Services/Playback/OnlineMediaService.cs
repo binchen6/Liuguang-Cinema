@@ -13,11 +13,16 @@ public sealed class OnlineMediaService(SourceHttpClient http, BilibiliVodProvide
 {
     private readonly ConcurrentDictionary<string, (OnlineMediaMatch Match, DateTimeOffset Expires)> _matches = new(StringComparer.OrdinalIgnoreCase);
 
-    public async Task<OnlineMediaMatch> MatchAsync(string title, string episode, int index, string? year = null, string? typeName = null, CancellationToken token = default)
+    public void ClearCache() => _matches.Clear();
+
+    public Task<OnlineMediaMatch> MatchAsync(string title, string episode, int index, string? year = null, string? typeName = null, CancellationToken token = default) =>
+        MatchAsync(title, episode, index, year, typeName, bypassCache: false, token);
+
+    public async Task<OnlineMediaMatch> MatchAsync(string title, string episode, int index, string? year, string? typeName, bool bypassCache, CancellationToken token = default)
     {
         var identity = MediaMatching.Parse(title, episode, index, year, typeName);
         var key = identity.CanonicalKey + (identity.EpisodeNumber.HasValue || identity.IsMovie ? string.Empty : $"|idx{index}");
-        if (_matches.TryGetValue(key, out var cached) && cached.Expires > DateTimeOffset.UtcNow) return cached.Match;
+        if (!bypassCache && _matches.TryGetValue(key, out var cached) && cached.Expires > DateTimeOffset.UtcNow) return cached.Match;
         var match = await bilibili.MatchAsync(title, episode, index, token, year, typeName).ConfigureAwait(false);
         if (_matches.Count >= 64)
         {

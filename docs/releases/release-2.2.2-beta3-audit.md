@@ -4,7 +4,7 @@
 - **起手未提交改动核查**：工作区起手包含 5 个已修改文件（`BaiduCloudProvider.cs` 修复登录态分享 `share_uk` 与空根目录 `"/"` 规范化、`VodClientRouter.cs` + `VodCardViewModel.cs` + `VodViewModel.cs` 复用同源新鲜列表卡片补齐残缺详情字段、`scripts/release-regressions.cs` 对应回归用例）及未跟踪提示词 `docs/assets/提示词-2.2.2-beta3.md`；已保留现有改动，并发现 `BaiduCloudProvider.cs` 新增回归存在空 `Cookie` 头缺陷（已入账 `D6-00`）。
 - **目标版本**：`2.2.2-beta.3`
 - **隔离数据目录**：所有运行与测试统一使用 `artifacts/tmp/beta3-*` 作为 `TV_DATA_ROOT`，不污染正式用户数据。
-- **当前阶段**：W1 审计、W2 播放稳定性、W3 悬浮缩略图、W6 片头片尾全路径修复与交互重构已完成，进入 W7 弹幕/中继/源站治理与 AI/外挂字幕修复阶段。
+- **当前阶段**：W1 审计、W2 播放稳定性、W3 悬浮缩略图、W6 片头片尾、W7 弹幕/中继/源站扩充与 AI/外挂字幕修复已完成（6 弹幕源实测全通），进入 W8 详情页自动片源整合与缓存提速阶段。
 
 ---
 
@@ -82,13 +82,13 @@
 | D4-05 | D4 | `MagnetPlayback.cs:74-96,154-208,339-347`, `MagnetMetadataWorker.cs:21` | 无 DHT 网络下磁力播放；边播边下/投送 | `OpenAsync` 丢弃所有 `magnet.AnnounceUrls` tracker；`SaveSelectedFileAsync` 持 `_streamGate` 达 45s 饿死 35s 读超时；硬编码 `TV.exe` | P1 | 保留并注入已解析 tracker；下载分片 128KB/15s 让出 `_streamGate`；用 `Environment.ProcessPath` 并同步释放 | `release-regressions.cs` 513 项通过 | **已修复并验证** |
 | D4-06 | D4 | `IsoMediaReader.cs:95,267-273,453-503` | 分片 >4GB 蓝光 ISO 或 AVDP 在 `lastSector-256` | 漏检 `lastSector-256` 且跳过 UDF Tag 258 (`extType==3`) 续链致截断 | P2 | 补 `lastSector-256`、支持有界 Tag 258 续链并按 `infoLength` 裁剪末段 | `release-regressions.cs` 513 项通过 | **已修复并验证** |
 | D4-07 | D4 | `MusicMetadataService.cs:278`, `MusicPlayerSurface.xaml.cs:25-35,602-636`, `MainWindow.xaml.cs:560-571`, `LocalMediaService.cs:374` | 封面超时、音乐暂停/切歌、本地播放启动竞态 | `TryAsync` 漏捕 `TimeoutException` 丢弃已载歌词；`StopCapture` UI 线程阻塞 1.5s；`SolarFieldVisuals` 漏释 Composition 对象；`OpenLocal` 未等 `NavigateAsync`；本地目录 `.Take(500)` 先于媒体过滤 | P2 | 补 `TimeoutException`、后台释放采集器、全量释放 Composition 对象、`OpenLocal` 串行等待导航、先过滤媒体再截断 | `release-regressions.cs` 新增 | 待修复 |
-| D5-01 | D5/W7 | `BilibiliVodProvider.Online.cs:63-65,93-95`, `BilibiliVodProvider.cs:555-556` | 2024+ 新番/视频匹配 B 站弹幕或字幕 | 用 `TryGetInt32` 读取已超 `Int32.MaxValue` 的 `aid`/`cid`，全部静默归 0 丢弃 | P0 | 改用 `TryGetInt64`（兼容数字字符串）读取 `aid`/`cid` | `release-regressions.cs` 新增 + 实测 | 待修复 |
-| D5-02 | D5/W7 | `BilibiliVodProvider.Online.cs:32-79` | 未登录状态下 B 站智能匹配弹幕 | 未做 WBI 签名与 `buvid3` 初始化易触发 `-412/-352`，且未捕获 `SiteVerificationRequiredException` 中断回退 | P1 | 自动缓存 WBI 密钥与 `buvid3` 签名请求，捕获验证异常平滑交棒下一源 | `release-regressions.cs` + 实测 | 待修复 |
-| D5-03 | D5/W7 | `TV.csproj:27,39`, `src/TV/Secrets.Local.props`, `server/dandanplay-relay/*` | 本地构建/打包版本使用默认弹弹Play 弹幕；中继限流与容错 | 本地构建未设 `DANDANPLAY_RELAY_URL` 致 `HasDefaultService=false`；备中继 CF Worker 502 `upstream-403`；中继 IP 抽取可伪造绕过限流、未 trim 密钥、`node-server` 流错污染响应体、`laf`/`esa` 漂移 | P1 | `TV.csproj` 默认回退至已验公网中继 URL（零凭据架构不变，环境变量仍可覆盖）；加固 `relay-core.mjs` 及全适配器并补齐 `worker.test.mjs`；记录 CF Worker 403 外部修复步骤 | `worker.test.mjs` + `release-regressions -VerifyDefaultService` | 待修复 |
-| D5-04 | D5/W7 | `AiyifanDanmakuSource.cs:20,93-191`, `RenrenDanmakuSource.cs:19-158`, `AggregateDanmakuService.cs:53-65` | 聚合弹幕源拉取与瞬时网络错 | 爱壹帆 `yfsp.tv` SSL 失效（新主站 `iyf.tv` 可用）；聚合源瞬时网络错转抛 `DanmakuNotMatchedException` 毒化 15 分钟负缓存；未做源健康标记与失败隔离 | P1 | 修复爱壹帆域名/端点并逐源实测、接入更多可用优质源（含开关与健康隔离）、区分瞬时错与未命中 | `release-regressions.cs` + 实测 | 待修复 |
-| D5-05 | D5/W7 | `DanmakuService.cs:9-16,119-141,190,234,259-267`, `DanDanPlayService.cs:42-43,591-644`, `PlayerPage.xaml.cs:2018,2396` | 自动匹配慢/误配跨季、强制重匹配无效、特殊弹幕乱码 | 串行瀑布无总时限；罚分后无最低分门槛（接受负分跨季误配）；繁简未折叠且丢 `Year`/时长；2h 内存缓存绕过 `forceMatch` 与清理；mode 7/8/9 当滚动弹幕直接滚 JSON；30K 排序前截断 | P1 | 有界并发/对冲匹配 + 罚分后置信度门限 + 繁简归一化/年份/时长信号 + `forceRefresh` 穿透内存缓存；过滤 mode 8/9、支持 mode 6 逆向与安全降级 mode 7、按时间桶均匀采样 | `release-regressions.cs` + 真实样本对比 | 待修复 |
-| D5-06 | D5/W7 | `DanmakuOverlay.cs:113,127,240-331,376,402-499`, `DanmakuTimeline.cs:76-88` | 4K 弹幕渲染、弱网卡顿恢复、投送期间、1/4 屏区域 | `Canvas.Opacity=0.85` 强制 4K 离屏表面；时钟超前不 rebase 致恢复后追赶 46s；投送遮罩下仍 16ms 跑帧；底部弹幕无视 1/4 屏；字典满清空引发 Measure 尖峰 | P2 | 透明度下沉到画刷、对称超前/滞后 rebase、投送时暂停弹幕层、LRU 缓存替代全清空 | `release-regressions.cs` + 渲染指标 | 待修复 |
-| D5-07 | D5 | `RealtimeSubtitleService.cs:103-115,217,289,360`, `ProcessAudioLoopbackCapture.cs:182,231-254`, `PlayerViewModel.cs:758-863,1590-1669`, `SubtitleFileCodec.cs:28,326`, `AudioExtractionService.cs:102,128` | AI 实时字幕服务端断联/退出；外挂字幕调速/切轨/切集 | 实时字幕断联不通知 UI 且 `Dispose()` 同步阻塞；翻译并发无界；外挂调速切轨后仍劫持、叠加重复 LibVLC 轨、`RetimeCues` 破坏重叠/ASS、跨集竞态；音频提取无停滞超时且丢认证头 | P1 | 补 `SessionStopped` 事件与非阻塞 `Dispose`、有界翻译并发、切轨清外挂状态、调速代次保护与保留重叠/ASS、提取加停滞超时与代理鉴权 | `release-regressions.cs` 新增 | 待修复 |
+| D5-01 | D5/W7 | `BilibiliVodProvider.Online.cs:63-65,93-95`, `BilibiliVodProvider.cs:555-556` | 2024+ 新番/视频匹配 B 站弹幕或字幕 | 用 `TryGetInt32` 读取已超 `Int32.MaxValue` 的 `aid`/`cid`，全部静默归 0 丢弃 | P0 | 改用 `TryGetInt64`（兼容数字字符串）读取 `aid`/`cid` | `release-regressions.cs` 新增 + B 站实测（`凡人修仙传` 3600 条） | **已修复并在线验证** |
+| D5-02 | D5/W7 | `BilibiliVodProvider.Online.cs:32-79` | 未登录状态下 B 站智能匹配弹幕 | 未做 WBI 签名与 `buvid3` 初始化易触发 `-412/-352`，且未捕获 `SiteVerificationRequiredException` 中断回退 | P1 | 自动缓存 WBI 密钥与 `buvid3` 签名请求，并发检索 `media_ft`/`media_bangumi`，捕获验证异常平滑交棒下一源 | `release-regressions.cs` + B 站未登录实测通过 | **已修复并在线验证** |
+| D5-03 | D5/W7 | `TV.csproj:27,39`, `src/TV/Secrets.Local.props`, `server/dandanplay-relay/*` | 本地构建/打包版本使用默认弹弹Play 弹幕；中继限流与容错 | 本地构建未设 `DANDANPLAY_RELAY_URL` 致 `HasDefaultService=false`；备中继 CF Worker 502 `upstream-403`；中继 IP 抽取可伪造绕过限流、未 trim 密钥、`node-server` 流错污染响应体、`laf`/`esa` 漂移 | P1 | `TV.csproj` 默认回退至已验公网中继 `https://danmaku.cryoconite.cn`（零凭据架构不变，环境变量仍可覆盖），移除未跟踪死文件 `Secrets.Local.props`；加固 `relay-core.mjs` 及全适配器（平台可信 IP 隔离/密钥 trim/12MB 截断/`node-server` 流错 `destroy`）并扩充 `worker.test.mjs` 至 16 例；记录 CF Worker 403 外部修复步骤 | `worker.test.mjs` 16/16 + `run-release-regressions -VerifyDefaultService` 545/545 | **已修复并在线验证**（备节点 CF Worker 需在 CF 后台核验密钥/WAF） |
+| D5-04 | D5/W7 | `AiyifanDanmakuSource.cs:20,93-191`, `RenrenDanmakuSource.cs:19-158`, `AggregateDanmakuService.cs:53-65` | 聚合弹幕源拉取与瞬时网络错 | 爱壹帆 `yfsp.tv` SSL 失效且 `data.info` 改为数组；聚合源瞬时网络错转抛 `DanmakuNotMatchedException` 毒化 15 分钟负缓存；未做源健康标记与失败隔离 | P1 | 修复爱壹帆切至 `www.iyf.tv`/`m10.iyf.tv` + 内嵌剧集直取；新增并实测接入**腾讯视频**与**爱奇艺**两大公开弹幕源（共 4 聚合源 + B 站 + 弹弹play 共 6 源）；增加单源开关持久化、3 次故障 3 分钟冷却隔离、并发保序编排；瞬时错改抛 `DanmakuSourceUnavailableException` 绝不毒化负缓存 | `release-regressions.cs` + 6 弹幕源端到端在线实测全通 | **已修复并在线验证** |
+| D5-05 | D5/W7 | `DanmakuService.cs:9-16,119-141,190,234,259-267`, `DanDanPlayService.cs:42-43,591-644`, `PlayerPage.xaml.cs:2018,2396` | 自动匹配慢/误配跨季、强制重匹配无效、特殊弹幕乱码 | 串行瀑布无总时限；罚分后无最低分门槛（接受负分跨季误配）；繁简未折叠且丢 `Year`/时长；2h 内存缓存绕过 `forceMatch` 与清理；mode 7/8/9 当滚动弹幕直接滚 JSON；30K 排序前截断 | P1 | 800ms 对冲并发匹配（总预算 18s 严格保优先级）+ 罚分后置信度门限 + 繁简归一化与年份奖惩 + `forceMatch`/清理穿透内存缓存；支持 mode 6 逆向、安全降级 mode 7、过滤 mode 8/9、全时间轴均匀采样 | `release-regressions.cs` 545/545 + 繁简/6 源在线实测 | **已修复并在线验证** |
+| D5-06 | D5/W7 | `DanmakuOverlay.cs:113,127,240-331,376,402-499`, `DanmakuTimeline.cs:76-88` | 4K 弹幕渲染、弱网卡顿恢复、投送期间、1/4 屏区域 | `Canvas.Opacity=0.85` 强制 4K 离屏表面；时钟超前不 rebase 致恢复后追赶 46s；投送遮罩下仍 16ms 跑帧；底部弹幕无视 1/4 屏；字典满清空引发 Measure 尖峰 | P2 | 透明度下沉至文字/描边画刷 alpha（消除离屏表面）、支持 mode 6 逆向渲染、对称超前/滞后 rebase、投送挂起调度、底部弹幕服从显示区域、半数淘汰 LRU 替代全清空 | `release-regressions.cs` 545/545（待 4K 实机复测） | **已修复并验证** |
+| D5-07 | D5 | `RealtimeSubtitleService.cs:103-115,217,289,360`, `ProcessAudioLoopbackCapture.cs:182,231-254`, `PlayerViewModel.cs:758-863,1590-1669`, `SubtitleFileCodec.cs:28,326`, `AudioExtractionService.cs:102,128` | AI 实时字幕服务端断联/退出；外挂字幕调速/切轨/切集 | 实时字幕断联不通知 UI 且 `Dispose()` 同步阻塞；翻译并发无界；外挂调速切轨后仍劫持、跨集竞态、`RetimeCues` 破坏重叠；音频提取无停滞超时；COM 激活超时泄漏原生内存 | P1 | 补 `SessionStopped` 事件、2 路翻译信号量与非阻塞 `Dispose`；COM 激活缓冲由所有权交接安全释放；切轨清空外挂状态与 `_loadGeneration` 防跨集竞态；`RetimeCues` 保留重叠与 16MB 读取上限；提取加 30s 停滞看门狗 | `release-regressions.cs` 545/545 | **已修复并验证** |
 | D6-00 | D6 | `BaiduCloudProvider.cs:195,259-264` | 个人百度网盘播放返回外域下载链接 | `Headers("")` 仍插入 `"Cookie": ""` 键，致外域播放头含空 `Cookie` 键（基线回归直接失败） | P1 | 仅在 `!string.IsNullOrEmpty(credential)` 时写入 `Cookie` 头 | 基线既有回归复现并转绿（513/513） | **已修复并验证** |
 | D6-01 | D6 | `MediaServerService.cs:54,293,318-333,559,655,676,725,772,894,1059` | WebDAV 恶意 XML、Emby 历史记录/重定向、NAS `..` 路径、重启后续播 | `XDocument.Parse` 无 DTD 禁止（XXE）；`api_key` 明文入 SQLite；跨源重定向泄 `X-Emby-Token`；Emby 电影与 WebDAV 写临时 `127.0.0.1` 端口重启失效；NAS `rootSubpath` 未防 `..` 穿越 | P1 | 禁 DTD 流式限额解析；持久化去 `api_key`；禁自动重定向并同源校验；统一 `mediaserver://` 持久 URI；校验 `GetFullPath` 边界 | `release-regressions.cs` 新增 | 待修复 |
 | D6-02 | D6 | `AliCloudProvider.cs:119-132,567,718-753`, `BaiduCloudProvider.cs:102,131-156,312`, `QuarkCloudProvider.cs:620-648` | 并发 401 刷新、多分享超 512、夸克轮换 `__puus` | Ali 并发 401 递增 `_accountEpoch` 在落盘前抛错永久丢失一次性 `refresh_token` 且同步阻塞 UI；Baidu 超 512 清空活跃分享；Quark 持 `_jarLock` 25s 且返回旧 `requestCookie` 而非 `merged` | P1 | Ali 仅切账号时递增 epoch 并异步加锁；Baidu LRU 淘汰；Quark 仅锁内存 cookie 读写并返回 `merged` | `release-regressions.cs` 新增 | 待修复 |
@@ -126,6 +126,12 @@
   - 播放器全链路：`src/TV/ViewModels/PlayerViewModel.cs` 在 `LoadCoreAsync` 入口立即清空 `_timingKey`、在 `ReadStartingPositionAsync` 前先加载片头片尾配置（含投屏入站路径）、对已完播或片尾已触发过的剧集手动重进时归零起播、本地文件夹多集共享节目级 timing key、`ApplyEpisodeTiming` 严格等待 `canSeek && duration > 0` 再消耗标记并统一经 `SeekTransport` 跳转同步远端锁定窗口与 UI 进度。
   - 设置弹窗分层重构：`src/TV/Views/PlayerPage.xaml.cs` 重构 `OnTimingSettingsClick` Flyout 为分层开关组（总开关 → 跳过片头/保留片头前彩蛋、跳过片尾/保留片尾彩蛋，任一开关关闭立即折叠全部子输入），将片尾时间与百分比合并为单输入框并从持久化配置回填，失焦自动纠错、清空恢复 `00:00`、非法输入红字报错并保留原文，且锚定实际点击的 `SkipButton` / `PlaybackOptionsButton`。
   - 回归覆盖：`scripts/release-regressions.cs` 新增 8 项 W6 回归（总计 **528 项全部通过**，0 警告 0 错误）。
+- **W7 弹幕体系、签名中继加固与 AI/外挂字幕治理**（含 `D5-01..D5-07`）：
+  - 默认中继与零凭据加固：`src/TV/TV.csproj` 为未设 `DANDANPLAY_RELAY_URL` 的本地/发版构建提供健康默认中继回退 `https://danmaku.cryoconite.cn`（零客户端密钥，环境变量仍可覆盖），删除未跟踪死文件 `src/TV/Secrets.Local.props`；`server/dandanplay-relay/*` 全适配器升级平台可信 IP 隔离防伪造绕过限流、env 密钥 `.trim()`、12MB 流截断与 `node-server.mjs` 流错安全 `destroy()`，`worker.test.mjs` 扩充至 **16/16 通过**。
+  - 六大弹幕源修复与扩充：`BilibiliVodProvider.cs`/`.Online.cs` 根治 P0 64 位 `aid`/`cid` 溢出、补全 WBI + `buvid3` 自动缓存签名与人机验证捕获；`AiyifanDanmakuSource.cs` 切至 `www.iyf.tv`/`m10.iyf.tv` 并支持数组响应与内嵌剧集直取；新增实测可用的 **`TencentDanmakuSource.cs`（腾讯视频）** 与 **`IqiyiDanmakuSource.cs`（爱奇艺）**；`AggregateDanmakuService.cs` 升级为 4 源并发保序、单源开关持久化（`SettingsPage.xaml`/`SettingsViewModel.cs`）、3 次故障 3 分钟冷却隔离、瞬时错误绝不毒化负缓存。
+  - 智能匹配提速提准、特殊弹幕与渲染性能：`MediaMatching.cs` 新增繁简折叠；`DanDanPlayService.cs` 与 `AggregateDanmakuMatching` 强制罚分后置信度门限与年份奖惩；`DanmakuService.cs` 升级 800ms 对冲并发匹配（18s 总预算严格保优先级）、支持 mode 6 逆向、安全提取 mode 7 文本、过滤 mode 8/9 代码弹幕、全时间轴均匀采样；`DanmakuTimeline.cs` 对称超前/滞后 rebase；`DanmakuOverlay.cs` 画刷 alpha 消除 4K 离屏表面、支持逆向弹幕、投送挂起、底部弹幕服从显示区域与半数淘汰 LRU；`CleanupService.cs`/`AppServices.cs`/`PlayerPage.xaml.cs` 打通 `forceMatch` 与缓存清理穿透内存缓存。
+  - AI 与外挂字幕：`RealtimeSubtitleService.cs` 新增 `SessionStopped` 事件、2 路翻译限流与非阻塞 `Dispose`；`ProcessAudioLoopbackCapture.cs` 安全移交 COM 原生缓冲释放；`SubtitleFileCodec.cs` 保留多说话人重叠字幕与 16MB 保护；`AudioExtractionService.cs` 新增 30s 停滞看门狗；`PlayerViewModel.cs` 切轨清空外挂状态并加 `_loadGeneration` 防跨集竞态。
+  - 回归覆盖：`scripts/release-regressions.cs` 新增 17 项 W7/D5 回归（总计 **545 项含 `-VerifyDefaultService` 全部通过**，0 警告 0 错误）。
 
 ---
 
@@ -160,9 +166,17 @@
 
 ### 5.2 改动后验证（严格分级）
 
-- **构建通过**：W6 后 `Release x64` 通过（0 警告、0 错误，33.62s）。
-- **离线回归通过**：W6 后 `scripts/run-release-regressions.ps1` **528/528 通过**（含 W2 12 项 + W3 7 项 + W6 8 项新增回归）。
-- **接口解析通过**：待 W4/W7/W8 完成后汇总全量接口实测。
+- **构建通过**：W7 后 `Release x64` 通过（0 警告、0 错误，35.33s）。
+- **离线回归 + 默认弹幕线上验证通过**：W7 后 `scripts/run-release-regressions.ps1 -VerifyDefaultService` **545/545 通过**，`node --test server/dandanplay-relay/worker.test.mjs` **16/16 通过**。
+- **接口解析通过（W7 六大弹幕源端到端实时拉取验证）**：
+  - **弹弹play 默认中继**（`https://danmaku.cryoconite.cn`）：`你的名字` → **5,993 条弹幕**（改动前本地构建 `HasDefaultService=false` 0 条）。
+  - **哔哩哔哩（WBI + `buvid3` + `Int64`）**：`凡人修仙传` → **3,600 条弹幕**（验证超 `Int32.MaxValue` 的 64 位 `aid=117728945965738`/`cid=44174216400` 可正常解析拉取，改动前全部静默归 0）。
+  - **腾讯视频（新增）**：`庆余年 第二季` 第 1 集 → **30,000 条**（全时长均匀采样）；`葬送的芙莉莲` 第 1 集 → **7,263 条**。
+  - **爱奇艺（新增）**：`狂飙` 第 1 集 → **13,649 条**（zlib XML 解压）。
+  - **爱壹帆（已修）**：`庆余年 第二季` 第 1 集 → **3,216 条**（改动前 `yfsp.tv` SSL 失败 0 条）。
+  - **人人视频**：`黑袍纠察队 第五季` 第 1 集 → **2,217 条**。
+  - **繁体折叠聚合实测**：`慶餘年 第二季` 第 1 集 → 经并发聚合自动命中腾讯视频 **30,000 条**。
+  - **外部运维说明**：备中继 `https://liuguang-danmaku.804758625.workers.dev` 返回 502（`X-Relay-Outcome: upstream-403`），属 Cloudflare Workers 出口 IP 被上游拒收或 CF 后台密钥配置过期，需在 Cloudflare Dashboard 核验 `DANDANPLAY_APP_ID`/`DANDANPLAY_APP_SECRET`/`DANDANPLAY_BACKUP_SECRET` 或切换至 EdgeOne/ESA/Laf 国内节点（客户端已默认使用健康主节点 `danmaku.cryoconite.cn`）。
 - **短样本解码通过**：待 W4/W11 汇总。
 - **长时连续播放·拖动·音画同步与播放态缩略图在线实测通过（W2+W3 四协议公网实测，`MainPlaybackActive=true`）**：
 

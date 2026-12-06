@@ -149,17 +149,35 @@ function commentDelivery(response, target) {
   } catch { return null; }
 }
 
-function extractClientIp(request, fallbackIp, requireNativeBindings) {
-  const direct =
-    request.headers.get("CF-Connecting-IP") ||
-    request.headers.get("EO-Connecting-IP") ||
-    request.headers.get("Ali-CDN-Real-IP") ||
-    request.headers.get("Ali-Real-Client-IP") ||
-    request.headers.get("X-Client-IP") ||
-    request.headers.get("True-Client-IP") ||
-    request.headers.get("X-Real-IP") ||
-    request.headers.get("X-Forwarded-For")?.split(",")[0];
-  const candidate = (direct ?? fallbackIp ?? "").trim();
+function trimEnv(value) {
+  return value !== undefined && value !== null ? String(value).trim() : "";
+}
+
+function parsePositiveLimit(value, fallback) {
+  const parsed = Number(value);
+  return Number.isFinite(parsed) && parsed >= 1 ? Math.floor(parsed) : fallback;
+}
+
+function extractClientIp(request, options) {
+  const requireNativeBindings = options.requireNativeBindings === true;
+  const trustedHeaders = Array.isArray(options.trustedIpHeaders)
+    ? options.trustedIpHeaders
+    : (requireNativeBindings
+      ? ["CF-Connecting-IP"]
+      : ["CF-Connecting-IP", "EO-Connecting-IP", "Ali-CDN-Real-IP", "Ali-Real-Client-IP", "X-Client-IP", "True-Client-IP", "X-Real-IP", "X-Forwarded-For"]);
+
+  let direct = "";
+  for (const headerName of trustedHeaders) {
+    const raw = request.headers.get(headerName);
+    if (!raw) continue;
+    const picked = headerName.toLowerCase() === "x-forwarded-for" ? raw.split(",")[0] : raw;
+    const trimmed = picked.trim();
+    if (trimmed.length > 0) {
+      direct = trimmed;
+      break;
+    }
+  }
+  const candidate = (direct || options.clientIp || "").trim();
   if (candidate.length > 0 && candidate.length <= 64) return candidate;
   return requireNativeBindings ? "" : "edge-anonymous";
 }
@@ -174,8 +192,8 @@ async function checkRateLimits(env, clientIp, requireNativeBindings) {
   if (requireNativeBindings) {
     throw new Error("Missing native rate limit bindings");
   }
-  const perClientMax = Number(env.CLIENT_RATE_LIMIT || 60);
-  const serviceMax = Number(env.SERVICE_RATE_LIMIT || 600);
+  const perClientMax = parsePositiveLimit(env.CLIENT_RATE_LIMIT, 60);
+  const serviceMax = parsePositiveLimit(env.SERVICE_RATE_LIMIT, 600);
   return memoryAllow("c:" + clientIp, perClientMax, 60_000) && memoryAllow("svc", serviceMax, 60_000);
 }
 
@@ -187,8 +205,8 @@ async function checkRateLimits(env, clientIp, requireNativeBindings) {
 export async function handleRelayRequest(request, env = {}, options = {}) {
   const requireNativeBindings = options.requireNativeBindings === true;
   const url = new URL(request.url);
-  const appId = env.DANDANPLAY_APP_ID;
-  const secret = env.DANDANPLAY_APP_SECRET;
+  const appId = trimEnv(env.DANDANPLAY_APP_ID);
+  const secret = trimEnv(env.DANDANPLAY_APP_SECRET);
   const bindingsReady = !requireNativeBindings || (Boolean(env.CLIENT_LIMIT) && Boolean(env.SERVICE_LIMIT));
 
   if (request.method === "GET" && url.pathname === "/health" && !url.search)
@@ -198,7 +216,7 @@ export async function handleRelayRequest(request, env = {}, options = {}) {
   const target = readRoute(request, url);
   if (!target) return reply(404, "该接口不可用或参数无效。");
 
-  const client = extractClientIp(request, options.clientIp, requireNativeBindings);
+  const client = extractClientIp(request, options);
   if (!client || !appId || !secret || !bindingsReady)
     return reply(503, "默认弹幕服务暂不可用。");
 
@@ -219,7 +237,7 @@ export async function handleRelayRequest(request, env = {}, options = {}) {
   try {
     const signal = createTimeoutSignal(target.pathname.startsWith("/api/v2/comment/") ? 22_000 : 12_000);
     let response = await signedRequest(request.method, target, body, appId, secret, signal);
-    const backup = env.DANDANPLAY_BACKUP_SECRET || env.DANDANPLAY_APP_SECRET2;
+    const backup = trimEnv(env.DANDANPLAY_BACKUP_SECRET) || trimEnv(env.DANDANPLAY_APP_SECRET2);
     if ((response.status === 401 || response.status === 403) && backup && backup !== secret) {
       await response.body?.cancel();
       response = await signedRequest(request.method, target, body, appId, backup, signal);
@@ -250,10 +268,13 @@ export async function handleRelayRequest(request, env = {}, options = {}) {
         "X-Relay-Outcome": "upstream-" + response.status,
       });
     }
+    const declaredLength = Number(response.headers.get("Content-Length"));
     if (!response.body || !/^application\/json(?:\s*;|$)/i.test(response.headers.get("Content-Type") ?? "") ||
-        Number(response.headers.get("Content-Length")) > maxResponseBytes) {
+        declaredLength > maxResponseBytes) {
       await response.body?.cancel();
-      return reply(502, "弹弹play 返回了无法读取的响应。");
+      return reply(502, "弹弹play 返回了无法读取的响应。", {
+        "X-Relay-Outcome": declaredLength > maxResponseBytes ? "upstream-too-large" : "upstream-invalid",
+      });
     }
     let size = 0;
     const bounded = response.body.pipeThrough(new TransformStream({

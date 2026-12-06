@@ -37,7 +37,11 @@ export async function handleNodeRequest(req, res, env = process.env) {
       headers,
       body: hasBody ? Buffer.concat(chunks) : undefined,
     });
-    const webRes = await handleRelayRequest(webReq, env, { clientIp: req.socket?.remoteAddress || "127.0.0.1" });
+    const trustProxy = String(env.TRUST_PROXY ?? "").trim() === "1";
+    const webRes = await handleRelayRequest(webReq, env, {
+      clientIp: req.socket?.remoteAddress || "127.0.0.1",
+      trustedIpHeaders: trustProxy ? ["X-Real-IP", "X-Forwarded-For"] : [],
+    });
     const outHeaders = {};
     webRes.headers.forEach((v, k) => { outHeaders[k] = v; });
     res.writeHead(webRes.status, outHeaders);
@@ -53,8 +57,12 @@ export async function handleNodeRequest(req, res, env = process.env) {
   } catch {
     if (!res.headersSent) {
       res.writeHead(502, { "Content-Type": "application/json", "Cache-Control": "no-store" });
+      res.end(JSON.stringify({ success: false, errorMessage: "弹弹play 服务暂不可用。" }));
+    } else if (typeof res.destroy === "function") {
+      res.destroy();
+    } else {
+      res.end();
     }
-    res.end(JSON.stringify({ success: false, errorMessage: "弹弹play 服务暂不可用。" }));
   }
 }
 

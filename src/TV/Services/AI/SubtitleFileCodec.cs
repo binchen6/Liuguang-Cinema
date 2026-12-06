@@ -23,8 +23,13 @@ public static partial class SubtitleFileCodec
         };
     }
 
+    private const long MaxSubtitleFileBytes = 16L * 1024 * 1024;
+
     internal static string ReadSubtitleText(string filePath)
     {
+        var info = new FileInfo(filePath);
+        if (info.Exists && info.Length > MaxSubtitleFileBytes)
+            throw new InvalidDataException("字幕文件体积超过 16 MB 安全上限。");
         var bytes = File.ReadAllBytes(filePath);
         if (bytes.Length >= 3 && bytes[0] == 0xEF && bytes[1] == 0xBB && bytes[2] == 0xBF)
             return Encoding.UTF8.GetString(bytes, 3, bytes.Length - 3);
@@ -224,10 +229,12 @@ public static partial class SubtitleFileCodec
             var end = TimeSpan.FromMilliseconds(cue.End.TotalMilliseconds / speed) + offset;
             if (end <= TimeSpan.Zero) continue;
             if (start < TimeSpan.Zero) start = TimeSpan.Zero;
-            if (end <= start) end = start + TimeSpan.FromMilliseconds(500);
+            if (end <= start) end = start + TimeSpan.FromMilliseconds(250);
             result.Add(cue with { Start = start, End = end });
         }
-        return NormalizeTimeline(result, videoDuration: null);
+        // Preserve intentional multi-speaker/bilingual overlaps instead of truncating overlapping cues.
+        result.Sort(static (a, b) => a.Start.CompareTo(b.Start));
+        return result;
     }
 
     private static List<SubtitleCue> SplitByWords(IReadOnlyList<SubtitleWord> words, int maxLen)

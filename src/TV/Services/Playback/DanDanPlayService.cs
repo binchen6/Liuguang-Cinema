@@ -198,7 +198,13 @@ public sealed partial class DanDanPlayService
         return Convert.ToBase64String(hash);
     }
 
-    public async Task<DanDanPlayEpisode> MatchAsync(
+    public void ClearCache()
+    {
+        _matchCache.Clear();
+        _commentCache.Clear();
+    }
+
+    public Task<DanDanPlayEpisode> MatchAsync(
         string title,
         string episode,
         int episodeIndex,
@@ -206,6 +212,18 @@ public sealed partial class DanDanPlayService
         int durationSeconds = 0,
         string? year = null,
         string? typeName = null,
+        CancellationToken token = default) =>
+        MatchAsync(title, episode, episodeIndex, localFilePath, durationSeconds, year, typeName, bypassCache: false, token);
+
+    public async Task<DanDanPlayEpisode> MatchAsync(
+        string title,
+        string episode,
+        int episodeIndex,
+        string? localFilePath,
+        int durationSeconds,
+        string? year,
+        string? typeName,
+        bool bypassCache,
         CancellationToken token = default)
     {
         var identity = MediaMatching.Parse(title, episode, episodeIndex, year, typeName);
@@ -213,7 +231,7 @@ public sealed partial class DanDanPlayService
             ? "file:" + localFilePath
             : identity.CanonicalKey + (identity.EpisodeNumber.HasValue || identity.IsMovie ? string.Empty : $"|idx{episodeIndex}");
 
-        if (_matchCache.TryGetValue(cacheKey, out var cached) && cached.Expires > DateTimeOffset.UtcNow)
+        if (!bypassCache && _matchCache.TryGetValue(cacheKey, out var cached) && cached.Expires > DateTimeOffset.UtcNow)
             return cached.Episode;
 
         DanDanPlayEpisode? fileCandidate = null;
@@ -390,13 +408,16 @@ public sealed partial class DanDanPlayService
         return groups;
     }
 
-    public async Task<DanmakuEntry[]> GetCommentsAsync(long episodeId, bool withRelated = true, int chConvert = 1, CancellationToken token = default)
+    public Task<DanmakuEntry[]> GetCommentsAsync(long episodeId, bool withRelated = true, int chConvert = 1, CancellationToken token = default) =>
+        GetCommentsAsync(episodeId, withRelated, chConvert, bypassCache: false, token);
+
+    public async Task<DanmakuEntry[]> GetCommentsAsync(long episodeId, bool withRelated, int chConvert, bool bypassCache, CancellationToken token = default)
     {
         ArgumentOutOfRangeException.ThrowIfNegativeOrZero(episodeId);
         token.ThrowIfCancellationRequested();
         var convert = Math.Clamp(chConvert, 0, 2);
         var cacheKey = (episodeId, withRelated, convert);
-        if (_commentCache.TryGetValue(cacheKey, out var cached) && cached.Expires > DateTimeOffset.UtcNow)
+        if (!bypassCache && _commentCache.TryGetValue(cacheKey, out var cached) && cached.Expires > DateTimeOffset.UtcNow)
             return cached.Comments;
 
         var path = $"/api/v2/comment/{episodeId.ToString(CultureInfo.InvariantCulture)}";
@@ -620,11 +641,17 @@ public sealed partial class DanDanPlayService
                 else score += 60;
             }
 
-            // Year hint bonus when title embeds release year
+            // Year hint bonus/penalty when candidate title embeds a release year
             if (identity.Year.HasValue)
             {
                 var yearText = identity.Year.Value.ToString(CultureInfo.InvariantCulture);
                 if (group.AnimeTitle.Contains(yearText, StringComparison.Ordinal)) score += 120;
+                else
+                {
+                    var candYear = MediaMatching.Parse(group.AnimeTitle).Year;
+                    if (candYear.HasValue && Math.Abs(candYear.Value - identity.Year.Value) >= 3)
+                        score -= 140;
+                }
             }
 
             var (pickedEp, epExact, epMatchBonus) = SelectEpisodeFromGroup(group.Episodes, identity, rawEpisode, episodeIndex);
@@ -636,6 +663,9 @@ public sealed partial class DanDanPlayService
                 var normalCount = group.Episodes.Count(e => !MediaMatching.IsSpecialEpisodeTitle(e.EpisodeTitle));
                 if (normalCount < targetEp.Value) score -= 260;
             }
+
+            // Enforce post-penalty confidence floor so wrong-season or heavily penalized candidates are rejected
+            if (score < MinTitleRelevanceScore) continue;
 
             if (best is null || score > best.Value.Confidence)
                 best = (pickedEp, score);
@@ -753,22 +783,23 @@ public sealed partial class DanDanPlayService
 
     internal static double ComputeTitleRelevance(MediaIdentity identity, string candidateTitle, out int? candidateSeason)
     {
-        var (candBase, parsedSeason) = MediaMatching.ExtractBaseAndSeason(MediaMatching.Title(candidateTitle));
+        var foldedCandidate = MediaMatching.FoldTraditionalChinese(candidateTitle);
+        var (candBase, parsedSeason) = MediaMatching.ExtractBaseAndSeason(MediaMatching.Title(foldedCandidate));
         candidateSeason = parsedSeason;
 
-        var normCandFull = SearchScoring.Normalize(candidateTitle);
+        var normCandFull = SearchScoring.Normalize(foldedCandidate);
         var normCandBase = SearchScoring.Normalize(candBase);
         if (normCandBase.Length == 0) normCandBase = normCandFull;
         if (normCandBase.Length == 0) return 0;
 
         var best = 0.0;
-        var normClean = SearchScoring.Normalize(identity.CleanTitle);
+        var normClean = SearchScoring.Normalize(MediaMatching.FoldTraditionalChinese(identity.CleanTitle));
         if (normClean.Length > 0 && normCandFull.Equals(normClean, StringComparison.OrdinalIgnoreCase))
             best = Math.Max(best, 1120);
 
         foreach (var alias in identity.Aliases)
         {
-            var normAlias = SearchScoring.Normalize(alias);
+            var normAlias = SearchScoring.Normalize(MediaMatching.FoldTraditionalChinese(alias));
             if (normAlias.Length == 0) continue;
 
             var s = ScoreNormalizedPair(normAlias, normCandBase);

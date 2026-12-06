@@ -59,6 +59,8 @@ export default {
         globalThis.SERVICE_RATE_LIMIT,
       ),
     };
-    return handleRelayRequest(request, runtimeEnv, {});
+    return handleRelayRequest(request, runtimeEnv, {
+      trustedIpHeaders: ["Ali-CDN-Real-IP", "Ali-Real-Client-IP"],
+    });
   },
 };

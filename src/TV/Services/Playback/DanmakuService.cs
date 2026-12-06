@@ -10,12 +10,15 @@ public enum DanmakuMode
 {
     Scroll = 1,
     Bottom = 4,
-    Top = 5
+    Top = 5,
+    Reverse = 6
 }
 
 public sealed record DanmakuEntry(double Seconds, string Text, uint Rgb, DanmakuMode Mode = DanmakuMode.Scroll);
 
 internal sealed class DanmakuNotMatchedException(string message) : Exception(message);
+
+internal sealed class DanmakuSourceUnavailableException(string message, Exception? inner = null) : Exception(message, inner);
 
 public sealed record DanmakuPreferences(
     bool Enabled = false,
@@ -116,35 +119,115 @@ public static class DanmakuSourceOrder
         return Array.FindIndex(Presets, preset => preset.Order == normalized);
     }
 
+    private static readonly TimeSpan HedgeDelay = TimeSpan.FromMilliseconds(800);
+    private static readonly TimeSpan TotalMatchBudget = TimeSpan.FromSeconds(18);
+
     internal static async Task<(IReadOnlyList<DanmakuEntry>? Comments, string Message)> MatchAsync(
         IReadOnlyList<string> order,
         Func<string, CancellationToken, Task<(IReadOnlyList<DanmakuEntry> Comments, string Summary)>> fetch,
         CancellationToken token)
     {
-        var failures = new List<string>();
-        foreach (var category in order)
+        var (comments, message, _) = await MatchDetailedAsync(order, fetch, token).ConfigureAwait(false);
+        return (comments, message);
+    }
+
+    internal static async Task<(IReadOnlyList<DanmakuEntry>? Comments, string Message, bool HadTransientFailure)> MatchDetailedAsync(
+        IReadOnlyList<string> order,
+        Func<string, CancellationToken, Task<(IReadOnlyList<DanmakuEntry> Comments, string Summary)>> fetch,
+        CancellationToken token)
+    {
+        if (order.Count == 0) return (null, "未配置可用的弹幕来源。", false);
+
+        using var budgetCts = CancellationTokenSource.CreateLinkedTokenSource(token);
+        budgetCts.CancelAfter(TotalMatchBudget);
+        var groupToken = budgetCts.Token;
+
+        var tasks = new Task<(IReadOnlyList<DanmakuEntry>? Comments, string Summary, string Failure, bool Transient)?>[order.Count];
+
+        Task<(IReadOnlyList<DanmakuEntry>? Comments, string Summary, string Failure, bool Transient)?> StartSource(int index)
+        {
+            if (tasks[index] is { } existing) return existing;
+            var category = order[index];
+            var label = LabelOf(category);
+            tasks[index] = RunOneAsync(category, label, fetch, groupToken, token);
+            return tasks[index]!;
+        }
+
+        var failures = new List<string>(order.Count);
+        var hadTransient = false;
+
+        for (var i = 0; i < order.Count; i++)
         {
             token.ThrowIfCancellationRequested();
-            var label = LabelOf(category);
-            try
+            var currentTask = StartSource(i);
+
+            // If this source is still pending after the hedge delay, speculatively warm the next source in parallel
+            // while still preserving strict priority preference for source i if it returns comments.
+            if (i + 1 < order.Count && !currentTask.IsCompleted)
             {
-                var (comments, summary) = await fetch(category, token);
-                token.ThrowIfCancellationRequested();
-                if (comments.Count > 0) return (comments, $"已智能匹配（{label}）：{summary}");
-                failures.Add($"{label}：没有可显示的弹幕");
+                try
+                {
+                    var hedgeTimer = Task.Delay(HedgeDelay, groupToken);
+                    var firstDone = await Task.WhenAny(currentTask, hedgeTimer).ConfigureAwait(false);
+                    if (!ReferenceEquals(firstDone, currentTask) && !groupToken.IsCancellationRequested)
+                        _ = StartSource(i + 1);
+                }
+                catch (OperationCanceledException) when (token.IsCancellationRequested) { throw; }
+                catch (OperationCanceledException) { }
             }
-            catch (OperationCanceledException) when (token.IsCancellationRequested) { throw; }
-            catch (Exception ex) { failures.Add($"{label}：{ex.Message}"); }
+
+            var outcome = await currentTask.ConfigureAwait(false);
+            token.ThrowIfCancellationRequested();
+            if (outcome is { Comments.Count: > 0 } hit)
+            {
+                await budgetCts.CancelAsync().ConfigureAwait(false);
+                return (hit.Comments, $"已智能匹配（{LabelOf(order[i])}）：{hit.Summary}", false);
+            }
+            if (outcome is { } miss)
+            {
+                if (miss.Transient) hadTransient = true;
+                if (!string.IsNullOrEmpty(miss.Failure)) failures.Add(miss.Failure);
+            }
         }
+
         token.ThrowIfCancellationRequested();
-        return (null, "智能匹配未找到可用弹幕。 " + string.Join("；", failures));
+        return (null, "智能匹配未找到可用弹幕。 " + string.Join("；", failures), hadTransient);
+    }
+
+    private static async Task<(IReadOnlyList<DanmakuEntry>? Comments, string Summary, string Failure, bool Transient)?> RunOneAsync(
+        string category,
+        string label,
+        Func<string, CancellationToken, Task<(IReadOnlyList<DanmakuEntry> Comments, string Summary)>> fetch,
+        CancellationToken groupToken,
+        CancellationToken callerToken)
+    {
+        try
+        {
+            var (comments, summary) = await fetch(category, groupToken).ConfigureAwait(false);
+            if (comments.Count > 0) return (comments, summary, string.Empty, false);
+            return (null, string.Empty, $"{label}：没有可显示的弹幕", false);
+        }
+        catch (OperationCanceledException) when (callerToken.IsCancellationRequested) { throw; }
+        catch (OperationCanceledException)
+        {
+            return (null, string.Empty, $"{label}：响应超时", true);
+        }
+        catch (DanmakuNotMatchedException ex)
+        {
+            return (null, string.Empty, $"{label}：{ex.Message}", false);
+        }
+        catch (Exception ex)
+        {
+            return (null, string.Empty, $"{label}：{ex.Message}", true);
+        }
     }
 }
 
 public sealed class DanmakuService(SourceHttpClient http)
 {
     private const int MaxContentBytes = 8 * 1024 * 1024;
-    private const int MaxCommentCount = 30_000;
+    internal const int MaxCommentCount = 30_000;
+    private const int MaxRawParsedCount = 120_000;
     private const int MaxCommentLength = 100;
 
     public async Task<IReadOnlyList<DanmakuEntry>> LoadAsync(Uri uri, CancellationToken token)
@@ -187,7 +270,7 @@ public sealed class DanmakuService(SourceHttpClient http)
         {
             using var input = new StringReader(content);
             using var xml = XmlReader.Create(input, new XmlReaderSettings { DtdProcessing = DtdProcessing.Prohibit, CheckCharacters = false, MaxCharactersInDocument = MaxContentBytes });
-            while (!xml.EOF && comments.Count < MaxCommentCount)
+            while (!xml.EOF && comments.Count < MaxRawParsedCount)
             {
                 token.ThrowIfCancellationRequested();
                 if (xml.NodeType == XmlNodeType.Element && xml.LocalName == "d")
@@ -206,7 +289,7 @@ public sealed class DanmakuService(SourceHttpClient http)
             if (root.ValueKind == JsonValueKind.Object)
                 root = root.TryGetProperty("comments", out var items) || root.TryGetProperty("data", out items) ? items : default;
             if (root.ValueKind != JsonValueKind.Array) throw new InvalidDataException("无法识别弹幕格式。");
-            foreach (var item in root.EnumerateArray().Take(MaxCommentCount))
+            foreach (var item in root.EnumerateArray().Take(MaxRawParsedCount))
             {
                 token.ThrowIfCancellationRequested();
                 if (item.ValueKind == JsonValueKind.Object)
@@ -231,8 +314,22 @@ public sealed class DanmakuService(SourceHttpClient http)
                     Add(comments, item[0].ToString(), item[4].ToString(), item[2].ToString(), item[1].ToString());
             }
         }
+        return NormalizeAndDownsample(comments);
+    }
+
+    internal static DanmakuEntry[] NormalizeAndDownsample(List<DanmakuEntry> comments, int limit = MaxCommentCount)
+    {
+        if (comments.Count == 0) return [];
         comments.Sort(static (a, b) => a.Seconds.CompareTo(b.Seconds));
-        return comments.ToArray();
+        if (comments.Count <= limit) return [.. comments];
+
+        // Evenly stride across the sorted timeline so high-density shows keep coverage through the finale
+        // instead of dropping the entire second half of an episode.
+        var sampled = new DanmakuEntry[limit];
+        var step = (double)(comments.Count - 1) / (limit - 1);
+        for (var i = 0; i < limit; i++)
+            sampled[i] = comments[(int)Math.Round(i * step)];
+        return sampled;
     }
 
     private static string Read(JsonElement item, string key) =>
@@ -242,12 +339,15 @@ public sealed class DanmakuService(SourceHttpClient http)
     {
         if (!double.TryParse(time, NumberStyles.Float, CultureInfo.InvariantCulture, out var seconds) ||
             !double.IsFinite(seconds) || seconds < 0 || seconds > 24 * 60 * 60 || string.IsNullOrWhiteSpace(text)) return;
-        var clean = text.Replace('\r', ' ').Replace('\n', ' ').Trim();
+
+        if (!TryResolveModeAndText(mode, text, out var parsedMode, out var resolvedText))
+            return;
+
+        var clean = resolvedText.Replace('\r', ' ').Replace('\n', ' ').Trim();
         if (clean.Length == 0) return;
         var rgb = color?.StartsWith('#') == true
             ? (uint.TryParse(color.AsSpan(1), NumberStyles.HexNumber, CultureInfo.InvariantCulture, out var hex) ? hex : 0xFFFFFF)
             : (uint.TryParse(color, NumberStyles.Integer, CultureInfo.InvariantCulture, out var dec) ? dec : 0xFFFFFF);
-        var parsedMode = ParseMode(mode);
         if (clean.Length > MaxCommentLength)
         {
             var length = char.IsSurrogatePair(clean, MaxCommentLength - 1) ? MaxCommentLength - 1 : MaxCommentLength;
@@ -256,13 +356,99 @@ public sealed class DanmakuService(SourceHttpClient http)
         target.Add(new DanmakuEntry(seconds, clean, rgb & 0xFFFFFF, parsedMode));
     }
 
-    private static DanmakuMode ParseMode(string? mode)
+    private static bool TryResolveModeAndText(string? mode, string rawText, out DanmakuMode parsedMode, out string resolvedText)
     {
-        if (string.IsNullOrWhiteSpace(mode)) return DanmakuMode.Scroll;
+        parsedMode = DanmakuMode.Scroll;
+        resolvedText = rawText;
+
+        if (string.IsNullOrWhiteSpace(mode))
+            return !LooksLikeRawSpecialScript(rawText);
+
         if (int.TryParse(mode, NumberStyles.Integer, CultureInfo.InvariantCulture, out var num))
-            return num switch { 4 => DanmakuMode.Bottom, 5 => DanmakuMode.Top, _ => DanmakuMode.Scroll };
-        if (mode.Equals("top", StringComparison.OrdinalIgnoreCase)) return DanmakuMode.Top;
-        if (mode.Equals("bottom", StringComparison.OrdinalIgnoreCase)) return DanmakuMode.Bottom;
-        return DanmakuMode.Scroll;
+        {
+            switch (num)
+            {
+                case 4:
+                    parsedMode = DanmakuMode.Bottom;
+                    return true;
+                case 5:
+                    parsedMode = DanmakuMode.Top;
+                    return true;
+                case 6:
+                    parsedMode = DanmakuMode.Reverse;
+                    return true;
+                case 7:
+                    // Mode 7 (Bilibili advanced positioned danmaku) stores a JSON array whose index 4 is text.
+                    // Safely extract plain human-readable text and degrade to top-pinned display; drop vector/code payloads.
+                    if (TryExtractMode7Text(rawText, out var extracted))
+                    {
+                        parsedMode = DanmakuMode.Top;
+                        resolvedText = extracted;
+                        return true;
+                    }
+                    return false;
+                case 8:
+                case 9:
+                    // Mode 8 (code danmaku) and mode 9 (BAS script) are executable payloads, never scroll raw source.
+                    return false;
+                default:
+                    parsedMode = DanmakuMode.Scroll;
+                    return !LooksLikeRawSpecialScript(rawText);
+            }
+        }
+
+        if (mode.Equals("top", StringComparison.OrdinalIgnoreCase)) { parsedMode = DanmakuMode.Top; return true; }
+        if (mode.Equals("bottom", StringComparison.OrdinalIgnoreCase)) { parsedMode = DanmakuMode.Bottom; return true; }
+        if (mode.Equals("reverse", StringComparison.OrdinalIgnoreCase)) { parsedMode = DanmakuMode.Reverse; return true; }
+        if (mode.Equals("code", StringComparison.OrdinalIgnoreCase) || mode.Equals("bas", StringComparison.OrdinalIgnoreCase))
+            return false;
+        return !LooksLikeRawSpecialScript(rawText);
+    }
+
+    private static bool TryExtractMode7Text(string rawText, out string extracted)
+    {
+        extracted = string.Empty;
+        var trimmed = rawText.Trim();
+        if (trimmed.Length < 2) return false;
+        if (trimmed[0] == '[')
+        {
+            try
+            {
+                using var doc = JsonDocument.Parse(trimmed);
+                if (doc.RootElement.ValueKind == JsonValueKind.Array && doc.RootElement.GetArrayLength() >= 5 &&
+                    doc.RootElement[4].ValueKind == JsonValueKind.String)
+                {
+                    var candidate = doc.RootElement[4].GetString()?.Trim() ?? string.Empty;
+                    if (candidate.Length > 0 && !LooksLikeRawSpecialScript(candidate))
+                    {
+                        extracted = candidate;
+                        return true;
+                    }
+                }
+            }
+            catch (JsonException) { }
+            return false;
+        }
+        if (!LooksLikeRawSpecialScript(trimmed))
+        {
+            extracted = trimmed;
+            return true;
+        }
+        return false;
+    }
+
+    private static bool LooksLikeRawSpecialScript(string text)
+    {
+        var trimmed = text.TrimStart();
+        if (trimmed.StartsWith("def ", StringComparison.Ordinal) ||
+            trimmed.StartsWith("set ", StringComparison.Ordinal) ||
+            trimmed.StartsWith("let ", StringComparison.Ordinal) ||
+            trimmed.StartsWith("function(", StringComparison.Ordinal) ||
+            trimmed.StartsWith("$.", StringComparison.Ordinal))
+            return true;
+        if (trimmed.StartsWith('[') && trimmed.EndsWith(']') &&
+            trimmed.Contains("\",\"", StringComparison.Ordinal) && trimmed.Length > 24)
+            return true;
+        return false;
     }
 }

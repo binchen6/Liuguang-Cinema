@@ -158,6 +158,12 @@ public sealed partial class SettingsViewModel : ObservableObject, IDisposable
     [ObservableProperty] private bool _allowExternalExecutables;
     [ObservableProperty] private int _danmakuOrderIndex;
     private bool _settingDanmakuOrder;
+    [ObservableProperty] private bool _danmakuSourceTencent = true;
+    [ObservableProperty] private bool _danmakuSourceIqiyi = true;
+    [ObservableProperty] private bool _danmakuSourceAiyifan = true;
+    [ObservableProperty] private bool _danmakuSourceRenren = true;
+    [ObservableProperty] private string _danmakuAggregateSummary = string.Empty;
+    private bool _settingAggregateSources;
     internal string? SelectedDanmakuOrder => _hasLoaded && DanmakuOrderIndex >= 0 && DanmakuOrderIndex < DanmakuSourceOrder.Presets.Length
         ? DanmakuSourceOrder.Presets[DanmakuOrderIndex].Order : null;
     [ObservableProperty] private string _sourceSummary = string.Empty;
@@ -363,6 +369,30 @@ public sealed partial class SettingsViewModel : ObservableObject, IDisposable
         DanDanPlayAppIdInput = await _services.Database.GetSettingAsync(DanDanPlayService.SettingAppId) ?? string.Empty;
         DanDanPlayAppSecretInput = string.Empty;
         await RefreshDanDanPlayStatusAsync();
+
+        var disabledSources = await _services.AggregateDanmaku.GetDisabledSourcesAsync();
+        _settingAggregateSources = true;
+        try
+        {
+            DanmakuSourceTencent = !disabledSources.Contains("tencent");
+            DanmakuSourceIqiyi = !disabledSources.Contains("iqiyi");
+            DanmakuSourceAiyifan = !disabledSources.Contains("aiyifan");
+            DanmakuSourceRenren = !disabledSources.Contains("renren");
+        }
+        finally { _settingAggregateSources = false; }
+        UpdateAggregateSourceSummary();
+    }
+
+    private void UpdateAggregateSourceSummary()
+    {
+        var enabled = new List<string>();
+        if (DanmakuSourceTencent) enabled.Add("腾讯视频");
+        if (DanmakuSourceIqiyi) enabled.Add("爱奇艺");
+        if (DanmakuSourceAiyifan) enabled.Add("爱壹帆");
+        if (DanmakuSourceRenren) enabled.Add("人人");
+        DanmakuAggregateSummary = enabled.Count > 0
+            ? $"已启用 {enabled.Count}/4 个聚合弹幕源（{string.Join(" · ", enabled)}），自动并发匹配并在连续异常时隔离故障源。"
+            : "当前未启用任何聚合弹幕源，智能匹配将跳过「其他聚合」。";
     }
 
     private async Task RefreshDanDanPlayStatusAsync()
@@ -1386,6 +1416,22 @@ public sealed partial class SettingsViewModel : ObservableObject, IDisposable
         if (_settingDanmakuOrder) return;
         if (value >= 0 && value < DanmakuSourceOrder.Presets.Length)
             Save(DanmakuSourceOrder.SettingKey, DanmakuSourceOrder.Presets[value].Order);
+    }
+
+    partial void OnDanmakuSourceTencentChanged(bool value) => PersistAggregateSource("tencent", value);
+    partial void OnDanmakuSourceIqiyiChanged(bool value) => PersistAggregateSource("iqiyi", value);
+    partial void OnDanmakuSourceAiyifanChanged(bool value) => PersistAggregateSource("aiyifan", value);
+    partial void OnDanmakuSourceRenrenChanged(bool value) => PersistAggregateSource("renren", value);
+
+    private void PersistAggregateSource(string sourceId, bool enabled)
+    {
+        if (_settingAggregateSources) return;
+        UpdateAggregateSourceSummary();
+        _ = Task.Run(async () =>
+        {
+            try { await _services.AggregateDanmaku.SetSourceEnabledAsync(sourceId, enabled).ConfigureAwait(false); }
+            catch (Exception ex) { Diagnostics.Log($"保存聚合弹幕源开关失败 ({sourceId}): {ex.Message}"); }
+        });
     }
     partial void OnAllowExternalExecutablesChanged(bool value) => Save(ExternalSpiderPolicy.SettingKey, value);
     partial void OnAutoCheckUpdatesChanged(bool value) => Save("updates.autoCheck", value);

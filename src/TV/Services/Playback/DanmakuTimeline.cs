@@ -74,7 +74,7 @@ internal sealed class DanmakuClock
             else
             {
                 var target = _sample + Math.Clamp(Stopwatch.GetElapsedTime(_sampleStamp, now).TotalSeconds, 0, PredictionWindow) * _rate;
-                if (target - Time > 2.5 * _rate)
+                if (Math.Abs(target - Time) > 2.5 * _rate)
                 {
                     Time = target;
                     discontinuity = true;
@@ -115,5 +115,12 @@ internal static class DanmakuTimeline
         if (precedingRight + gap > viewport) return false;
         if (nextSpeed <= precedingSpeed || precedingRight <= 0) return true;
         return (viewport - gap) / nextSpeed >= precedingRight / precedingSpeed;
+    }
+
+    internal static bool CanEnterReverseLane(double viewport, double precedingLeft, double precedingSpeed, double nextSpeed, double gap)
+    {
+        if (precedingLeft - gap < 0) return false;
+        if (nextSpeed <= precedingSpeed || precedingLeft >= viewport) return true;
+        return (viewport - gap) / nextSpeed >= (viewport - precedingLeft) / precedingSpeed;
     }
 }

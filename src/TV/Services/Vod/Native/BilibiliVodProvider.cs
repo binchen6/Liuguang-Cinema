@@ -21,6 +21,11 @@ public sealed partial class BilibiliVodProvider(SourceHttpClient http, CloudDriv
         ["User-Agent"] = UserAgent,
         ["Referer"] = SiteUrl
     };
+    private static readonly SemaphoreSlim PublicWbiGate = new(1, 1);
+    private static string _cachedBuvid3 = string.Empty;
+    private static string _cachedWbiImg = string.Empty;
+    private static string _cachedWbiSub = string.Empty;
+    private static DateTimeOffset _wbiExpiresAt = DateTimeOffset.MinValue;
     private static readonly Dictionary<int, (string Label, int Height)> QualityFormats = new()
     {
         [6] = ("240P 极速", 240), [15] = ("360P 流畅", 360), [16] = ("360P 流畅", 360),
@@ -470,6 +475,73 @@ public sealed partial class BilibiliVodProvider(SourceHttpClient http, CloudDriv
         }
     }
 
+    private async Task<JsonElement> ReadWbiApiAsync(SourceSite site, string path, CancellationToken token, params (string Key, string Value)[] parameters)
+    {
+        var (buvid3, img, sub) = await EnsurePublicWbiContextAsync(site, token).ConfigureAwait(false);
+        string? sessionCookie = string.IsNullOrWhiteSpace(buvid3) ? null : $"buvid3={buvid3}";
+        if (img.Length > 0 && sub.Length > 0)
+        {
+            var signedQuery = BilibiliWebQuery.Create(img, sub, parameters);
+            return await ReadApiQueryAsync(site, path, signedQuery, token, sessionCookie).ConfigureAwait(false);
+        }
+        var rawQuery = string.Join('&', parameters.Select(pair => $"{pair.Key}={Uri.EscapeDataString(pair.Value)}"));
+        return await ReadApiQueryAsync(site, path, rawQuery, token, sessionCookie).ConfigureAwait(false);
+    }
+
+    private async Task<(string Buvid3, string ImgUrl, string SubUrl)> EnsurePublicWbiContextAsync(SourceSite site, CancellationToken token)
+    {
+        var now = DateTimeOffset.UtcNow;
+        if (now < _wbiExpiresAt && _cachedWbiImg.Length > 0 && _cachedWbiSub.Length > 0)
+            return (_cachedBuvid3, _cachedWbiImg, _cachedWbiSub);
+
+        await PublicWbiGate.WaitAsync(token).ConfigureAwait(false);
+        try
+        {
+            now = DateTimeOffset.UtcNow;
+            if (now < _wbiExpiresAt && _cachedWbiImg.Length > 0 && _cachedWbiSub.Length > 0)
+                return (_cachedBuvid3, _cachedWbiImg, _cachedWbiSub);
+
+            if (_cachedBuvid3.Length == 0)
+            {
+                try
+                {
+                    var spi = await ReadApiAsync(site, "/x/frontend/finger/spi", token).ConfigureAwait(false);
+                    var b3 = Text(spi, "b_3");
+                    if (b3.Length > 0) _cachedBuvid3 = b3;
+                }
+                catch (Exception ex) when (!token.IsCancellationRequested && ex is HttpRequestException or InvalidDataException or JsonException or OperationCanceledException)
+                {
+                    Diagnostics.Log($"哔哩 buvid3 获取跳过: {ex.GetType().Name}");
+                }
+            }
+
+            try
+            {
+                var navCookie = _cachedBuvid3.Length > 0 ? $"buvid3={_cachedBuvid3}" : null;
+                var nav = await ReadApiQueryAsync(site, "/x/web-interface/nav", string.Empty, token, navCookie).ConfigureAwait(false);
+                var wbi = Value(nav, "wbi_img");
+                var img = Text(wbi, "img_url");
+                var sub = Text(wbi, "sub_url");
+                if (img.Length > 0 && sub.Length > 0)
+                {
+                    _cachedWbiImg = img;
+                    _cachedWbiSub = sub;
+                    _wbiExpiresAt = DateTimeOffset.UtcNow + TimeSpan.FromMinutes(30);
+                }
+            }
+            catch (Exception ex) when (!token.IsCancellationRequested && ex is HttpRequestException or InvalidDataException or JsonException or OperationCanceledException)
+            {
+                Diagnostics.Log($"哔哩 WBI 密钥获取跳过: {ex.GetType().Name}");
+            }
+
+            return (_cachedBuvid3, _cachedWbiImg, _cachedWbiSub);
+        }
+        finally
+        {
+            PublicWbiGate.Release();
+        }
+    }
+
     private Task<JsonElement> ReadApiAsync(SourceSite site, string path, CancellationToken token, params (string Key, string Value)[] parameters) =>
         ReadApiQueryAsync(site, path, string.Join('&', parameters.Select(pair => $"{pair.Key}={Uri.EscapeDataString(pair.Value)}")), token);
 
@@ -554,6 +626,13 @@ public sealed partial class BilibiliVodProvider(SourceHttpClient http, CloudDriv
     }
     private static int Int(JsonElement root, string key) => AsInt(Value(root, key));
     private static int AsInt(JsonElement value) => value.ValueKind == JsonValueKind.Number && value.TryGetInt32(out var number) ? number : 0;
+    internal static long Long(JsonElement root, string key) => AsLong(Value(root, key));
+    internal static long AsLong(JsonElement value) => value.ValueKind switch
+    {
+        JsonValueKind.Number when value.TryGetInt64(out var number) => number,
+        JsonValueKind.String when long.TryParse(value.GetString(), NumberStyles.Integer, CultureInfo.InvariantCulture, out var parsed) => parsed,
+        _ => 0
+    };
     private static JsonElement[] Array(JsonElement root, string key) =>
         Value(root, key) is { ValueKind: JsonValueKind.Array } array ? array.EnumerateArray().ToArray() : [];
 }

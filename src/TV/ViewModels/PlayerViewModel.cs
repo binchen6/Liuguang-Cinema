@@ -836,28 +836,34 @@ public sealed partial class PlayerViewModel : ObservableObject, IDisposable
 
     private async Task BakeExternalSubtitleSpeedAsync(double clamped)
     {
-        if (!string.IsNullOrWhiteSpace(_activeExternalSubtitlePath) && File.Exists(_activeExternalSubtitlePath))
+        var generation = _loadGeneration;
+        var sourcePath = _activeExternalSubtitlePath;
+        if (!string.IsNullOrWhiteSpace(sourcePath) && File.Exists(sourcePath))
         {
             try
             {
                 if (Math.Abs(clamped - 1.0) <= 0.0005)
                 {
                     _externalSubtitleSpeedBaked = false;
-                    await _services.Player.AddSubtitleAsync(new Uri(_activeExternalSubtitlePath));
+                    if (generation != _loadGeneration || !string.Equals(_activeExternalSubtitlePath, sourcePath, StringComparison.OrdinalIgnoreCase))
+                        return;
+                    await _services.Player.AddSubtitleAsync(new Uri(sourcePath));
                     ApplyEffectiveSubtitleDelay(_services.Player.LastSnapshot.TimeMs);
                     return;
                 }
 
-                _activeExternalSubtitleCues ??= SubtitleFileCodec.ParseFile(_activeExternalSubtitlePath);
+                _activeExternalSubtitleCues ??= SubtitleFileCodec.ParseFile(sourcePath);
                 if (_activeExternalSubtitleCues.Count > 0)
                 {
                     var retimed = SubtitleFileCodec.RetimeCues(_activeExternalSubtitleCues, clamped, 0);
                     var dir = Path.Combine(TV.Services.Persistence.AppPaths.Root, "cache", "subtitles");
                     Directory.CreateDirectory(dir);
                     var hash = Convert.ToHexString(System.Security.Cryptography.SHA256.HashData(
-                        System.Text.Encoding.UTF8.GetBytes($"{_activeExternalSubtitlePath}|{clamped:0.000}")))[..16].ToLowerInvariant();
+                        System.Text.Encoding.UTF8.GetBytes($"{sourcePath}|{clamped:0.000}")))[..16].ToLowerInvariant();
                     var dest = Path.Combine(dir, $"retimed-{hash}.srt");
                     await File.WriteAllTextAsync(dest, SubtitleFileCodec.WriteSrt(retimed), new System.Text.UTF8Encoding(false));
+                    if (generation != _loadGeneration || !string.Equals(_activeExternalSubtitlePath, sourcePath, StringComparison.OrdinalIgnoreCase))
+                        return;
                     if (await _services.Player.AddSubtitleAsync(new Uri(dest)))
                     {
                         _externalSubtitleSpeedBaked = true;
@@ -1390,13 +1396,13 @@ public sealed partial class PlayerViewModel : ObservableObject, IDisposable
         return true;
     }
 
-    internal async Task<DanDanPlayEpisode> MatchDanDanPlayAsync(CancellationToken token)
+    internal async Task<DanDanPlayEpisode> MatchDanDanPlayAsync(CancellationToken token, bool bypassCache = false)
     {
         if (_request is not { } request) throw new InvalidOperationException("当前没有可匹配的视频。");
         var title = request.Item?.Name ?? request.Title;
         var episode = SelectedEpisode?.Name ?? request.Subtitle;
         var durationSec = (int)Math.Round(Math.Max(0, _services.Player.LastSnapshot.LengthMs) / 1000.0);
-        var match = await _services.DanDanPlay.MatchAsync(title, episode, request.EpisodeIndex, CurrentLocalFilePath, durationSec, request.Item?.Year, request.Item?.TypeName, token);
+        var match = await _services.DanDanPlay.MatchAsync(title, episode, request.EpisodeIndex, CurrentLocalFilePath, durationSec, request.Item?.Year, request.Item?.TypeName, bypassCache, token);
         QualityMessage = $"弹弹play 已匹配：{match.DisplayName}";
         return match;
     }
@@ -1415,7 +1421,7 @@ public sealed partial class PlayerViewModel : ObservableObject, IDisposable
         });
     }
 
-    internal async Task<OnlineMediaMatch> MatchOnlineMediaAsync(CancellationToken token)
+    internal async Task<OnlineMediaMatch> MatchOnlineMediaAsync(CancellationToken token, bool bypassCache = false)
     {
         if (_request is not { } request) throw new InvalidOperationException("当前没有可匹配的视频。");
         var title = request.Item?.Name ?? request.Title;
@@ -1423,17 +1429,17 @@ public sealed partial class PlayerViewModel : ObservableObject, IDisposable
         if (IsBilibiliPlayback && request.Url.Split('+', 2) is { Length: 2 } ids &&
             long.TryParse(ids[0], out var aid) && long.TryParse(ids[1], out var cid))
             return new OnlineMediaMatch(title, episode, aid, cid);
-        var match = await _services.OnlineMedia.MatchAsync(title, episode, request.EpisodeIndex, request.Item?.Year, request.Item?.TypeName, token);
+        var match = await _services.OnlineMedia.MatchAsync(title, episode, request.EpisodeIndex, request.Item?.Year, request.Item?.TypeName, bypassCache, token);
         QualityMessage = $"已匹配：{match.Title} · {match.EpisodeTitle}";
         return match;
     }
 
-    internal async Task<AggregateDanmakuResult> MatchAggregateAsync(CancellationToken token)
+    internal async Task<AggregateDanmakuResult> MatchAggregateAsync(CancellationToken token, bool bypassCache = false)
     {
         if (_request is not { } request) throw new InvalidOperationException("当前没有可匹配的视频。");
         var title = request.Item?.Name ?? request.Title;
         var episode = SelectedEpisode?.Name ?? request.Subtitle;
-        var result = await _services.AggregateDanmaku.MatchAsync(title, episode, request.EpisodeIndex, request.Item?.Year, request.Item?.TypeName, token);
+        var result = await _services.AggregateDanmaku.MatchAsync(title, episode, request.EpisodeIndex, request.Item?.Year, request.Item?.TypeName, bypassCache, token);
         QualityMessage = $"聚合弹幕已匹配：{result.SourceName} · {result.Title} · {result.EpisodeTitle}";
         return result;
     }
@@ -1606,6 +1612,8 @@ public sealed partial class PlayerViewModel : ObservableObject, IDisposable
             _services.RealtimeSubtitle.CaptionUpdated += OnLiveCaptionUpdated;
             _services.RealtimeSubtitle.StatusChanged -= OnRealtimeStatusChanged;
             _services.RealtimeSubtitle.StatusChanged += OnRealtimeStatusChanged;
+            _services.RealtimeSubtitle.SessionStopped -= OnRealtimeSessionStopped;
+            _services.RealtimeSubtitle.SessionStopped += OnRealtimeSessionStopped;
             LiveCaptionOriginal = string.Empty;
             LiveCaptionTranslated = string.Empty;
             await _services.RealtimeSubtitle.StartAsync(() => _services.Player.LastSnapshot.TimeMs, translate, _loadCts.Token);
@@ -1615,6 +1623,7 @@ public sealed partial class PlayerViewModel : ObservableObject, IDisposable
         {
             _services.RealtimeSubtitle.CaptionUpdated -= OnLiveCaptionUpdated;
             _services.RealtimeSubtitle.StatusChanged -= OnRealtimeStatusChanged;
+            _services.RealtimeSubtitle.SessionStopped -= OnRealtimeSessionStopped;
             await _services.RealtimeSubtitle.StopAsync();
             IsRealtimeSubtitleActive = false;
             QualityMessage = "实时字幕启动失败：" + ex.Message;
@@ -1625,6 +1634,7 @@ public sealed partial class PlayerViewModel : ObservableObject, IDisposable
     {
         _services.RealtimeSubtitle.CaptionUpdated -= OnLiveCaptionUpdated;
         _services.RealtimeSubtitle.StatusChanged -= OnRealtimeStatusChanged;
+        _services.RealtimeSubtitle.SessionStopped -= OnRealtimeSessionStopped;
         if (IsRealtimeSubtitleActive || _services.RealtimeSubtitle.IsRunning)
             await _services.RealtimeSubtitle.StopAsync();
         IsRealtimeSubtitleActive = false;
@@ -1670,9 +1680,28 @@ public sealed partial class PlayerViewModel : ObservableObject, IDisposable
         _dispatcher.TryEnqueue(() => QualityMessage = message);
     }
 
+    private void OnRealtimeSessionStopped(object? sender, string? reason)
+    {
+        _dispatcher.TryEnqueue(() =>
+        {
+            IsRealtimeSubtitleActive = false;
+            LiveCaptionOriginal = string.Empty;
+            LiveCaptionTranslated = string.Empty;
+            if (!string.IsNullOrWhiteSpace(reason))
+                QualityMessage = reason;
+        });
+    }
+
     internal async Task SelectTrackAsync(bool subtitle, int id)
     {
-        if (subtitle) CancelCloudSubtitleLoad();
+        if (subtitle)
+        {
+            CancelCloudSubtitleLoad();
+            _subtitleSpeedDebounceCts?.Cancel();
+            _activeExternalSubtitlePath = null;
+            _activeExternalSubtitleCues = null;
+            _externalSubtitleSpeedBaked = false;
+        }
         var success = await _services.Player.SelectTrackAsync(subtitle, id) || subtitle && id < 0;
         QualityMessage = success ? string.Empty : "无法切换该轨道。";
         if (subtitle && success) ClearCloudSubtitleSelection();

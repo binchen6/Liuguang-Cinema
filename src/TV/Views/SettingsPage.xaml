@@ -640,6 +640,17 @@
                                                   AutomationProperties.Name="弹幕智能匹配顺序"
                                                   SelectedIndex="{Binding DanmakuOrderIndex, Mode=TwoWay}" />
                                     </Grid>
+                                    <Border Height="1" Background="{ThemeResource DividerBrush}" />
+                                    <StackPanel Spacing="6">
+                                        <TextBlock Text="聚合弹幕源开关" Style="{StaticResource LabelText}" />
+                                        <TextBlock Text="{Binding DanmakuAggregateSummary}" Style="{StaticResource MetaText}" TextWrapping="Wrap" />
+                                        <StackPanel Orientation="Horizontal" Spacing="16">
+                                            <CheckBox Content="腾讯视频" IsChecked="{Binding DanmakuSourceTencent, Mode=TwoWay}" AutomationProperties.Name="启用腾讯视频弹幕源" />
+                                            <CheckBox Content="爱奇艺" IsChecked="{Binding DanmakuSourceIqiyi, Mode=TwoWay}" AutomationProperties.Name="启用爱奇艺弹幕源" />
+                                            <CheckBox Content="爱壹帆" IsChecked="{Binding DanmakuSourceAiyifan, Mode=TwoWay}" AutomationProperties.Name="启用爱壹帆弹幕源" />
+                                            <CheckBox Content="人人" IsChecked="{Binding DanmakuSourceRenren, Mode=TwoWay}" AutomationProperties.Name="启用人人弹幕源" />
+                                        </StackPanel>
+                                    </StackPanel>
                                 </StackPanel>
                             </Border>
 

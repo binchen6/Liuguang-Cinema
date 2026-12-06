@@ -4143,6 +4143,125 @@ await RepositoryAdaptationRegressions.RunAsync(args[0], Check);
         "Timing Flyout hides all child controls when toggles are off and removes the separate current-position percent box");
 }
 
+// --- 2.2.2-beta.3 W7 + D5 Regressions: Danmaku Int64/Sources/Matching/Special Modes/Clock/AI Subtitles ---
+{
+    // 1. Default DanDanPlay relay fallback injected with zero client secrets
+    Check(danmaku.HasDefaultService &&
+          !typeof(DanDanPlayService).Assembly.GetCustomAttributes<AssemblyMetadataAttribute>()
+              .Any(a => a.Key.StartsWith("DanDanPlayApp", StringComparison.Ordinal)),
+        "Desktop build embeds default DanDanPlay relay URL with zero client secrets");
+
+    // 2. Bilibili Int64 aid/cid parsing above Int32.MaxValue (D5-01 P0)
+    using var biliInt64Doc = JsonDocument.Parse("""{"aid":117728945965738,"cid":"44174216400"}""");
+    Check(BilibiliVodProvider.Long(biliInt64Doc.RootElement, "aid") == 117728945965738L &&
+          BilibiliVodProvider.Long(biliInt64Doc.RootElement, "cid") == 44174216400L,
+        "BilibiliVodProvider.Long parses 64-bit aid and cid values exceeding Int32.MaxValue");
+
+    // 3. Traditional->Simplified Chinese folding + cross-season rejection floor
+    var tradIdentity = MediaMatching.Parse("慶餘年 第二季", "第1集", 0, "2024");
+    Check(MediaMatching.FoldTraditionalChinese("慶餘年 葬送的芙莉蓮 進擊的巨人") == "庆余年 葬送的芙莉莲 进击的巨人" &&
+          DanDanPlayService.ComputeTitleRelevance(tradIdentity, "庆余年", out _) >= 1000,
+        "Traditional Chinese titles fold cleanly to Simplified for cross-source matching");
+
+    var wrongSeasonGroup = new DanDanPlayAnimeGroup(100, "庆余年", "电视剧",
+        [new DanDanPlayEpisode(10001, "庆余年", "第1集", "电视剧")]);
+    var wrongSeasonPick = DanDanPlayService.PickBestEpisode([wrongSeasonGroup],
+        MediaMatching.Parse("庆余年 第二季", "第50集", 49, "2024"), "第50集", 49);
+    Check(wrongSeasonPick is null &&
+          AggregateDanmakuMatching.ScoreSeries(MediaMatching.Parse("某小众作品 第三季", "第1集", 0, "2024"), "某小众作品 特别篇", out _, "2018") == 0,
+        "Post-penalty confidence floor rejects wrong-season and large year-gap false matches");
+
+    // 4. Special danmaku modes: Reverse (6), safe Mode 7 extraction -> Top, Mode 8/9 script filtering, even downsampling
+    var specialXml = """
+        <i>
+          <d p="1.5,6,25,16711680">逆向弹幕测试</d>
+          <d p="2.0,7,25,65280">[0.5,0.5,"1-0",3.5,"高级字幕文本",0,0]</d>
+          <d p="2.5,7,25,65280">[0.5,0.5,"1-0",3.5,"def t = 1"]</d>
+          <d p="3.0,8,25,16777215">function(){ alert(1); }</d>
+          <d p="4.0,9,25,16777215">def text a { content = "bas" }</d>
+          <d p="5.0,1,25,16777215">正常滚动弹幕</d>
+        </i>
+        """;
+    var parsedSpecial = DanmakuService.ParseContent(specialXml);
+    Check(parsedSpecial.Length == 3 &&
+          parsedSpecial[0].Mode == DanmakuMode.Reverse && parsedSpecial[0].Text == "逆向弹幕测试" &&
+          parsedSpecial[1].Mode == DanmakuMode.Top && parsedSpecial[1].Text == "高级字幕文本" &&
+          parsedSpecial[2].Mode == DanmakuMode.Scroll && parsedSpecial[2].Text == "正常滚动弹幕",
+        "DanmakuService supports mode 6 reverse, safely extracts readable mode 7 text, and drops mode 8/9 scripts");
+
+    var denseList = Enumerable.Range(0, 40_000).Select(i => new DanmakuEntry(i * 0.1, $"dm-{i}", 0xFFFFFF)).ToList();
+    var sampled = DanmakuService.NormalizeAndDownsample(denseList, 30_000);
+    Check(sampled.Length == 30_000 && sampled[0].Seconds == 0 && Math.Abs(sampled[^1].Seconds - 3999.9) < 0.01,
+        "NormalizeAndDownsample evenly samples dense danmaku across the entire timeline instead of truncating the tail");
+
+    // 5. DanmakuClock symmetric ahead-of-media rebase
+    var aheadClock = new DanmakuClock();
+    var t0 = Stopwatch.GetTimestamp();
+    aheadClock.Sync(100.0, t0, 1.0, running: true, t0);
+    var t1 = t0 + (long)(2.0 * Stopwatch.Frequency);
+    var rebased = aheadClock.Sync(95.0, t1, 1.0, running: true, t1);
+    Check(rebased && Math.Abs(aheadClock.Time - 95.0) < 0.05 &&
+          DanmakuTimeline.CanEnterReverseLane(1280, 300, 120, 120, 40),
+        "DanmakuClock rebases symmetrically when clock drifts ahead of media and validates reverse lanes");
+
+    // 6. Tencent & iQIYI parsers
+    var qqJson = """{"barrage_list":[{"time_offset":"12500","content":"高能预警","content_style":"{\"color\":\"#ffaa00\",\"position\":1}"}]}""";
+    var qqParsed = TencentDanmakuSource.ParseSegment(Encoding.UTF8.GetBytes(qqJson));
+    Check(qqParsed.Count == 1 && Math.Abs(qqParsed[0].Seconds - 12.5) < 0.01 && qqParsed[0].Rgb == 0xFFAA00 && qqParsed[0].Mode == DanmakuMode.Top,
+        "TencentDanmakuSource parses barrage JSON time_offset, color, and position cleanly");
+
+    var iqiyiXml = "<?xml version=\"1.0\"?><danmu><data><entry><list><bulletInfo><content>京海不大</content><showTime>42</showTime><color>00ff88</color><position>2</position></bulletInfo></list></entry></data></danmu>";
+    using var iqiyiStream = new MemoryStream();
+    using (var z = new System.IO.Compression.ZLibStream(iqiyiStream, System.IO.Compression.CompressionLevel.Fastest, leaveOpen: true))
+        z.Write(Encoding.UTF8.GetBytes(iqiyiXml));
+    var iqiyiParsed = IqiyiDanmakuSource.ParseBulletXml(IqiyiDanmakuSource.DecompressZlibBounded(iqiyiStream.ToArray()));
+    Check(iqiyiParsed.Count == 1 && iqiyiParsed[0].Text == "京海不大" && iqiyiParsed[0].Seconds == 42 && iqiyiParsed[0].Rgb == 0x00FF88 && iqiyiParsed[0].Mode == DanmakuMode.Bottom,
+        "IqiyiDanmakuSource decompresses zlib XML chunks safely and parses bulletInfo entries");
+
+    // 7. AggregateDanmakuService toggle, 3-strike isolation cooldown, and transient failure non-poisoning
+    var flakySource = new FakeAggregateDanmakuSource("flaky", "故障测试源", () => throw new TimeoutException("upstream timeout"));
+    var okSource = new FakeAggregateDanmakuSource("ok", "备用健康源", () => new AggregateDanmakuResult("备用健康源", "三体", "第1集", [new DanmakuEntry(1, "好耶", 0xFFFFFF)]));
+    using var aggIsolation = new AggregateDanmakuService([flakySource], database);
+    var transientThrown = 0;
+    for (var attempt = 0; attempt < 3; attempt++)
+    {
+        try { await aggIsolation.MatchAsync("三体", "第1集", 0); }
+        catch (DanmakuSourceUnavailableException) { transientThrown++; }
+    }
+    var isolatedBefore = aggIsolation.GetHealthSnapshot().Single().IsIsolated;
+    var callsBeforeCooldown = flakySource.Calls;
+    try { await aggIsolation.MatchAsync("三体", "第1集", 0); } catch (DanmakuSourceUnavailableException) { }
+    Check(transientThrown == 3 && isolatedBefore && flakySource.Calls == callsBeforeCooldown,
+        "AggregateDanmakuService isolates sources after 3 consecutive transient failures and avoids negative-cache poisoning");
+
+    using var aggToggle = new AggregateDanmakuService([flakySource, okSource], database);
+    await aggToggle.SetSourceEnabledAsync("flaky", false);
+    var toggledHit = await aggToggle.MatchAsync("三体", "第1集", 0);
+    await aggToggle.SetSourceEnabledAsync("flaky", true);
+    Check(toggledHit.SourceName == "备用健康源" && toggledHit.Comments.Length == 1,
+        "AggregateDanmakuService respects persisted per-source enable/disable toggles");
+
+    // 8. Hedged DanmakuSourceOrder prefers higher-priority source and reports transient failure flag
+    var hedgeDetailed = await DanmakuSourceOrder.MatchDetailedAsync(["bilibili", "dandanplay"], async (cat, ct) =>
+    {
+        if (cat == "bilibili") { await Task.Delay(50, ct); throw new HttpRequestException("502"); }
+        return ([new DanmakuEntry(2, "dandan-hit", 0xFFFFFF)], "hit");
+    }, default);
+    var allTransient = await DanmakuSourceOrder.MatchDetailedAsync(["bilibili"], (_, _) => Task.FromException<(IReadOnlyList<DanmakuEntry>, string)>(new TimeoutException("slow")), default);
+    Check(hedgeDetailed.Comments?.Count == 1 && !hedgeDetailed.HadTransientFailure && allTransient.Comments is null && allTransient.HadTransientFailure,
+        "DanmakuSourceOrder.MatchDetailedAsync preserves priority, hedges failover, and signals transient failure accurately");
+
+    // 9. SubtitleFileCodec.RetimeCues preserves intentional multi-speaker overlapping cues (D5-07)
+    var overlappingCues = new List<SubtitleCue>
+    {
+        new(TimeSpan.FromSeconds(10), TimeSpan.FromSeconds(15), "Speaker A"),
+        new(TimeSpan.FromSeconds(12), TimeSpan.FromSeconds(16), "Speaker B")
+    };
+    var retimedOverlap = SubtitleFileCodec.RetimeCues(overlappingCues, 1.0, 0);
+    Check(retimedOverlap.Count == 2 && retimedOverlap[0].End == TimeSpan.FromSeconds(15) && retimedOverlap[1].Start == TimeSpan.FromSeconds(12),
+        "SubtitleFileCodec.RetimeCues preserves intentional overlapping multi-speaker cues");
+}
+
 Console.WriteLine($"{checks} checks passed");
 
 static string EncryptTvBoxAesHex(string plainText, string key, string iv)
@@ -5228,4 +5347,16 @@ sealed class MediaServerFixtureHandler : HttpMessageHandler
     {
         Content = new StringContent(json, Encoding.UTF8, "application/json")
     });
+}
+
+sealed class FakeAggregateDanmakuSource(string id, string displayName, Func<AggregateDanmakuResult> handler) : IAggregateDanmakuSource
+{
+    public string Id => id;
+    public string DisplayName => displayName;
+    public int Calls { get; private set; }
+    public Task<AggregateDanmakuResult> MatchAndLoadAsync(MediaIdentity identity, string episodeName, int episodeIndex, CancellationToken token)
+    {
+        Calls++;
+        return Task.FromResult(handler());
+    }
 }

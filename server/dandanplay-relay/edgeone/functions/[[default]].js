@@ -8,6 +8,9 @@ import { handleRelayRequest } from "../../relay-core.mjs";
  */
 export async function onRequest(context) {
   const { request, env } = context;
-  const fallbackIp = context.clientIp || request.headers.get("EO-Connecting-IP") || "";
-  return handleRelayRequest(request, env ?? {}, { clientIp: fallbackIp });
+  const fallbackIp = context.clientIp || "";
+  return handleRelayRequest(request, env ?? {}, {
+    clientIp: fallbackIp,
+    trustedIpHeaders: ["EO-Connecting-IP"],
+  });
 }

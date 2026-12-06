@@ -140,6 +140,7 @@ public sealed class CleanupService(DatabaseService database)
 
     internal Func<(long Bytes, int Items, IReadOnlyList<(string Name, string Detail, long Bytes)> Entries)>? ReadVideoMemoryCache { get; set; }
     internal Func<(long FreedBytes, int ClearedItems)>? ClearVideoMemoryCache { get; set; }
+    internal Action? ClearDanmakuMemoryCache { get; set; }
 
     public Task<StorageUsageSnapshot> MeasureStorageSnapshotAsync(CancellationToken token = default) =>
         MeasureStorageCoreAsync(ReadVideoMemoryCache, token);
@@ -624,6 +625,7 @@ public sealed class CleanupService(DatabaseService database)
         {
             progress?.Report("正在清理弹幕缓存…");
             await DeleteFilesAsync(Files(Playback.DanmakuCache.DirectoryPath, path => Path.GetExtension(path) == ".json")).ConfigureAwait(false);
+            ClearDanmakuMemoryCache?.Invoke();
         }
         if (ids.Contains(Subtitles))
         {

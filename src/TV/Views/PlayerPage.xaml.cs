@@ -712,6 +712,7 @@ public sealed partial class PlayerPage : Page, IDisposable
             _musicSurface?.UpdateClock(snapshot);
         else
         {
+            DanmakuLayer.SetCastingSuspended(ViewModel.IsCasting);
             DanmakuLayer.SyncPlayback(snapshot, ViewModel.IsBuffering, snapshot.PositionPending);
             // Tier 1 zero-overhead passive harvesting: capture watched buckets directly from custom renderer RAM.
             if (_enhancedVideo is { } renderer && snapshot.State == VLCState.Playing && !snapshot.PositionPending && snapshot.LengthMs > 0)
@@ -2471,8 +2472,8 @@ public sealed partial class PlayerPage : Page, IDisposable
             return origin is not null ? await App.Services.Danmaku.LoadAsync(origin, token) : null;
         if (order is not null)
         {
-            var (comments, message) = await DanmakuSourceOrder.MatchAsync(order,
-                (category, cancellation) => FetchOnlineDanmakuAsync(category, origin, cancellation), token);
+            var (comments, message, hadTransientFailure) = await DanmakuSourceOrder.MatchDetailedAsync(order,
+                (category, cancellation) => FetchOnlineDanmakuAsync(category, origin, forceMatch, cancellation), token);
             if (comments is null && origin is not null && !ViewModel.IsBilibiliPlayback)
             {
                 var supplied = await App.Services.Danmaku.LoadAsync(origin, token);
@@ -2484,10 +2485,12 @@ public sealed partial class PlayerPage : Page, IDisposable
                 }
             }
             ViewModel.QualityMessage = message;
+            if (comments is null && !hadTransientFailure)
+                throw new DanmakuNotMatchedException(message);
             return comments;
         }
         if (source != "origin")
-            return (await FetchOnlineDanmakuAsync(source, origin, token)).Comments;
+            return (await FetchOnlineDanmakuAsync(source, origin, forceMatch, token)).Comments;
         if (origin is not null) return await App.Services.Danmaku.LoadAsync(origin, token);
 
         ViewModel.QualityMessage = "当前来源没有弹幕，可在弹幕设置中加载本地文件或选择在线来源。";
@@ -2495,23 +2498,23 @@ public sealed partial class PlayerPage : Page, IDisposable
     }
 
     private async Task<(IReadOnlyList<DanmakuEntry> Comments, string Summary)> FetchOnlineDanmakuAsync(
-        string category, Uri? origin, CancellationToken token)
+        string category, Uri? origin, bool bypassCache, CancellationToken token)
     {
         if (category == "dandanplay")
         {
             if (_manualDanDanPlayEpisodeId is { } selected)
-                return (await App.Services.DanDanPlay.GetCommentsAsync(selected, token: token), "手动选择的剧集");
-            var match = await ViewModel.MatchDanDanPlayAsync(token);
-            return (await App.Services.DanDanPlay.GetCommentsAsync(match.EpisodeId, token: token), match.DisplayName);
+                return (await App.Services.DanDanPlay.GetCommentsAsync(selected, withRelated: true, chConvert: 1, bypassCache: bypassCache, token: token), "手动选择的剧集");
+            var match = await ViewModel.MatchDanDanPlayAsync(token, bypassCache);
+            return (await App.Services.DanDanPlay.GetCommentsAsync(match.EpisodeId, withRelated: true, chConvert: 1, bypassCache: bypassCache, token: token), match.DisplayName);
         }
         if (category == "aggregate")
         {
-            var result = await ViewModel.MatchAggregateAsync(token);
+            var result = await ViewModel.MatchAggregateAsync(token, bypassCache);
             return (result.Comments, $"{result.SourceName} · {result.Title} · {result.EpisodeTitle}");
         }
         if (origin is not null && ViewModel.IsBilibiliPlayback)
             return (await App.Services.Danmaku.LoadAsync(origin, token), "哔哩哔哩播放页弹幕");
-        var bili = await ViewModel.MatchOnlineMediaAsync(token);
+        var bili = await ViewModel.MatchOnlineMediaAsync(token, bypassCache);
         return (await App.Services.Danmaku.LoadAsync(bili.Danmaku, token), $"{bili.Title} · {bili.EpisodeTitle}");
     }
 

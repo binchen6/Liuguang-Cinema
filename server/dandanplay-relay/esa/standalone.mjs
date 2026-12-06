@@ -136,13 +136,14 @@ function commentDelivery(response, target) {
 function extractClientIp(request) {
   const direct =
     request.headers.get("Ali-CDN-Real-IP") ||
-    request.headers.get("Ali-Real-Client-IP") ||
-    request.headers.get("X-Client-IP") ||
-    request.headers.get("True-Client-IP") ||
-    request.headers.get("X-Real-IP") ||
-    request.headers.get("X-Forwarded-For")?.split(",")[0];
+    request.headers.get("Ali-Real-Client-IP");
   const candidate = (direct ?? "").trim();
   return candidate.length > 0 && candidate.length <= 64 ? candidate : "edge-anonymous";
+}
+
+function parsePositiveLimit(value, fallback) {
+  const parsed = Number(value);
+  return Number.isFinite(parsed) && parsed >= 1 ? Math.floor(parsed) : fallback;
 }
 
 function pickEnv(a, b, c, d, e) {
@@ -211,8 +212,8 @@ export default {
     if (!appId || !secret) return reply(503, "默认弹幕服务暂不可用。");
 
     const client = extractClientIp(request);
-    const perClientMax = Number(runtimeEnv.CLIENT_RATE_LIMIT || 60);
-    const serviceMax = Number(runtimeEnv.SERVICE_RATE_LIMIT || 600);
+    const perClientMax = parsePositiveLimit(runtimeEnv.CLIENT_RATE_LIMIT, 60);
+    const serviceMax = parsePositiveLimit(runtimeEnv.SERVICE_RATE_LIMIT, 600);
     if (!memoryAllow("c:" + client, perClientMax, 60_000) || !memoryAllow("svc", serviceMax, 60_000))
       return reply(429, "弹幕请求过于频繁，请稍后重试。", { "Retry-After": "60" });
 

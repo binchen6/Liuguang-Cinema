@@ -33,7 +33,7 @@ internal sealed class RenrenDanmakuSource(SourceHttpClient http) : IAggregateDan
         {
             foreach (var candidate in await SearchAsync(query, token).ConfigureAwait(false))
             {
-                var score = AggregateDanmakuMatching.ScoreSeries(identity, candidate.Title, out _);
+                var score = AggregateDanmakuMatching.ScoreSeries(identity, candidate.Title, out _, candidate.Year);
                 if (score > bestScore)
                 {
                     bestScore = score;
@@ -42,7 +42,7 @@ internal sealed class RenrenDanmakuSource(SourceHttpClient http) : IAggregateDan
             }
             if (bestScore >= AggregateDanmakuMatching.StrongMatchScore) break;
         }
-        if (series is null || bestScore < AggregateDanmakuMatching.MinTitleRelevanceScore)
+        if (series is null || bestScore < AggregateDanmakuMatching.MinAcceptedScore)
             throw new DanmakuNotMatchedException("没有标题相符的节目。");
 
         var episodes = await LoadEpisodesAsync(series.Id, token).ConfigureAwait(false);
@@ -74,7 +74,7 @@ internal sealed class RenrenDanmakuSource(SourceHttpClient http) : IAggregateDan
         Convert.ToHexString(MD5.HashData(Encoding.UTF8.GetBytes(value))).ToLowerInvariant();
 
     private async Task<string> GetStringAsync(string url, IReadOnlyDictionary<string, string> headers, CancellationToken token) =>
-        Encoding.UTF8.GetString((await http.GetBytesAsync(url, headers, cancellationToken: token).ConfigureAwait(false)).Content);
+        Encoding.UTF8.GetString((await http.GetBytesAsync(url, headers, cancellationToken: token, requestTimeout: TimeSpan.FromSeconds(8)).ConfigureAwait(false)).Content);
 
     private async Task<List<AggregateSeries>> SearchAsync(string query, CancellationToken token)
     {
@@ -146,10 +146,8 @@ internal sealed class RenrenDanmakuSource(SourceHttpClient http) : IAggregateDan
             // dango renren 契约：原生 p 为 time,?,?,color,?,?,id —— 颜色在 parts[3]，模式固定滚动
             if (!AggregateDanmakuMatching.TryParseColor(parts[3], out var rgb)) rgb = 0xFFFFFF;
             comments.Add(new DanmakuEntry(seconds, text, rgb, DanmakuMode.Scroll));
-            if (comments.Count >= 30_000) break;
         }
-        comments.Sort(static (a, b) => a.Seconds.CompareTo(b.Seconds));
-        return [.. comments];
+        return DanmakuService.NormalizeAndDownsample(comments);
     }
 
     private static string Text(JsonElement element, string name) => element.ValueKind == JsonValueKind.Object &&
