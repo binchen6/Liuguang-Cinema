@@ -58,11 +58,6 @@
                 <GradientStop Color="#20D9E3F7" Offset="0.74" />
                 <GradientStop Color="#57FFFFFF" Offset="1" />
             </LinearGradientBrush>
-            <LinearGradientBrush x:Key="PlayerGlassSheenBrush" StartPoint="0,0" EndPoint="0,1">
-                <GradientStop Color="#28FFFFFF" Offset="0" />
-                <GradientStop Color="#0CFFFFFF" Offset="0.26" />
-                <GradientStop Color="#00FFFFFF" Offset="0.58" />
-            </LinearGradientBrush>
             <SolidColorBrush x:Key="PlayerGlassHoverBrush" Color="#2CFFFFFF" />
             <SolidColorBrush x:Key="PlayerGlassPressedBrush" Color="#42FFFFFF" />
             <SolidColorBrush x:Key="PlayerGlassRimHoverBrush" Color="#62FFFFFF" />

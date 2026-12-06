@@ -610,6 +610,21 @@ public sealed partial class MusicPlayerSurface : UserControl, IDisposable
             _shaftOpacityAnim.Dispose();
             _causticOpacityAnim.Dispose();
             _haloOpacityAnim.Dispose();
+            _root.Children.RemoveAll();
+            _root.Clip?.Dispose();
+            _shaftVisual.Dispose();
+            _keyVisual.Dispose();
+            _causticVisual.Dispose();
+            _skyVisual.Dispose();
+            _haloVisual.Dispose();
+            _shaftBrush.Dispose();
+            _keyBrush.Dispose();
+            _causticBrush.Dispose();
+            _skyBrush.Dispose();
+            _haloBrush.Dispose();
+            _rect.Dispose();
+            _ease.Dispose();
+            _root.Dispose();
         }
     }
 
@@ -632,7 +647,11 @@ public sealed partial class MusicPlayerSurface : UserControl, IDisposable
     {
         if (_capture is not { } capture) return;
         _capture = null;
-        capture.Dispose();
+        _ = Task.Run(() =>
+        {
+            try { capture.Dispose(); }
+            catch (Exception ex) { Diagnostics.Log($"音频电平采集释放异常: {ex.GetType().Name}"); }
+        });
     }
 
     private async Task ApplyPresentationAsync(MusicPresentation data, CancellationToken token)

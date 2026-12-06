@@ -94,6 +94,15 @@ Root: HKCU; Subkey: "Software\Classes\.3g2\OpenWithProgids"; ValueType: string; 
 Root: HKCU; Subkey: "Software\Classes\.rm\OpenWithProgids"; ValueType: string; ValueName: "TV.Video"; ValueData: ""; Check: RegisteredInstallTarget
 Root: HKCU; Subkey: "Software\Classes\.rmvb\OpenWithProgids"; ValueType: string; ValueName: "TV.Video"; ValueData: ""; Check: RegisteredInstallTarget
 Root: HKCU; Subkey: "Software\Classes\.ogv\OpenWithProgids"; ValueType: string; ValueName: "TV.Video"; ValueData: ""; Check: RegisteredInstallTarget
+Root: HKCU; Subkey: "Software\Classes\.iso\OpenWithProgids"; ValueType: string; ValueName: "TV.Video"; ValueData: ""; Check: RegisteredInstallTarget
+Root: HKCU; Subkey: "Software\Classes\.mp3\OpenWithProgids"; ValueType: string; ValueName: "TV.Video"; ValueData: ""; Check: RegisteredInstallTarget
+Root: HKCU; Subkey: "Software\Classes\.flac\OpenWithProgids"; ValueType: string; ValueName: "TV.Video"; ValueData: ""; Check: RegisteredInstallTarget
+Root: HKCU; Subkey: "Software\Classes\.m4a\OpenWithProgids"; ValueType: string; ValueName: "TV.Video"; ValueData: ""; Check: RegisteredInstallTarget
+Root: HKCU; Subkey: "Software\Classes\.wav\OpenWithProgids"; ValueType: string; ValueName: "TV.Video"; ValueData: ""; Check: RegisteredInstallTarget
+Root: HKCU; Subkey: "Software\Classes\.ogg\OpenWithProgids"; ValueType: string; ValueName: "TV.Video"; ValueData: ""; Check: RegisteredInstallTarget
+Root: HKCU; Subkey: "Software\Classes\.opus\OpenWithProgids"; ValueType: string; ValueName: "TV.Video"; ValueData: ""; Check: RegisteredInstallTarget
+Root: HKCU; Subkey: "Software\Classes\.aac\OpenWithProgids"; ValueType: string; ValueName: "TV.Video"; ValueData: ""; Check: RegisteredInstallTarget
+Root: HKCU; Subkey: "Software\Classes\.wma\OpenWithProgids"; ValueType: string; ValueName: "TV.Video"; ValueData: ""; Check: RegisteredInstallTarget
 
 [Icons]
 ; 仅重写已存在的开始菜单 / 桌面快捷方式以强制刷新软件图标，绝不擅自创建用户未勾选的快捷方式

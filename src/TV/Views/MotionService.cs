@@ -187,11 +187,6 @@ public static class MotionService
         return anim;
     }
 
-    /// <summary>
-    /// Backward-compatible soft entrance.
-    /// </summary>
-    public static void Reveal(FrameworkElement element) => EnterSection(element, offsetY: 12);
-
     public static void AnimateFullscreenTransition(FrameworkElement element, bool entering)
     {
         var visual = PrepareVisual(element, centerPivot: true);
@@ -1073,20 +1068,6 @@ public static class MotionService
         var visual = PrepareVisual(backdrop);
         visual.StopAnimation("Translation");
         visual.Properties.InsertVector3("Translation", Vector3.Zero);
-    }
-
-    public static void BindProgressiveBlur(ScrollViewer scrollViewer, FrameworkElement header)
-    {
-        if (!CanAnimate) return;
-        var scrollProperties = ElementCompositionPreview.GetScrollViewerManipulationPropertySet(scrollViewer);
-        var visual = ElementCompositionPreview.GetElementVisual(header);
-        var compositor = visual.Compositor;
-        var opacity = compositor.CreateExpressionAnimation("Clamp(1.0 + Scroll.Translation.Y / 180.0, 0.35, 1.0)");
-        opacity.SetReferenceParameter("Scroll", scrollProperties);
-        visual.StartAnimation(nameof(visual.Opacity), opacity);
-        var parallax = compositor.CreateExpressionAnimation("Vector3(0.0, Clamp(-Scroll.Translation.Y * 0.08, 0.0, 14.0), 0.0)");
-        parallax.SetReferenceParameter("Scroll", scrollProperties);
-        visual.StartAnimation(nameof(visual.Offset), parallax);
     }
 
     /// <summary>

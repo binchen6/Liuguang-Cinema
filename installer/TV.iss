@@ -797,6 +797,7 @@ begin
           DeleteFileIfPresent(DataDirectory + '\tv.db-shm', AnyFailed);
           DeleteDirIfPresent(DataDirectory + '\config', AnyFailed);
           DeleteDirIfPresent(DataDirectory + '\packs', AnyFailed);
+          DeleteDirIfPresent(DataDirectory + '\repositories', AnyFailed);
         end;
         RemoveDir(DataDirectory);
       end;

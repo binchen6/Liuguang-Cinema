@@ -232,7 +232,10 @@ internal sealed class DlnaRenderer(CastNetwork receiver, string uuid) : IAsyncDi
         switch (name)
         {
             case "SetAVTransportURI":
-                if (!CastNetwork.TryReadMediaUri(Arg("CurrentURI"), out var video)) return new(716, "Resource Not Found");
+                var currentUri = Arg("CurrentURI");
+                if (string.IsNullOrWhiteSpace(currentUri))
+                    return receiver.Control(sender, CastOperation.Stop) ? Reply() : Reply();
+                if (!CastNetwork.TryReadMediaUri(currentUri, out var video)) return new(716, "Resource Not Found");
                 var metadata = Arg("CurrentURIMetaData");
                 var (title, music) = ReadMetadata(metadata);
                 var offered = receiver.Offer(new CastOffer(Guid.NewGuid(), title, sender, video, null, music || AudioMedia.IsAudio(video.AbsoluteUri)));

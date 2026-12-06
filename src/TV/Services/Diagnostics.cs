@@ -109,9 +109,9 @@ public static partial class Diagnostics
     [GeneratedRegex(@"(?i)((?:https?|cloud)://[^\s?""'<>]+)\?[^\s""'<>]+")]
     private static partial Regex UrlQueryPattern();
 
-    [GeneratedRegex(@"(?i)(https?://)[^\s/@\""'<>]+@")]
+    [GeneratedRegex(@"(?i)((?:https?|rtsps?|rtmps?|smb|ftps?|webdavs?)://)[^\s/@\""'<>]+@")]
     private static partial Regex UrlUserInfoPattern();
 
-    [GeneratedRegex(@"(?i)\b(X-Signature|AppSecret|api[_-]?key|refresh_token|access_token|stoken|share_token|share_fid_token|bdstoken|__puus|BDUSS)\b[""']?\s*[:=]\s*[""']?[^\s;,&""']+")]
+    [GeneratedRegex(@"(?i)\b(X-Signature|X-Emby-Token|X-MediaBrowser-Token|AppSecret|api[_-]?key|refresh_token|access_token|stoken|share_token|share_fid_token|bdstoken|__puus|BDUSS|SESSDATA|bili_jct|DedeUserID)\b[""']?\s*[:=]\s*[""']?[^\s;,&""']+")]
     private static partial Regex SecretHeaderPattern();
 }

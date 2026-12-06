@@ -311,11 +311,8 @@ public sealed partial class ImageCacheService : IDisposable
             if (_disposed || generation != Interlocked.Read(ref _generation)) return;
             var normalized = NormalizeForDisk(raw);
             await File.WriteAllBytesAsync(temp, normalized).ConfigureAwait(false);
-            lock (_memoryLock)
-            {
-                if (_disposed || generation != _generation) return;
-                File.Move(temp, path, overwrite: true);
-            }
+            if (_disposed || generation != Interlocked.Read(ref _generation)) return;
+            File.Move(temp, path, overwrite: true);
             if (Interlocked.Increment(ref _downloads) % 40 == 0) CleanupDisk();
         }
         catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or InvalidDataException) { }
@@ -408,11 +405,6 @@ public sealed partial class ImageCacheService : IDisposable
         return evictedCount;
     }
 
-    internal (int Items, long Pixels) GetMemoryStats()
-    {
-        lock (_memoryLock) return (_memory.Count, _memoryPixels);
-    }
-
     public void ClearMemory()
     {
         lock (_memoryLock) { _generation++; _memory.Clear(); _lru.Clear(); _memoryPixels = 0; }
@@ -502,7 +494,7 @@ public sealed partial class ImageCacheService : IDisposable
         {
             if (!Directory.Exists(AppPaths.Images)) return;
             var cutoff = DateTime.UtcNow.AddDays(-MaxDiskCacheAgeDays);
-            var files = new DirectoryInfo(AppPaths.Images).EnumerateFiles("*.img").OrderByDescending(file => file.LastAccessTimeUtc).ToList();
+            var files = new DirectoryInfo(AppPaths.Images).EnumerateFiles("*.img").OrderByDescending(file => file.LastWriteTimeUtc).ToList();
             long size = 0;
             foreach (var file in files)
             {
@@ -522,7 +514,14 @@ public sealed partial class ImageCacheService : IDisposable
         if (uri.Host.Equals("www.wogg.net", StringComparison.OrdinalIgnoreCase) && uri.AbsolutePath.Equals("/db.php", StringComparison.OrdinalIgnoreCase))
             nested = System.Web.HttpUtility.ParseQueryString(uri.Query)["url"];
         else if (uri.Host.Contains("baidu.com", StringComparison.OrdinalIgnoreCase))
-            nested = BaiduSrcPattern().Match(url).Groups[1].Value;
+        {
+            var rawNested = BaiduSrcPattern().Match(url).Groups[1].Value;
+            if (!string.IsNullOrEmpty(rawNested))
+            {
+                try { nested = Uri.UnescapeDataString(rawNested); }
+                catch (UriFormatException) { nested = rawNested; }
+            }
+        }
         if (!Uri.TryCreate(nested, UriKind.Absolute, out _)) return url;
         return nested;
     }

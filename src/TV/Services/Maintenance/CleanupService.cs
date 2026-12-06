@@ -376,6 +376,8 @@ public sealed class CleanupService(DatabaseService database)
                             var fi = new FileInfo(entry.FilePath);
                             size = fi.Length;
                             mtime = fi.LastWriteTime;
+                            foreach (var assetDir in await CollectM3u8AssetDirectoriesAsync(entry.FilePath, token).ConfigureAwait(false))
+                                size += Measure(assetDir, _ => true, limit: 20_000).Bytes;
                         }
                     }
                     catch (Exception ex) when (ex is IOException or UnauthorizedAccessException) { }

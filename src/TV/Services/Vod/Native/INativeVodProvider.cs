@@ -27,10 +27,22 @@ public interface IQualityVodProvider : INativePlaybackProvider
     Task<SpiderPlayResult> ResolvePlayAsync(SourceSite site, string flag, string id, QualityOption quality, bool forDownload, CancellationToken token);
 }
 
-public sealed class NativeVodProviderRouter
+public sealed class NativeVodProviderRouter : IDisposable
 {
     private readonly IReadOnlyList<INativeVodProvider> _providers;
     public NativeVodProviderRouter(IEnumerable<INativeVodProvider> providers) => _providers = providers.ToArray();
+
+    public void Dispose()
+    {
+        foreach (var provider in _providers)
+        {
+            if (provider is IDisposable disposable)
+            {
+                try { disposable.Dispose(); }
+                catch (Exception ex) { Diagnostics.Log($"释放原生片源提供器 {provider.GetType().Name} 失败: {ex.GetType().Name}"); }
+            }
+        }
+    }
 
     public static NativeVodProviderRouter CreateDefault(
         Http.SourceHttpClient http,

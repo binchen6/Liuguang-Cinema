@@ -18,20 +18,36 @@ internal sealed record CastInterface(IPAddress Address, int Index, int PrefixLen
             && (PrefixLength >= 31 || host != 0 && host != hostMask);
     }
 
-    public static CastInterface[] ReadAvailable() => NetworkInterface.GetAllNetworkInterfaces()
-        .Where(adapter => adapter.OperationalStatus == OperationalStatus.Up &&
-            adapter.NetworkInterfaceType is NetworkInterfaceType.Wireless80211 or
-                NetworkInterfaceType.Ethernet or NetworkInterfaceType.GigabitEthernet)
-        .Select(adapter => (Adapter: adapter, Properties: adapter.GetIPProperties()))
-        .OrderByDescending(item => item.Properties.GatewayAddresses.Any(gateway =>
-            gateway.Address.AddressFamily == AddressFamily.InterNetwork))
-        .ThenByDescending(item => item.Adapter.NetworkInterfaceType == NetworkInterfaceType.Wireless80211)
-        .SelectMany(item => item.Properties.UnicastAddresses
-            .Where(address => IsPrivateAddress(address.Address) && address.PrefixLength is > 0 and <= 32)
-            .Select(address => new CastInterface(address.Address, item.Properties.GetIPv4Properties().Index,
-                address.PrefixLength, item.Adapter.Name)))
-        .DistinctBy(network => network.Address)
-        .ToArray();
+    public static CastInterface[] ReadAvailable()
+    {
+        var items = new List<(NetworkInterface Adapter, IPInterfaceProperties Properties, int Ipv4Index)>();
+        foreach (var adapter in NetworkInterface.GetAllNetworkInterfaces())
+        {
+            if (adapter.OperationalStatus != OperationalStatus.Up ||
+                adapter.NetworkInterfaceType is not (NetworkInterfaceType.Wireless80211 or
+                    NetworkInterfaceType.Ethernet or NetworkInterfaceType.GigabitEthernet))
+                continue;
+            try
+            {
+                var props = adapter.GetIPProperties();
+                var ipv4 = props.GetIPv4Properties();
+                if (ipv4 is null) continue;
+                items.Add((adapter, props, ipv4.Index));
+            }
+            catch (NetworkInformationException) { }
+            catch (PlatformNotSupportedException) { }
+        }
+        return items
+            .OrderByDescending(item => item.Properties.GatewayAddresses.Any(gateway =>
+                gateway.Address.AddressFamily == AddressFamily.InterNetwork))
+            .ThenByDescending(item => item.Adapter.NetworkInterfaceType == NetworkInterfaceType.Wireless80211)
+            .SelectMany(item => item.Properties.UnicastAddresses
+                .Where(address => IsPrivateAddress(address.Address) && address.PrefixLength is > 0 and <= 32)
+                .Select(address => new CastInterface(address.Address, item.Ipv4Index,
+                    address.PrefixLength, item.Adapter.Name)))
+            .DistinctBy(network => network.Address)
+            .ToArray();
+    }
 
     private static bool IsPrivateAddress(IPAddress address)
     {

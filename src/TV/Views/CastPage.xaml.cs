@@ -90,18 +90,28 @@ public sealed partial class CastPage : Page, IDisposable
 
     private async void OnUnloaded(object sender, RoutedEventArgs args)
     {
-        MotionService.Changed -= OnMotionPreferenceChanged;
-        Player.VideoOutputRequested -= OnVideoOutputRequested;
-        Player.SnapshotUpdated -= OnSnapshotUpdated;
-        Player.MusicPresentationRequested -= OnMusicRequested;
-        await StopAsync();
-        if (_video is { } video)
+        try
         {
-            video.Initialized -= OnVideoInitialized;
-            video.MediaPlayer = null;
-            VideoStage.Children.Clear();
-            _video = null;
-            _videoAttached = false;
+            MotionService.Changed -= OnMotionPreferenceChanged;
+            Player.VideoOutputRequested -= OnVideoOutputRequested;
+            Player.SnapshotUpdated -= OnSnapshotUpdated;
+            Player.MusicPresentationRequested -= OnMusicRequested;
+            _statusClock.Stop();
+            _hideClock.Stop();
+            await StopAsync();
+            if (_video is { } video)
+            {
+                video.Initialized -= OnVideoInitialized;
+                video.MediaPlayer = null;
+                VideoStage.Children.Clear();
+                _video = null;
+                _videoAttached = false;
+            }
+            Dispose();
+        }
+        catch (Exception ex)
+        {
+            Diagnostics.Log($"投屏页卸载清理失败: {ex.GetType().Name}");
         }
     }
 

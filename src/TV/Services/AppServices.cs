@@ -258,6 +258,7 @@ public sealed class AppServices : IDisposable
         if (_cloud.IsValueCreated) DisposeStep("cloud", _cloud.Value.Dispose);
         if (_config.IsValueCreated) DisposeStep("config", _config.Value.Dispose);
         if (_repoPacks.IsValueCreated) DisposeStep("repoPacks", _repoPacks.Value.Dispose);
+        if (_nativeVod.IsValueCreated) DisposeStep("nativeVod", _nativeVod.Value.Dispose);
         if (_spiderRuntime.IsValueCreated) DisposeStep("spiderRuntime", _spiderRuntime.Value.Dispose);
         if (_epg.IsValueCreated) DisposeStep("epg", _epg.Value.Dispose);
         if (_douban.IsValueCreated) DisposeStep("douban", _douban.Value.Dispose);

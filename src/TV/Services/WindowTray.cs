@@ -93,6 +93,7 @@ internal sealed class WindowTray : IDisposable
     public bool IsHidden => _hidden;
     public bool IsEndingSession { get; private set; }
     public event EventHandler? VisibilityChanged;
+    public event Action? EndingSession;
 
     public void Restore()
     {
@@ -184,7 +185,11 @@ internal sealed class WindowTray : IDisposable
         if (message == WmEndSession)
         {
             IsEndingSession = wParam != 0;
-            if (IsEndingSession) _dispatcher.TryEnqueue(() => _exit());
+            if (IsEndingSession)
+            {
+                try { EndingSession?.Invoke(); } catch { }
+                _dispatcher.TryEnqueue(() => _exit());
+            }
             return 0;
         }
         if (message == WmEraseBkgnd && _useBlackBackground && window == _window && wParam != 0)

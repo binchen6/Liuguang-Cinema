@@ -12,7 +12,7 @@ internal sealed record EpgProgram(string ChannelId, string Title, string Descrip
 
 public sealed class EpgService : IDisposable
 {
-    private sealed record Cache(DateTimeOffset LoadedAt, List<EpgProgram> Programs);
+    private sealed record Cache(DateTimeOffset LoadedAt, List<EpgProgram> Programs, Dictionary<string, List<string>> NameToChannelIds);
     private readonly SourceHttpClient _http;
     private readonly Dictionary<string, Cache> _cache = new(StringComparer.Ordinal);
     private readonly ConcurrentDictionary<string, Lazy<Task<Cache>>> _pending = new(StringComparer.Ordinal);
@@ -32,9 +32,8 @@ public sealed class EpgService : IDisposable
         if (Interlocked.Exchange(ref _disposed, 1) == 0)
         {
             _lifetime.Cancel();
-            _lifetime.Dispose();
         }
-        // Active readers still need the managed lock and lifetime token to unwind.
+        // Keep _lifetime and _lock alive so in-flight HTTP/cache readers unwind cleanly without ObjectDisposedException.
     }
 
     public async Task<string?> GetCurrentProgramAsync(LiveChannel channel, CancellationToken cancellationToken = default)
@@ -66,7 +65,19 @@ public sealed class EpgService : IDisposable
         }
         var now = DateTimeOffset.UtcNow;
         var earliest = now.AddDays(-(channel.Archive?.Days ?? 1));
-        foreach (var id in new[] { channel.EpgId, name, channel.Name }.Where(id => id.Length > 0).Distinct(StringComparer.OrdinalIgnoreCase))
+        var candidateIds = new List<string>();
+        var seenIds = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        foreach (var rawId in new[] { channel.EpgId, name, channel.Name })
+        {
+            if (string.IsNullOrWhiteSpace(rawId)) continue;
+            if (seenIds.Add(rawId)) candidateIds.Add(rawId);
+            if (cache.NameToChannelIds.TryGetValue(rawId, out var mappedIds))
+            {
+                foreach (var mapped in mappedIds)
+                    if (seenIds.Add(mapped)) candidateIds.Add(mapped);
+            }
+        }
+        foreach (var id in candidateIds)
         {
             var schedule = cache.Programs.Where(program => program.ChannelId.Equals(id, StringComparison.OrdinalIgnoreCase) &&
                 program.End > earliest && program.Start < now.AddDays(2)).OrderBy(program => program.Start).ToArray();
@@ -79,7 +90,8 @@ public sealed class EpgService : IDisposable
     {
         var payload = await _http.GetBytesAsync(url, cancellationToken: _lifetimeToken, scopeRedirectHeaders: true).ConfigureAwait(false);
         var loadedAt = DateTimeOffset.UtcNow;
-        var cache = new Cache(loadedAt, Parse(payload.Content, loadedAt));
+        var (programs, nameMap) = Parse(payload.Content, loadedAt);
+        var cache = new Cache(loadedAt, programs, nameMap);
         await _lock.WaitAsync(_lifetimeToken).ConfigureAwait(false);
         try
         {
@@ -91,7 +103,7 @@ public sealed class EpgService : IDisposable
         return cache;
     }
 
-    private static List<EpgProgram> Parse(byte[] xml, DateTimeOffset loadedAt)
+    internal static (List<EpgProgram> Programs, Dictionary<string, List<string>> NameToChannelIds) Parse(byte[] xml, DateTimeOffset loadedAt)
     {
         using var data = new MemoryStream(xml, writable: false);
         using Stream stream = xml is [0x1f, 0x8b, ..] ? new GZipStream(data, CompressionMode.Decompress) : data;
@@ -102,22 +114,44 @@ public sealed class EpgService : IDisposable
             MaxCharactersInDocument = 32 * 1024 * 1024
         });
         var result = new List<EpgProgram>();
+        var nameMap = new Dictionary<string, List<string>>(StringComparer.OrdinalIgnoreCase);
         var first = loadedAt.AddDays(-14);
         var last = loadedAt.AddDays(2).AddMinutes(10);
         while (reader.Read())
         {
-            if (reader.NodeType != XmlNodeType.Element || reader.Name != "programme") continue;
+            if (reader.NodeType != XmlNodeType.Element) continue;
+            if (reader.Name == "channel")
+            {
+                var channelId = reader.GetAttribute("id")?.Trim() ?? string.Empty;
+                if (channelId.Length == 0) continue;
+                using var subtree = reader.ReadSubtree();
+                subtree.MoveToContent();
+                var element = XElement.Load(subtree);
+                foreach (var display in element.Elements("display-name"))
+                {
+                    var label = display.Value.Trim();
+                    if (label.Length == 0) continue;
+                    if (!nameMap.TryGetValue(label, out var ids))
+                    {
+                        ids = [];
+                        nameMap[label] = ids;
+                    }
+                    if (!ids.Contains(channelId, StringComparer.OrdinalIgnoreCase)) ids.Add(channelId);
+                }
+                continue;
+            }
+            if (reader.Name != "programme") continue;
             var channel = reader.GetAttribute("channel") ?? string.Empty;
             var start = ParseTime(reader.GetAttribute("start"));
             var end = ParseTime(reader.GetAttribute("stop"));
             if (channel.Length == 0 || start == default || end <= start || end <= first || start > last) continue;
-            using var subtree = reader.ReadSubtree();
-            subtree.MoveToContent();
-            var element = XElement.Load(subtree);
-            result.Add(new EpgProgram(channel, element.Element("title")?.Value.Trim() ?? string.Empty,
-                element.Element("desc")?.Value.Trim() ?? string.Empty, start, end));
+            using var progSubtree = reader.ReadSubtree();
+            progSubtree.MoveToContent();
+            var progElement = XElement.Load(progSubtree);
+            result.Add(new EpgProgram(channel, progElement.Element("title")?.Value.Trim() ?? string.Empty,
+                progElement.Element("desc")?.Value.Trim() ?? string.Empty, start, end));
         }
-        return result;
+        return (result, nameMap);
     }
 
     private static DateTimeOffset ParseTime(string? value)

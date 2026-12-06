@@ -28,7 +28,10 @@ public sealed class BaiduCloudProvider : ICloudDriveProvider, IDisposable
 
     public void Dispose() => _saveLock.Dispose();
 
-    private sealed record ShareContext(string NumericShareId, string Uk, string Sign, string Timestamp, string BdsToken, string Cookie);
+    private sealed record ShareContext(string NumericShareId, string Uk, string Sign, string Timestamp, string BdsToken, string Cookie)
+    {
+        public long LastAccessedTicks = Environment.TickCount64;
+    }
 
     public CloudProviderKind Kind => CloudProviderKind.Baidu;
     public bool CanHandle(string url) => CloudShareLink.TryParse(url, out var link) && link.Provider == Kind;
@@ -99,7 +102,9 @@ public sealed class BaiduCloudProvider : ICloudDriveProvider, IDisposable
                     link.Passcode, link.FolderId, directory);
                 if (CloudSubtitleFiles.IsSubtitle(name)) subtitles.Add(file);
                 else if (IsMedia(name)) files.Add(file);
+                context.LastAccessedTicks = Environment.TickCount64;
                 _shareContexts[$"{link.ShareId}/{id}"] = context;
+                if (_shareContexts.Count > 512) EvictOldestShareContexts($"{link.ShareId}/{id}");
             }
             if (list.GetArrayLength() < 200) break;
         }
@@ -130,6 +135,7 @@ public sealed class BaiduCloudProvider : ICloudDriveProvider, IDisposable
     {
         if (!_shareContexts.TryGetValue($"{file.ShareId}/{file.FileId}", out var context))
             throw new InvalidDataException("百度分享会话已过期，请重新打开详情。");
+        context.LastAccessedTicks = Environment.TickCount64;
         var account = AccountKey(credential);
         var settingKey = $"cloud.saved.Baidu.{account}/{file.ShareId}/{file.FileId}";
         var stored = await _database.GetSettingAsync(settingKey, cancellationToken).ConfigureAwait(false);
@@ -149,10 +155,23 @@ public sealed class BaiduCloudProvider : ICloudDriveProvider, IDisposable
             var saved = await FindSavedFileAsync(file.Name, file.Size, credential, cancellationToken).ConfigureAwait(false);
             if (saved.Length == 0) throw new InvalidDataException("百度转存后未找到播放文件，请在我的云盘中确认。");
             await _database.SetSettingAsync(settingKey, saved, cancellationToken).ConfigureAwait(false);
-            if (_shareContexts.Count > 512) _shareContexts.Clear();
+            if (_shareContexts.Count > 512) EvictOldestShareContexts($"{file.ShareId}/{file.FileId}");
             return saved;
         }
         finally { _saveLock.Release(); }
+    }
+
+    private void EvictOldestShareContexts(string keepKey)
+    {
+        var removeCount = _shareContexts.Count - 256;
+        if (removeCount <= 0) return;
+        foreach (var pair in _shareContexts
+            .Where(p => !string.Equals(p.Key, keepKey, StringComparison.Ordinal))
+            .OrderBy(p => p.Value.LastAccessedTicks)
+            .Take(removeCount))
+        {
+            _shareContexts.TryRemove(pair.Key, out _);
+        }
     }
 
     private async Task EnsureSaveDirectoryAsync(string credential, CancellationToken cancellationToken)

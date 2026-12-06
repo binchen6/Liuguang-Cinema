@@ -73,6 +73,11 @@ public sealed partial class AppUpdateService : IDisposable
     }
 
     public Version CurrentVersion { get; }
+    public string CurrentDisplayVersion => typeof(AppUpdateService).Assembly
+        .GetCustomAttributes(typeof(System.Reflection.AssemblyInformationalVersionAttribute), false)
+        .OfType<System.Reflection.AssemblyInformationalVersionAttribute>()
+        .Select(a => a.InformationalVersion.Split('+')[0].Trim())
+        .FirstOrDefault(v => v.Length > 0) ?? CurrentVersion.ToString(3);
     internal static bool CurrentIsPrerelease => typeof(AppUpdateService).Assembly
         .GetCustomAttributes(typeof(System.Reflection.AssemblyInformationalVersionAttribute), false)
         .OfType<System.Reflection.AssemblyInformationalVersionAttribute>().Any(a => a.InformationalVersion.Split('+')[0].Contains('-'));
@@ -256,7 +261,7 @@ public sealed partial class AppUpdateService : IDisposable
     }
 
     public AppUpdatePackage SelectPackage(AppUpdateRelease release, bool allowIncremental = true) =>
-        SelectPackageCore(release, allowIncremental, CurrentVersion, AppContext.BaseDirectory, AppPaths.UpdateCache);
+        SelectPackageCore(release, allowIncremental, CurrentVersion, AppContext.BaseDirectory, AppPaths.Root);
 
     internal static AppUpdatePackage SelectPackageCore(
         AppUpdateRelease release,
@@ -413,7 +418,7 @@ public sealed partial class AppUpdateService : IDisposable
     }
 
     public void RecordInstallAttempt(AppUpdatePackage package, Version targetVersion) =>
-        RecordInstallAttemptCore(package.Incremental, CurrentVersion.ToString(3), targetVersion.ToString(3), AppPaths.UpdateCache);
+        RecordInstallAttemptCore(package.Incremental, CurrentVersion.ToString(3), targetVersion.ToString(3), AppPaths.Root);
 
     internal static void RecordInstallAttemptCore(bool incremental, string currentVersion, string targetVersion, string? updateCacheDirectory)
     {

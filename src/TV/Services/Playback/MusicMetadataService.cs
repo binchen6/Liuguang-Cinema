@@ -275,7 +275,7 @@ internal sealed partial class MusicMetadataService(SourceHttpClient http)
     {
         try { return await load().ConfigureAwait(false); }
         catch (Exception ex) when (!token.IsCancellationRequested &&
-            ex is IOException or UnauthorizedAccessException or HttpRequestException or OperationCanceledException or JsonException or InvalidDataException) { return null; }
+            ex is IOException or UnauthorizedAccessException or HttpRequestException or OperationCanceledException or TimeoutException or JsonException or InvalidDataException) { return null; }
     }
 
     private static string? ReadString(JsonElement item, string key) =>

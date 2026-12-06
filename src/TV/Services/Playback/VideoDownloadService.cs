@@ -23,7 +23,7 @@ public sealed partial class VideoDownloadService : IDisposable
     public async Task<string> GetExtensionAsync(PlaybackRequest request, CancellationToken token)
     {
         if (request.Magnet is { } magnet) return Path.GetExtension(magnet.FileName).ToLowerInvariant();
-        using var response = await OpenAsync(new Uri(request.Url), request.Headers, token).ConfigureAwait(false);
+        using var response = await ProbeHeadersAsync(new Uri(request.Url), request.Headers, token).ConfigureAwait(false);
         var uri = response.RequestMessage!.RequestUri!;
         var contentType = response.Content.Headers.ContentType?.MediaType;
         if (HlsManifest.IsPlaylist(uri.AbsoluteUri, contentType)) return ".m3u8";
@@ -42,6 +42,18 @@ public sealed partial class VideoDownloadService : IDisposable
         };
     }
 
+    private async Task<HttpResponseMessage> ProbeHeadersAsync(Uri uri, IReadOnlyDictionary<string, string> headers, CancellationToken token)
+    {
+        try
+        {
+            return await OpenAsync(uri, headers, token, method: HttpMethod.Head).ConfigureAwait(false);
+        }
+        catch (HttpRequestException ex) when (ex.StatusCode is HttpStatusCode.MethodNotAllowed or HttpStatusCode.NotImplemented or HttpStatusCode.Forbidden or HttpStatusCode.BadRequest)
+        {
+            return await OpenAsync(uri, headers, token, probeByteRange: true).ConfigureAwait(false);
+        }
+    }
+
     public Task SaveAsync(PlaybackRequest request, string destination, IProgress<double> progress, CancellationToken token) =>
         SaveCoreAsync(new Uri(request.Url), request, destination, progress, token);
 
@@ -52,6 +64,7 @@ public sealed partial class VideoDownloadService : IDisposable
     {
         var temporary = destination + "." + Guid.NewGuid().ToString("N") + ".partial";
         string? assets = null;
+        var previousAssets = FindReferencedHlsAssetDirectories(destination);
         var committed = false;
         try
         {
@@ -82,6 +95,14 @@ public sealed partial class VideoDownloadService : IDisposable
             token.ThrowIfCancellationRequested();
             File.Move(temporary, destination, true);
             committed = true;
+            foreach (var staleDir in previousAssets)
+            {
+                if (!string.Equals(staleDir, assets, StringComparison.OrdinalIgnoreCase) && Directory.Exists(staleDir))
+                {
+                    try { Directory.Delete(staleDir, true); }
+                    catch (Exception ex) when (ex is IOException or UnauthorizedAccessException) { Diagnostics.Log($"旧分片目录清理失败: {ex.GetType().Name}"); }
+                }
+            }
             progress.Report(100);
         }
         finally
@@ -108,22 +129,15 @@ public sealed partial class VideoDownloadService : IDisposable
             throw new NotSupportedException("当前直播或仍在更新的视频无法下载。");
 
         var prefix = root ? Path.GetFileName(assets) + "/" : "";
-        var resourceCount = Math.Max(1, lines.Count(line => line.Length > 0 && (!line.StartsWith('#') || UriAttribute().IsMatch(line))));
-        var completedResources = 0;
-        void ReportProgress()
-        {
-            if (!master) progress.Report(Math.Min(99, ++completedResources * 100d / resourceCount));
-        }
         var segmentExtension = lines.Any(line => line.StartsWith("#EXT-X-MAP:", StringComparison.Ordinal)) ? ".m4s" : ".ts";
+        var jobs = new List<(int LineIndex, string RawUri, string DefaultExt, int AttrStart, int AttrLen)>();
         for (var index = 0; index < lines.Length; index++)
         {
             var line = lines[index];
             if (line.Length == 0) continue;
             if (!line.StartsWith('#'))
             {
-                lines[index] = prefix + await SaveResourceAsync(line, master ? ".m3u8" : segmentExtension,
-                    baseUri, origin, assets, files, headers, progress, depth, token).ConfigureAwait(false);
-                ReportProgress();
+                jobs.Add((index, line, master ? ".m3u8" : segmentExtension, -1, 0));
                 continue;
             }
             var uriAttribute = UriAttribute().Match(line);
@@ -132,26 +146,84 @@ public sealed partial class VideoDownloadService : IDisposable
             if (uri.StartsWith("data:", StringComparison.OrdinalIgnoreCase)) continue;
             var extension = line.StartsWith("#EXT-X-MEDIA:", StringComparison.Ordinal) ? ".m3u8"
                 : line.StartsWith("#EXT-X-MAP:", StringComparison.Ordinal) ? ".mp4" : ".key";
-            var local = await SaveResourceAsync(uri, extension, baseUri, origin, assets, files, headers, progress, depth, token).ConfigureAwait(false);
-            lines[index] = line.Remove(uriAttribute.Groups[1].Index, uri.Length).Insert(uriAttribute.Groups[1].Index, prefix + local);
-            ReportProgress();
+            jobs.Add((index, uri, extension, uriAttribute.Groups[1].Index, uri.Length));
         }
+        var resourceCount = Math.Max(1, jobs.Count);
+        var completedResources = 0;
+        void ReportProgress()
+        {
+            if (!master) progress.Report(Math.Min(99, Interlocked.Increment(ref completedResources) * 100d / resourceCount));
+        }
+
+        if (master)
+        {
+            foreach (var job in jobs)
+            {
+                var local = await SaveResourceWithRetryAsync(job.RawUri, job.DefaultExt, baseUri, origin, assets, files, headers, progress, depth, token).ConfigureAwait(false);
+                lines[job.LineIndex] = job.AttrStart < 0
+                    ? prefix + local
+                    : lines[job.LineIndex].Remove(job.AttrStart, job.AttrLen).Insert(job.AttrStart, prefix + local);
+                ReportProgress();
+            }
+            return lines;
+        }
+
+        using var gate = new SemaphoreSlim(4, 4);
+        var tasks = jobs.Select(async job =>
+        {
+            await gate.WaitAsync(token).ConfigureAwait(false);
+            try
+            {
+                var local = await SaveResourceWithRetryAsync(job.RawUri, job.DefaultExt, baseUri, origin, assets, files, headers, progress, depth, token).ConfigureAwait(false);
+                lines[job.LineIndex] = job.AttrStart < 0
+                    ? prefix + local
+                    : lines[job.LineIndex].Remove(job.AttrStart, job.AttrLen).Insert(job.AttrStart, prefix + local);
+                ReportProgress();
+            }
+            finally { gate.Release(); }
+        }).ToArray();
+        await Task.WhenAll(tasks).ConfigureAwait(false);
         return lines;
+    }
+
+    private async Task<string> SaveResourceWithRetryAsync(string value, string defaultExtension, Uri baseUri, Uri origin, string assets, Dictionary<Uri, string> files,
+        IReadOnlyDictionary<string, string> headers, IProgress<double> progress, int depth, CancellationToken token)
+    {
+        for (var attempt = 0; ; attempt++)
+        {
+            try
+            {
+                return await SaveResourceAsync(value, defaultExtension, baseUri, origin, assets, files, headers, progress, depth, token).ConfigureAwait(false);
+            }
+            catch (Exception ex) when (attempt < 2 && !token.IsCancellationRequested &&
+                ex is HttpRequestException or IOException or TaskCanceledException)
+            {
+                await Task.Delay(attempt == 0 ? 500 : 1500, token).ConfigureAwait(false);
+            }
+        }
     }
 
     private async Task<string> SaveResourceAsync(string value, string defaultExtension, Uri baseUri, Uri origin, string assets, Dictionary<Uri, string> files,
         IReadOnlyDictionary<string, string> headers, IProgress<double> progress, int depth, CancellationToken token)
     {
         var uri = new Uri(baseUri, value);
-        if (files.TryGetValue(uri, out var cached)) return cached;
-        if (files.Count >= 20_000) throw new InvalidDataException("播放列表包含过多文件。");
+        lock (files)
+        {
+            if (files.TryGetValue(uri, out var cached)) return cached;
+            if (files.Count >= 20_000) throw new InvalidDataException("播放列表包含过多文件。");
+        }
         using var response = await OpenAsync(uri, headers, token, origin).ConfigureAwait(false);
         var effective = response.RequestMessage!.RequestUri!;
         var playlist = defaultExtension == ".m3u8" || HlsManifest.IsPlaylist(effective.AbsoluteUri, response.Content.Headers.ContentType?.MediaType);
         var extension = playlist ? ".m3u8" : Path.GetExtension(effective.AbsolutePath);
         if (extension.Length is 0 or > 8 || extension.Any(c => !char.IsAsciiLetterOrDigit(c) && c != '.')) extension = defaultExtension;
-        var filename = $"{files.Count:D6}{extension}";
-        files.Add(uri, filename);
+        string filename;
+        lock (files)
+        {
+            if (files.TryGetValue(uri, out var raced)) return raced;
+            filename = $"{files.Count:D6}{extension}";
+            files.Add(uri, filename);
+        }
         var path = Path.Combine(assets, filename);
         if (playlist)
         {
@@ -159,22 +231,66 @@ public sealed partial class VideoDownloadService : IDisposable
             var updated = await MaterializeAsync(lines, effective, origin, assets, files, headers, progress, depth + 1, false, token).ConfigureAwait(false);
             await File.WriteAllLinesAsync(path, updated, new UTF8Encoding(false), token).ConfigureAwait(false);
         }
-        else await CopyAsync(response, path, null, token).ConfigureAwait(false);
+        else
+        {
+            var partPath = path + "." + Guid.NewGuid().ToString("N")[..8] + ".tmp";
+            try
+            {
+                await CopyAsync(response, partPath, null, token).ConfigureAwait(false);
+                File.Move(partPath, path, overwrite: true);
+            }
+            catch
+            {
+                try { if (File.Exists(partPath)) File.Delete(partPath); } catch { }
+                lock (files) { files.Remove(uri); }
+                throw;
+            }
+        }
         return filename;
     }
 
-    private async Task<HttpResponseMessage> OpenAsync(Uri uri, IReadOnlyDictionary<string, string> headers, CancellationToken token, Uri? origin = null)
+    private static List<string> FindReferencedHlsAssetDirectories(string m3u8Path)
+    {
+        var dirs = new List<string>();
+        if (!m3u8Path.EndsWith(".m3u8", StringComparison.OrdinalIgnoreCase) || !File.Exists(m3u8Path)) return dirs;
+        try
+        {
+            var root = Path.GetDirectoryName(Path.GetFullPath(m3u8Path));
+            if (string.IsNullOrEmpty(root)) return dirs;
+            var rootPrefix = Path.TrimEndingDirectorySeparator(root) + Path.DirectorySeparatorChar;
+            var seen = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+            foreach (var rawLine in File.ReadLines(m3u8Path).Take(100))
+            {
+                var line = rawLine.Trim();
+                if (line.Length == 0 || line.StartsWith('#')) continue;
+                var slash = line.IndexOf('/');
+                if (slash <= 0) continue;
+                var folder = line[..slash];
+                if (!folder.StartsWith("media-", StringComparison.OrdinalIgnoreCase)) continue;
+                var full = Path.GetFullPath(Path.Combine(root, folder));
+                if (full.StartsWith(rootPrefix, StringComparison.OrdinalIgnoreCase) && seen.Add(full))
+                    dirs.Add(full);
+            }
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException) { }
+        return dirs;
+    }
+
+    private async Task<HttpResponseMessage> OpenAsync(Uri uri, IReadOnlyDictionary<string, string> headers, CancellationToken token, Uri? origin = null, HttpMethod? method = null, bool probeByteRange = false)
     {
         origin ??= uri;
+        method ??= HttpMethod.Get;
         if (uri.Scheme is not ("http" or "https") || uri.UserInfo.Length > 0) throw new NotSupportedException("当前地址不支持另存。");
         using var timeout = CancellationTokenSource.CreateLinkedTokenSource(token);
         timeout.CancelAfter(TimeSpan.FromSeconds(20));
         var target = uri;
         for (var redirects = 0; ; redirects++)
         {
-            using var request = new HttpRequestMessage(HttpMethod.Get, target);
+            using var request = new HttpRequestMessage(method, target);
             foreach (var (key, value) in MediaRequestHeaders.ForTarget(headers, origin, target))
                 if (!key.Equals("Host", StringComparison.OrdinalIgnoreCase)) request.Headers.TryAddWithoutValidation(key, value);
+            if (probeByteRange)
+                request.Headers.Range = new System.Net.Http.Headers.RangeHeaderValue(0, 0);
             var response = await _client.SendAsync(request, HttpCompletionOption.ResponseHeadersRead, timeout.Token).ConfigureAwait(false);
             if ((int)response.StatusCode is 301 or 302 or 303 or 307 or 308 && response.Headers.Location is not null)
             {
@@ -188,12 +304,13 @@ public sealed partial class VideoDownloadService : IDisposable
                 }
                 continue;
             }
-            if (response.StatusCode == HttpStatusCode.PartialContent && !CoversEntireMedia(response))
+            if (!probeByteRange && method == HttpMethod.Get && response.StatusCode == HttpStatusCode.PartialContent && !CoversEntireMedia(response))
             {
                 response.Dispose();
                 throw new EndOfStreamException("服务器只返回了部分媒体内容，无法保存完整文件。");
             }
-            if (response.IsSuccessStatusCode && response.Content.Headers.ContentType?.MediaType is not ("text/html" or "application/json"))
+            var mediaType = response.Content.Headers.ContentType?.MediaType;
+            if (response.IsSuccessStatusCode && mediaType is not ("text/html" or "application/json" or "application/xml" or "text/xml"))
                 return response;
             using (response)
             {

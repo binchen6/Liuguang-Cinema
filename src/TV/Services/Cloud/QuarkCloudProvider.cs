@@ -620,31 +620,49 @@ public sealed class QuarkCloudProvider : ICloudDriveProvider, IDisposable
     private async Task<(CloudHttpResult Result, string RequestCookie)> SendAuthenticatedAsync(
         HttpMethod method, string url, object? json, string seed, CancellationToken cancellationToken)
     {
-        // Each authenticated response can rotate cookies. Apply it before the next request or account change.
+        string requestCookie;
         await _jarLock.WaitAsync(cancellationToken).ConfigureAwait(false);
         try
         {
             if (!string.Equals(_seed, seed, StringComparison.Ordinal))
                 throw new InvalidOperationException("网盘账号已变更，请重新发起操作。");
-            var requestCookie = _jar.ToHeader();
-            var result = await _http.SendAsync(method, url, json, HeadersForCookie(requestCookie), cancellationToken: cancellationToken).ConfigureAwait(false);
-            if ((int)result.StatusCode < 400 && result.Cookies.Count > 0) _jar.Absorb(result.Cookies);
-            var merged = _jar.ToHeader();
-            if (merged.Length > 0 && !string.Equals(merged, _persisted, StringComparison.Ordinal))
-            {
-                try
-                {
-                    await _database.SetSettingAsync(CredentialKey, SecretStore.Protect(merged), cancellationToken).ConfigureAwait(false);
-                    _persisted = merged;
-                }
-                catch (Exception ex) when (!cancellationToken.IsCancellationRequested)
-                {
-                    Diagnostics.Log($"{Kind} 会话 Cookie 保存失败：{ex.GetType().Name}");
-                }
-            }
-            return (result, requestCookie);
+            requestCookie = _jar.ToHeader();
         }
         finally { _jarLock.Release(); }
+
+        // Release _jarLock across the HTTP round-trip so concurrent folder/playback requests never stall for 25s.
+        var result = await _http.SendAsync(method, url, json, HeadersForCookie(requestCookie), cancellationToken: cancellationToken).ConfigureAwait(false);
+
+        string merged;
+        string? toPersist = null;
+        await _jarLock.WaitAsync(cancellationToken).ConfigureAwait(false);
+        try
+        {
+            if (!string.Equals(_seed, seed, StringComparison.Ordinal))
+                return (result, requestCookie);
+            if ((int)result.StatusCode < 400 && result.Cookies.Count > 0) _jar.Absorb(result.Cookies);
+            merged = _jar.ToHeader();
+            if (merged.Length > 0 && !string.Equals(merged, _persisted, StringComparison.Ordinal))
+            {
+                _persisted = merged;
+                toPersist = merged;
+            }
+        }
+        finally { _jarLock.Release(); }
+
+        if (toPersist is not null)
+        {
+            try
+            {
+                await _database.SetSettingAsync(CredentialKey, SecretStore.Protect(toPersist), cancellationToken).ConfigureAwait(false);
+            }
+            catch (Exception ex) when (!cancellationToken.IsCancellationRequested)
+            {
+                Diagnostics.Log($"{Kind} 会话 Cookie 保存失败：{ex.GetType().Name}");
+            }
+        }
+        // Return requestCookie (bound to the signed download URL from this API call); rotated cookies in _jar apply to subsequent API calls.
+        return (result, requestCookie);
     }
 
     private static bool IsMissingFileError(string message) =>

@@ -255,7 +255,7 @@ public sealed partial class SettingsViewModel : ObservableObject, IDisposable
         {
             AvailableUpdate = await _services.Updates.CheckAsync();
             UpdateStatus = AvailableUpdate is null
-                ? $"当前已是最新版本（{_services.Updates.CurrentVersion.ToString(3)}）"
+                ? $"当前已是最新版本（{_services.Updates.CurrentDisplayVersion}）"
                 : $"发现新版本 {AvailableUpdate.Version.ToString(3)}，可下载安装";
             if (AvailableUpdate is not null) await App.Window.ShowUpdateAsync(AvailableUpdate);
         }

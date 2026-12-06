@@ -2,13 +2,20 @@ using Microsoft.UI.Xaml;
 using Microsoft.UI.Xaml.Controls;
 using TV.Controls;
 using TV.Models;
+using TV.Services;
 using TV.ViewModels;
 
 namespace TV.Views;
 
 public sealed partial class LibraryPage : Page
 {
-    private async void OnOpenMagnetClick(object sender, RoutedEventArgs e) => await App.Window.OpenMagnetDialogAsync();
+    private bool _dialogOpen;
+
+    private async void OnOpenMagnetClick(object sender, RoutedEventArgs e)
+    {
+        try { await App.Window.OpenMagnetDialogAsync(); }
+        catch (Exception ex) { Diagnostics.Log($"打开磁力链接对话框失败: {ex.GetType().Name}"); }
+    }
 
     private readonly NavigationRailController _segmentNav;
 
@@ -29,13 +36,17 @@ public sealed partial class LibraryPage : Page
 
     private async void OnLoaded(object sender, RoutedEventArgs e)
     {
-        MotionService.StaggerEntrance(offsetY: 12, stepMs: 35, HeaderGrid, SegmentTrack, ContentHost);
-        if (SegmentList.SelectedIndex != ViewModel.SelectedTab)
-            SegmentList.SelectedIndex = Math.Clamp(ViewModel.SelectedTab, 0, 4);
-        _segmentNav.Sync(animate: false);
-        UpdateVisibleCoverLayout();
-        await ViewModel.LoadCommand.ExecuteAsync(null);
-        UpdateVisibleCoverLayout();
+        try
+        {
+            MotionService.StaggerEntrance(offsetY: 12, stepMs: 35, HeaderGrid, SegmentTrack, ContentHost);
+            if (SegmentList.SelectedIndex != ViewModel.SelectedTab)
+                SegmentList.SelectedIndex = Math.Clamp(ViewModel.SelectedTab, 0, 4);
+            _segmentNav.Sync(animate: false);
+            UpdateVisibleCoverLayout();
+            await ViewModel.LoadCommand.ExecuteAsync(null);
+            UpdateVisibleCoverLayout();
+        }
+        catch (Exception ex) { Diagnostics.Log($"媒体库页面加载失败: {ex.GetType().Name}"); }
     }
 
     private void OnCoverGridLoaded(object sender, RoutedEventArgs e)
@@ -132,17 +143,24 @@ public sealed partial class LibraryPage : Page
 
     private async void OnDeleteSelectedHistoryClick(object sender, RoutedEventArgs e)
     {
+        if (_dialogOpen) return;
         var selected = HistoryGrid.SelectedItems.OfType<HistoryEntry>().ToArray();
         if (selected.Length == 0 || XamlRoot is null) return;
-        var dialog = DialogKit.CreateConfirm(
-            XamlRoot,
-            $"删除 {selected.Length} 条观看记录？",
-            "这些记录的播放进度与已看集数将一并清除。",
-            "删除",
-            eyebrow: "COLLECTION · 观看记录",
-            theme: ActualTheme);
-        if (await dialog.ShowAsync() == ContentDialogResult.Primary && await ViewModel.DeleteHistoryEntriesAsync(selected))
-            SetHistoryEditMode(false);
+        _dialogOpen = true;
+        try
+        {
+            var dialog = DialogKit.CreateConfirm(
+                XamlRoot,
+                $"删除 {selected.Length} 条观看记录？",
+                "这些记录的播放进度与已看集数将一并清除。",
+                "删除",
+                eyebrow: "COLLECTION · 观看记录",
+                theme: ActualTheme);
+            if (await dialog.ShowAsync() == ContentDialogResult.Primary && await ViewModel.DeleteHistoryEntriesAsync(selected))
+                SetHistoryEditMode(false);
+        }
+        catch (Exception ex) { Diagnostics.Log($"删除观看记录对话框异常: {ex.GetType().Name}"); }
+        finally { _dialogOpen = false; }
     }
 
     private void OnHistoryClick(object sender, ItemClickEventArgs e) => ViewModel.OpenHistoryCommand.Execute(e.ClickedItem as HistoryEntry);
@@ -175,30 +193,37 @@ public sealed partial class LibraryPage : Page
 
     private async Task ShowWatchedEpisodesAsync(HistoryEntry entry)
     {
-        var episodes = await ViewModel.GetWatchedEpisodesAsync(entry);
-        if (!IsLoaded || XamlRoot is not { } root) return;
-        if (episodes.Count == 0)
+        if (_dialogOpen) return;
+        _dialogOpen = true;
+        try
         {
-            var message = DialogKit.CreatePrompt(root, "已观看剧集", new TextBlock { Text = "暂无分集记录。" },
-                hint: null, primaryText: "", closeText: "关闭", theme: ActualTheme);
-            await message.ShowAsync();
-            return;
-        }
-        var list = new ListView { MaxHeight = Math.Clamp(root.Size.Height - 210, 140, 380), SelectionMode = ListViewSelectionMode.Single };
-        foreach (var episode in episodes)
-        {
-            var position = TimeSpan.FromMilliseconds(HistoryEntry.ResumePosition(episode.PositionMs, 0));
-            var name = string.IsNullOrWhiteSpace(episode.Name) ? $"第 {episode.EpisodeIndex + 1} 集" : episode.Name;
-            list.Items.Add(new ListViewItem
+            var episodes = await ViewModel.GetWatchedEpisodesAsync(entry);
+            if (!IsLoaded || XamlRoot is not { } root) return;
+            if (episodes.Count == 0)
             {
-                Content = new TextBlock { Text = $"{name} · {PlayerSeekBar.FormatTime(position)}", TextTrimming = TextTrimming.CharacterEllipsis },
-                Tag = episode
-            });
+                var message = DialogKit.CreatePrompt(root, "已观看剧集", new TextBlock { Text = "暂无分集记录。" },
+                    hint: null, primaryText: "", closeText: "关闭", theme: ActualTheme);
+                await message.ShowAsync();
+                return;
+            }
+            var list = new ListView { MaxHeight = Math.Clamp(root.Size.Height - 210, 140, 380), SelectionMode = ListViewSelectionMode.Single };
+            foreach (var episode in episodes)
+            {
+                var position = TimeSpan.FromMilliseconds(HistoryEntry.ResumePosition(episode.PositionMs, 0));
+                var name = string.IsNullOrWhiteSpace(episode.Name) ? $"第 {episode.EpisodeIndex + 1} 集" : episode.Name;
+                list.Items.Add(new ListViewItem
+                {
+                    Content = new TextBlock { Text = $"{name} · {PlayerSeekBar.FormatTime(position)}", TextTrimming = TextTrimming.CharacterEllipsis },
+                    Tag = episode
+                });
+            }
+            list.SelectedIndex = 0;
+            var dialog = DialogKit.CreatePrompt(root, "已观看剧集", list, hint: null, primaryText: "继续播放", theme: ActualTheme);
+            if (await dialog.ShowAsync() == ContentDialogResult.Primary && list.SelectedItem is ListViewItem { Tag: WatchedEpisode selected })
+                ViewModel.OpenWatchedEpisode(entry, selected);
         }
-        list.SelectedIndex = 0;
-        var dialog = DialogKit.CreatePrompt(root, "已观看剧集", list, hint: null, primaryText: "继续播放", theme: ActualTheme);
-        if (await dialog.ShowAsync() == ContentDialogResult.Primary && list.SelectedItem is ListViewItem { Tag: WatchedEpisode selected })
-            ViewModel.OpenWatchedEpisode(entry, selected);
+        catch (Exception ex) { Diagnostics.Log($"展示已观看剧集失败: {ex.GetType().Name}"); }
+        finally { _dialogOpen = false; }
     }
 
     private void OnFavoriteMenuClick(object sender, RoutedEventArgs e)
@@ -223,48 +248,75 @@ public sealed partial class LibraryPage : Page
 
     private void OnRemoveLocalFolderClick(object sender, RoutedEventArgs e) => ViewModel.RemoveLocalFolderCommand.Execute((sender as Button)?.Tag as string);
 
-    private async void OnAddMediaServerClick(object sender, RoutedEventArgs e) => await OpenMediaServerDialogAsync(null);
+    private async void OnAddMediaServerClick(object sender, RoutedEventArgs e)
+    {
+        try { await OpenMediaServerDialogAsync(null); }
+        catch (Exception ex) { Diagnostics.Log($"添加媒体服务器失败: {ex.GetType().Name}"); }
+    }
 
     private async void OnEditMediaServerClick(object sender, RoutedEventArgs e)
     {
-        if (ViewModel.SelectedMediaServer is { } current)
-            await OpenMediaServerDialogAsync(current);
+        try
+        {
+            if (ViewModel.SelectedMediaServer is { } current)
+                await OpenMediaServerDialogAsync(current);
+        }
+        catch (Exception ex) { Diagnostics.Log($"编辑媒体服务器失败: {ex.GetType().Name}"); }
     }
 
     private async Task OpenMediaServerDialogAsync(MediaServerConfig? editing)
     {
-        var dialog = new MediaServerDialog(ViewModel.MediaServerService, editing);
-        DialogKit.Configure(dialog, XamlRoot, ActualTheme, maxWidth: 540);
-        if (await dialog.ShowAsync() == ContentDialogResult.Primary && dialog.SavedServer is { } saved)
+        if (_dialogOpen || XamlRoot is null) return;
+        _dialogOpen = true;
+        try
         {
-            SegmentList.SelectedIndex = 4;
-            ViewModel.SelectedTab = 4;
-            await ViewModel.ReloadMediaServersAsync(saved.Id);
-            DispatcherQueue.TryEnqueue(UpdateVisibleCoverLayout);
+            var dialog = new MediaServerDialog(ViewModel.MediaServerService, editing);
+            DialogKit.Configure(dialog, XamlRoot, ActualTheme, maxWidth: 540);
+            if (await dialog.ShowAsync() == ContentDialogResult.Primary && dialog.SavedServer is { } saved)
+            {
+                SegmentList.SelectedIndex = 4;
+                ViewModel.SelectedTab = 4;
+                await ViewModel.ReloadMediaServersAsync(saved.Id);
+                DispatcherQueue.TryEnqueue(UpdateVisibleCoverLayout);
+            }
         }
+        finally { _dialogOpen = false; }
     }
 
     private async void OnRemoveMediaServerClick(object sender, RoutedEventArgs e)
     {
-        if (ViewModel.SelectedMediaServer is not { } server || XamlRoot is null) return;
-        var confirm = DialogKit.CreateConfirm(
-            XamlRoot,
-            $"移除「{server.DisplayName}」？",
-            "仅删除本机保存的连接与加密凭据，不会影响远程服务器或 NAS 上的任何文件。",
-            "移除",
-            eyebrow: "MEDIA SERVER · 移除连接",
-            theme: ActualTheme);
-        if (await confirm.ShowAsync() == ContentDialogResult.Primary)
-            await ViewModel.RemoveMediaServerAsync(server);
+        if (_dialogOpen || ViewModel.SelectedMediaServer is not { } server || XamlRoot is null) return;
+        _dialogOpen = true;
+        try
+        {
+            var confirm = DialogKit.CreateConfirm(
+                XamlRoot,
+                $"移除「{server.DisplayName}」？",
+                "仅删除本机保存的连接与加密凭据，不会影响远程服务器或 NAS 上的任何文件。",
+                "移除",
+                eyebrow: "MEDIA SERVER · 移除连接",
+                theme: ActualTheme);
+            if (await confirm.ShowAsync() == ContentDialogResult.Primary)
+                await ViewModel.RemoveMediaServerAsync(server);
+        }
+        catch (Exception ex) { Diagnostics.Log($"移除媒体服务器失败: {ex.GetType().Name}"); }
+        finally { _dialogOpen = false; }
     }
 
-    private async void OnImportNasFolderClick(object sender, RoutedEventArgs e) =>
-        await ViewModel.ImportCurrentNasFolderToLocalAsync();
+    private async void OnImportNasFolderClick(object sender, RoutedEventArgs e)
+    {
+        try { await ViewModel.ImportCurrentNasFolderToLocalAsync(); }
+        catch (Exception ex) { Diagnostics.Log($"导入 NAS 文件夹失败: {ex.GetType().Name}"); }
+    }
 
     private async void OnMediaServerItemClick(object sender, ItemClickEventArgs e)
     {
-        if (e.ClickedItem is MediaServerItem item)
-            await ViewModel.OpenMediaServerItemAsync(item);
+        try
+        {
+            if (e.ClickedItem is MediaServerItem item)
+                await ViewModel.OpenMediaServerItemAsync(item);
+        }
+        catch (Exception ex) { Diagnostics.Log($"打开媒体服务器条目失败: {ex.GetType().Name}"); }
     }
 
     private void OnPageSizeChanged(object sender, SizeChangedEventArgs e)
@@ -297,9 +349,13 @@ public sealed partial class LibraryPage : Page
 
     private async void OnRefreshClick(object sender, RoutedEventArgs e)
     {
-        if (ViewModel.IsLocalTab) await ViewModel.RefreshLocalCommand.ExecuteAsync(null);
-        else if (ViewModel.IsMediaServerTab) await ViewModel.RefreshMediaServerAsync();
-        else await ViewModel.LoadCommand.ExecuteAsync(null);
+        try
+        {
+            if (ViewModel.IsLocalTab) await ViewModel.RefreshLocalCommand.ExecuteAsync(null);
+            else if (ViewModel.IsMediaServerTab) await ViewModel.RefreshMediaServerAsync();
+            else await ViewModel.LoadCommand.ExecuteAsync(null);
+        }
+        catch (Exception ex) { Diagnostics.Log($"刷新媒体库失败: {ex.GetType().Name}"); }
     }
 
     private async Task RevealDownloadAsync(DownloadEntry entry)

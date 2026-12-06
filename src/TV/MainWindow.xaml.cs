@@ -191,6 +191,22 @@ public sealed partial class MainWindow : Window, IDisposable
         }
         _tray = new WindowTray(WinRT.Interop.WindowNative.GetWindowHandle(this), DispatcherQueue, Title, Activate,
             () => _ = ShutdownAsync(), allowTrayIcon: !App.PlayerOnly);
+        _tray.VisibilityChanged += (_, _) =>
+        {
+            var hidden = _tray.IsHidden;
+            MotionService.SetWindowMinimized(hidden);
+            if (hidden) App.Services.TrimIdleMemory(16);
+        };
+        _tray.EndingSession += () =>
+        {
+            try
+            {
+                if (_currentTag == "player") ViewModel.Player.FlushHistoryOnExit();
+                App.Services.Database.CheckpointWalSynchronously();
+                Diagnostics.Shutdown();
+            }
+            catch { }
+        };
         AppWindow.Closing += OnClosing;
         DispatcherQueue.TryEnqueue(Microsoft.UI.Dispatching.DispatcherQueuePriority.Low, () =>
         {
@@ -559,13 +575,25 @@ public sealed partial class MainWindow : Window, IDisposable
 
     internal void OpenLocal(IReadOnlyList<string> paths)
     {
-        if (paths.Count == 0) return;
+        if (paths.Count == 0 || _closing) return;
+        _ = OpenLocalAsync(paths);
+    }
+
+    private async Task OpenLocalAsync(IReadOnlyList<string> paths)
+    {
         try
         {
             var request = LocalMediaService.CreateRequest(paths[0], paths);
-            if (_currentTag != "player") Navigate("player");
-            _ = ViewModel.Player.LoadAsync(request);
+            if (_currentTag != "player")
+            {
+                if (_leavingPlayer && _leavePlayerTask is not null)
+                    await _leavePlayerTask;
+                if (_closing) return;
+                await NavigateAsync("player", false);
+                if (_closing || _currentTag != "player") return;
+            }
             RestoreWindow();
+            await ViewModel.Player.LoadAsync(request);
         }
         catch (Exception ex) { Diagnostics.Log($"打开本地视频失败: {ex.GetType().Name} {ex.Message}"); }
     }

@@ -263,12 +263,20 @@ public sealed partial class DatabaseService : IDisposable
             return [];
 
         return _settings
-            .Where(pair => pair.Key.StartsWith(prefix, StringComparison.OrdinalIgnoreCase))
+            .Where(pair => pair.Key.StartsWith(prefix, StringComparison.OrdinalIgnoreCase) && !IsSensitiveSettingKey(pair.Key))
             .OrderBy(pair => pair.Key, StringComparer.OrdinalIgnoreCase)
             .Take(Math.Clamp(limit, 1, 1000))
             .Select(pair => (pair.Key, pair.Value ?? string.Empty))
             .ToList();
     }
+
+    private static bool IsSensitiveSettingKey(string key) =>
+        SensitiveCredentialPrefixes.Any(p => key.StartsWith(p, StringComparison.OrdinalIgnoreCase)) ||
+        SensitiveCredentialSettings.Contains(key, StringComparer.OrdinalIgnoreCase) ||
+        key.Contains("Secret", StringComparison.OrdinalIgnoreCase) ||
+        key.Contains("Token", StringComparison.OrdinalIgnoreCase) ||
+        key.Contains("Cookie", StringComparison.OrdinalIgnoreCase) ||
+        key.Contains("ApiKey", StringComparison.OrdinalIgnoreCase);
 
     public async Task<int> CountSettingsByPrefixAsync(string prefix, CancellationToken cancellationToken = default)
     {
@@ -1002,8 +1010,7 @@ public sealed partial class DatabaseService : IDisposable
         if (Interlocked.Exchange(ref _disposed, 1) != 0) return;
         try { CheckpointWalSynchronously(); } catch { }
         try { SqliteConnection.ClearAllPools(); } catch { }
-        _writeLock.Dispose();
-        _initLock.Dispose();
+        // Keep _writeLock/_initLock undisposed so any late shutdown background write unwinds cleanly without ODE.
     }
 
     /// <summary>

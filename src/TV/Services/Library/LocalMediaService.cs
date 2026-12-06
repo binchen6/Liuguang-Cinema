@@ -371,12 +371,13 @@ public sealed class LocalMediaService : IDisposable
             {
                 try
                 {
-                    foreach (var sibling in Directory.EnumerateFiles(dir).Take(500))
+                    foreach (var sibling in Directory.EnumerateFiles(dir))
                     {
                         var full = Path.GetFullPath(sibling);
                         if (!IsLocalLaunchMedia(full)) continue;
                         if (AudioMedia.IsAudio(full) != isAudio) continue;
                         candidates.Add(full);
+                        if (candidates.Count >= 500) break;
                     }
                 }
                 catch (Exception ex) when (ex is IOException or UnauthorizedAccessException) { }

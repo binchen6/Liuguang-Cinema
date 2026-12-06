@@ -99,21 +99,24 @@ public static class DialogKit
             dialog.PrimaryButtonStyle = dangerStyle;
 
         // Align WinUI ContentDialog's DefaultButton AccentButtonStyle with Shiro Ink/Paper high-contrast palette
-        // so safe default buttons (such as "取消" or "保存并连接") never render in alarming red.
-        var isLight = dialog.RequestedTheme == ElementTheme.Light;
-        var fill = new SolidColorBrush(isLight ? Windows.UI.Color.FromArgb(255, 35, 37, 43) : Windows.UI.Color.FromArgb(255, 244, 243, 238));
-        var hover = new SolidColorBrush(isLight ? Windows.UI.Color.FromArgb(255, 53, 56, 66) : Windows.UI.Color.FromArgb(255, 255, 255, 255));
-        var pressed = new SolidColorBrush(isLight ? Windows.UI.Color.FromArgb(255, 22, 23, 27) : Windows.UI.Color.FromArgb(255, 219, 217, 210));
-        var ink = new SolidColorBrush(isLight ? Windows.UI.Color.FromArgb(255, 250, 248, 244) : Windows.UI.Color.FromArgb(255, 13, 13, 16));
-        dialog.Resources["AccentButtonBackground"] = fill;
-        dialog.Resources["AccentButtonBackgroundPointerOver"] = hover;
-        dialog.Resources["AccentButtonBackgroundPressed"] = pressed;
-        dialog.Resources["AccentButtonForeground"] = ink;
-        dialog.Resources["AccentButtonForegroundPointerOver"] = ink;
-        dialog.Resources["AccentButtonForegroundPressed"] = ink;
-        dialog.Resources["AccentButtonBorderBrush"] = new SolidColorBrush(Microsoft.UI.Colors.Transparent);
-        dialog.Resources["AccentButtonBorderBrushPointerOver"] = new SolidColorBrush(Microsoft.UI.Colors.Transparent);
-        dialog.Resources["AccentButtonBorderBrushPressed"] = new SolidColorBrush(Microsoft.UI.Colors.Transparent);
+        // while keeping native system HighContrast colors untouched when HighContrast is active.
+        if (!ThemeResources.IsHighContrast)
+        {
+            var isLight = dialog.RequestedTheme == ElementTheme.Light;
+            var fill = new SolidColorBrush(isLight ? Windows.UI.Color.FromArgb(255, 35, 37, 43) : Windows.UI.Color.FromArgb(255, 244, 243, 238));
+            var hover = new SolidColorBrush(isLight ? Windows.UI.Color.FromArgb(255, 53, 56, 66) : Windows.UI.Color.FromArgb(255, 255, 255, 255));
+            var pressed = new SolidColorBrush(isLight ? Windows.UI.Color.FromArgb(255, 22, 23, 27) : Windows.UI.Color.FromArgb(255, 219, 217, 210));
+            var ink = new SolidColorBrush(isLight ? Windows.UI.Color.FromArgb(255, 250, 248, 244) : Windows.UI.Color.FromArgb(255, 13, 13, 16));
+            dialog.Resources["AccentButtonBackground"] = fill;
+            dialog.Resources["AccentButtonBackgroundPointerOver"] = hover;
+            dialog.Resources["AccentButtonBackgroundPressed"] = pressed;
+            dialog.Resources["AccentButtonForeground"] = ink;
+            dialog.Resources["AccentButtonForegroundPointerOver"] = ink;
+            dialog.Resources["AccentButtonForegroundPressed"] = ink;
+            dialog.Resources["AccentButtonBorderBrush"] = new SolidColorBrush(Microsoft.UI.Colors.Transparent);
+            dialog.Resources["AccentButtonBorderBrushPointerOver"] = new SolidColorBrush(Microsoft.UI.Colors.Transparent);
+            dialog.Resources["AccentButtonBorderBrushPressed"] = new SolidColorBrush(Microsoft.UI.Colors.Transparent);
+        }
 
         return dialog;
     }

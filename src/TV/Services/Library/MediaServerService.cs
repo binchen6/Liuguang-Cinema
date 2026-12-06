@@ -4,6 +4,7 @@ using System.Net;
 using System.Net.Http.Headers;
 using System.Text;
 using System.Text.Json;
+using System.Xml;
 using System.Xml.Linq;
 using TV.Models;
 using TV.Services.Cloud;
@@ -51,8 +52,7 @@ public sealed class MediaServerService : IDisposable
                 ConnectTimeout = TimeSpan.FromSeconds(10),
                 PooledConnectionLifetime = TimeSpan.FromMinutes(5),
                 AutomaticDecompression = DecompressionMethods.GZip | DecompressionMethods.Deflate,
-                AllowAutoRedirect = true,
-                MaxAutomaticRedirections = 5,
+                AllowAutoRedirect = false,
                 UseCookies = false
             };
             if (dns is not null) handler.ConnectCallback = dns.ConnectAsync;
@@ -398,9 +398,16 @@ public sealed class MediaServerService : IDisposable
         {
             if (string.IsNullOrWhiteSpace(secret))
                 return new MediaServerTestResult(false, "请填写 API Key。");
-            using var req = new HttpRequestMessage(HttpMethod.Get, $"{baseUrl}/Users");
-            ApplyEmbyAuthHeaders(req, config.Kind, await GetDeviceIdAsync(token).ConfigureAwait(false), secret);
-            using var resp = await _http.SendAsync(req, token).ConfigureAwait(false);
+            var deviceId = await GetDeviceIdAsync(token).ConfigureAwait(false);
+            using var resp = await SendFollowingRedirectsAsync(
+                new Uri($"{baseUrl}/Users"),
+                target =>
+                {
+                    var req = new HttpRequestMessage(HttpMethod.Get, target);
+                    ApplyEmbyAuthHeaders(req, config.Kind, deviceId, secret);
+                    return req;
+                },
+                token).ConfigureAwait(false);
             if (resp.StatusCode is HttpStatusCode.Unauthorized or HttpStatusCode.Forbidden)
                 throw new MediaServerAuthException(config.Id, "API Key 无效或权限不足，请检查后重试。");
             resp.EnsureSuccessStatusCode();
@@ -441,11 +448,17 @@ public sealed class MediaServerService : IDisposable
     {
         var baseUrl = TrimTrailingSlash(config.Address);
         var deviceId = await GetDeviceIdAsync(token).ConfigureAwait(false);
-        using var req = new HttpRequestMessage(HttpMethod.Post, $"{baseUrl}/Users/AuthenticateByName");
-        ApplyEmbyAuthHeaders(req, config.Kind, deviceId, accessToken: null);
         var body = JsonSerializer.Serialize(new { Username = username, Pw = password });
-        req.Content = new StringContent(body, Encoding.UTF8, "application/json");
-        using var resp = await _http.SendAsync(req, token).ConfigureAwait(false);
+        using var resp = await SendFollowingRedirectsAsync(
+            new Uri($"{baseUrl}/Users/AuthenticateByName"),
+            target =>
+            {
+                var req = new HttpRequestMessage(HttpMethod.Post, target);
+                ApplyEmbyAuthHeaders(req, config.Kind, deviceId, accessToken: null);
+                req.Content = new StringContent(body, Encoding.UTF8, "application/json");
+                return req;
+            },
+            token).ConfigureAwait(false);
         if (resp.StatusCode is HttpStatusCode.Unauthorized or HttpStatusCode.Forbidden)
             throw new MediaServerAuthException(config.Id, "用户名或密码错误，认证失败。");
         resp.EnsureSuccessStatusCode();
@@ -495,9 +508,22 @@ public sealed class MediaServerService : IDisposable
         string accessToken, HttpContent? content, CancellationToken token, bool allowRetryOn401 = true)
     {
         var deviceId = await GetDeviceIdAsync(token).ConfigureAwait(false);
-        using var req = new HttpRequestMessage(method, url) { Content = content };
-        ApplyEmbyAuthHeaders(req, config.Kind, deviceId, accessToken);
-        using var resp = await _http.SendAsync(req, token).ConfigureAwait(false);
+        var bodyBytes = content is not null ? await content.ReadAsByteArrayAsync(token).ConfigureAwait(false) : null;
+        var mediaType = content?.Headers.ContentType?.MediaType;
+        using var resp = await SendFollowingRedirectsAsync(
+            new Uri(url),
+            target =>
+            {
+                var req = new HttpRequestMessage(method, target);
+                if (bodyBytes is not null)
+                {
+                    req.Content = new ByteArrayContent(bodyBytes);
+                    if (!string.IsNullOrEmpty(mediaType)) req.Content.Headers.ContentType = new MediaTypeHeaderValue(mediaType);
+                }
+                ApplyEmbyAuthHeaders(req, config.Kind, deviceId, accessToken);
+                return req;
+            },
+            token).ConfigureAwait(false);
         if (resp.StatusCode is HttpStatusCode.Unauthorized or HttpStatusCode.Forbidden)
         {
             if (allowRetryOn401 && !config.UseApiKey && !string.IsNullOrWhiteSpace(config.Username))
@@ -651,12 +677,59 @@ public sealed class MediaServerService : IDisposable
             VodId = itemId,
             Title = title,
             Subtitle = string.IsNullOrWhiteSpace(subtitle) ? config.DisplayName : subtitle,
-            Picture = picture,
+            Picture = StripApiKeyFromUrl(picture),
             Url = playUrl,
             IsMusic = isAudio,
             Subtitles = subtitles,
             HasFixedVideoTrack = !isAudio
         };
+    }
+
+    internal static string StripApiKeyFromUrl(string? url)
+    {
+        if (string.IsNullOrWhiteSpace(url) || !Uri.TryCreate(url, UriKind.Absolute, out var uri) || string.IsNullOrEmpty(uri.Query))
+            return url ?? string.Empty;
+        var kept = new List<string>();
+        foreach (var pair in uri.Query.TrimStart('?').Split('&', StringSplitOptions.RemoveEmptyEntries))
+        {
+            var key = pair.Split('=', 2)[0];
+            if (key.Equals("api_key", StringComparison.OrdinalIgnoreCase) ||
+                key.Equals("X-Emby-Token", StringComparison.OrdinalIgnoreCase) ||
+                key.Equals("token", StringComparison.OrdinalIgnoreCase))
+                continue;
+            kept.Add(pair);
+        }
+        var builder = new UriBuilder(uri) { Query = string.Join('&', kept) };
+        if (builder.Uri.IsDefaultPort) builder.Port = -1;
+        return builder.Uri.AbsoluteUri;
+    }
+
+    private async Task<HttpResponseMessage> SendFollowingRedirectsAsync(Uri origin, Func<Uri, HttpRequestMessage> createRequest, CancellationToken token)
+    {
+        var current = origin;
+        for (var hop = 0; hop <= 5; hop++)
+        {
+            using var req = createRequest(current);
+            if (!MediaRequestHeaders.SameOrigin(origin, current))
+            {
+                req.Headers.Authorization = null;
+                req.Headers.Remove("X-Emby-Token");
+                req.Headers.Remove("X-Emby-Authorization");
+            }
+            var resp = await _http.SendAsync(req, token).ConfigureAwait(false);
+            if ((int)resp.StatusCode is 301 or 302 or 303 or 307 or 308 && resp.Headers.Location is { } loc && hop < 5)
+            {
+                if (Uri.TryCreate(current, loc, out var next) && next.Scheme is "http" or "https" &&
+                    !(current.Scheme == "https" && next.Scheme == "http"))
+                {
+                    resp.Dispose();
+                    current = next;
+                    continue;
+                }
+            }
+            return resp;
+        }
+        throw new HttpRequestException("服务器重定向次数过多。");
     }
 
     private static Dictionary<string, string> BuildEmbyStreamHeaders(MediaServerKind kind, string accessToken) => new(StringComparer.OrdinalIgnoreCase)
@@ -742,15 +815,8 @@ public sealed class MediaServerService : IDisposable
         return new MediaServerPage(pageItems, total, startIndex + pageItems.Length < total, effectiveRel, parentPath);
     }
 
-    private async Task<HttpResponseMessage> SendWebDavPropfindAsync(Uri targetUri, string username, string password, string depth, CancellationToken token)
+    private Task<HttpResponseMessage> SendWebDavPropfindAsync(Uri targetUri, string username, string password, string depth, CancellationToken token)
     {
-        using var req = new HttpRequestMessage(new HttpMethod("PROPFIND"), targetUri);
-        req.Headers.TryAddWithoutValidation("Depth", depth);
-        if (!string.IsNullOrWhiteSpace(username))
-        {
-            var raw = Encoding.UTF8.GetBytes($"{username.Trim()}:{password}");
-            req.Headers.Authorization = new AuthenticationHeaderValue("Basic", Convert.ToBase64String(raw));
-        }
         const string propfindBody = """
             <?xml version="1.0" encoding="utf-8"?>
             <D:propfind xmlns:D="DAV:">
@@ -763,13 +829,30 @@ public sealed class MediaServerService : IDisposable
               </D:prop>
             </D:propfind>
             """;
-        req.Content = new StringContent(propfindBody, Encoding.UTF8, "application/xml");
-        return await _http.SendAsync(req, token).ConfigureAwait(false);
+        return SendFollowingRedirectsAsync(targetUri, target =>
+        {
+            var req = new HttpRequestMessage(new HttpMethod("PROPFIND"), target);
+            req.Headers.TryAddWithoutValidation("Depth", depth);
+            if (!string.IsNullOrWhiteSpace(username))
+            {
+                var raw = Encoding.UTF8.GetBytes($"{username.Trim()}:{password}");
+                req.Headers.Authorization = new AuthenticationHeaderValue("Basic", Convert.ToBase64String(raw));
+            }
+            req.Content = new StringContent(propfindBody, Encoding.UTF8, "application/xml");
+            return req;
+        }, token);
     }
 
     internal static List<MediaServerItem> ParseWebDavMultistatus(MediaServerConfig config, Uri directoryUri, string xml)
     {
-        var doc = XDocument.Parse(xml);
+        using var textReader = new StringReader(xml);
+        using var xmlReader = XmlReader.Create(textReader, new XmlReaderSettings
+        {
+            DtdProcessing = DtdProcessing.Prohibit,
+            XmlResolver = null,
+            MaxCharactersInDocument = 16 * 1024 * 1024
+        });
+        var doc = XDocument.Load(xmlReader);
         var dirNormPath = NormalizeDecodedPath(directoryUri.AbsolutePath);
         var baseRootPath = Uri.TryCreate(config.Address, UriKind.Absolute, out var baseUri)
             ? NormalizeDecodedPath(baseUri.AbsolutePath) : "/";
@@ -1056,12 +1139,18 @@ public sealed class MediaServerService : IDisposable
         return request;
     }
 
-    private static string CombineNasPath(string address, string? rootSubpath)
+    internal static string CombineNasPath(string address, string? rootSubpath)
     {
         var basePath = NasShareConnector.NormalizePath(address);
         if (string.IsNullOrWhiteSpace(rootSubpath)) return basePath;
         var sub = rootSubpath.Trim().Replace('/', '\\').Trim('\\');
-        return string.IsNullOrEmpty(sub) ? basePath : Path.Combine(basePath, sub);
+        if (string.IsNullOrEmpty(sub)) return basePath;
+        if (Path.IsPathRooted(sub) || sub.Split('\\', StringSplitOptions.RemoveEmptyEntries).Any(seg => seg == ".."))
+            throw new InvalidDataException("NAS 子路径不允许包含越界或绝对路径段。");
+        var combined = NasShareConnector.NormalizePath(Path.Combine(basePath, sub));
+        if (!NasShareConnector.IsPathWithinRoot(combined, basePath))
+            throw new InvalidDataException("NAS 子路径不允许越界访问共享根目录之外的路径。");
+        return combined;
     }
 
     // -------------------------------------------------------------------------

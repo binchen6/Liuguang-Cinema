@@ -119,16 +119,11 @@ public sealed class AliCloudProvider : ICloudDriveProvider, IDisposable
     public void InvalidateAccountCache()
     {
         Interlocked.Increment(ref _accountEpoch);
-        _accountLock.Wait();
-        try
-        {
-            _account = null;
-            _accessExpiresAt = DateTimeOffset.MinValue;
-            _markers.Clear();
-            _savedIds.Clear();
-            _saveDirIds.Clear();
-        }
-        finally { _accountLock.Release(); }
+        Volatile.Write(ref _account, null);
+        _accessExpiresAt = DateTimeOffset.MinValue;
+        _markers.Clear();
+        _savedIds.Clear();
+        _saveDirIds.Clear();
     }
 
     public async Task<CloudShare> GetShareAsync(string url, CancellationToken cancellationToken = default)
@@ -667,8 +662,7 @@ public sealed class AliCloudProvider : ICloudDriveProvider, IDisposable
         var result = await send(ctx, cancellationToken).ConfigureAwait(false);
         if (result.StatusCode == HttpStatusCode.Unauthorized)
         {
-            InvalidateAccountCache();
-            ctx = await GetAccountContextAsync(cancellationToken).ConfigureAwait(false);
+            ctx = await GetAccountContextAsync(cancellationToken, failedAccessToken: ctx.AccessToken).ConfigureAwait(false);
             result = await send(ctx, cancellationToken).ConfigureAwait(false);
             if (result.StatusCode == HttpStatusCode.Unauthorized)
                 throw new CloudAuthenticationException(Kind, "阿里云盘登录已失效，请重新扫码。");
@@ -713,13 +707,14 @@ public sealed class AliCloudProvider : ICloudDriveProvider, IDisposable
                code.Equals("NotFound.ShareLink", StringComparison.OrdinalIgnoreCase);
     }
 
-    private async Task<DriveAccountContext> GetAccountContextAsync(CancellationToken cancellationToken)
+    private async Task<DriveAccountContext> GetAccountContextAsync(CancellationToken cancellationToken, string? failedAccessToken = null)
     {
         await _accountLock.WaitAsync(cancellationToken).ConfigureAwait(false);
         try
         {
-            var cached = _account;
+            var cached = Volatile.Read(ref _account);
             if (cached is not null && cached.AccessToken.Length > 0 && cached.DefaultDriveId.Length > 0 &&
+                !string.Equals(cached.AccessToken, failedAccessToken, StringComparison.Ordinal) &&
                 _accessExpiresAt > DateTimeOffset.UtcNow.AddMinutes(2))
                 return cached;
             var epoch = Volatile.Read(ref _accountEpoch);
@@ -728,10 +723,11 @@ public sealed class AliCloudProvider : ICloudDriveProvider, IDisposable
             if (string.IsNullOrWhiteSpace(refresh)) throw new CloudAuthenticationException(Kind, "阿里云盘需要扫码登录。");
             var token = await AliOAuth.RefreshAsync(_http, refresh, cancellationToken).ConfigureAwait(false);
             if (token is null) throw new CloudAuthenticationException(Kind, "阿里云盘登录已失效，请重新扫码。");
+            // Persist the rotated one-time refresh_token immediately so a concurrent account switch never loses it.
+            if (_database is not null && token.RefreshToken.Length > 0 && token.RefreshToken != refresh && Volatile.Read(ref _accountEpoch) == epoch)
+                await _database.SetSettingAsync("cloud.aliToken", SecretStore.Protect(token.RefreshToken), CancellationToken.None).ConfigureAwait(false);
             if (Volatile.Read(ref _accountEpoch) != epoch)
                 throw new CloudAuthenticationException(Kind, "阿里云盘登录状态已变更，请重试。");
-            if (_database is not null && token.RefreshToken.Length > 0 && token.RefreshToken != refresh)
-                await _database.SetSettingAsync("cloud.aliToken", SecretStore.Protect(token.RefreshToken), cancellationToken).ConfigureAwait(false);
 
             var (defaultDrive, resourceDrive, backupDrive, userId) = await ReadDriveInfoAsync(token, cancellationToken).ConfigureAwait(false);
             var primaryDrive = First(defaultDrive, resourceDrive, backupDrive);
@@ -746,7 +742,7 @@ public sealed class AliCloudProvider : ICloudDriveProvider, IDisposable
             if (Volatile.Read(ref _accountEpoch) != epoch)
                 throw new CloudAuthenticationException(Kind, "阿里云盘登录状态已变更，请重试。");
             var next = new DriveAccountContext(token.AccessToken, primaryDrive, resourceDrive, backupDrive, userId, token.IsOpenApi, session);
-            _account = next;
+            Volatile.Write(ref _account, next);
             _accessExpiresAt = DateTimeOffset.UtcNow.AddSeconds(token.ExpiresIn > 600 ? token.ExpiresIn - 300 : 1800);
             return next;
         }

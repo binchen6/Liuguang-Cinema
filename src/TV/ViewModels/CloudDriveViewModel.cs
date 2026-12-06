@@ -170,8 +170,20 @@ public sealed partial class CloudDriveViewModel : ObservableObject, IDisposable
             EmptyText = Entries.Count == 0 ? "没有匹配的文件" : string.Empty;
         }
         catch (OperationCanceledException) when (token.IsCancellationRequested) { }
-        catch (CloudAuthenticationException ex) when (!token.IsCancellationRequested) { RequiredLoginProvider = ex.Provider; StatusMessage = ex.Message; }
-        catch (Exception ex) { if (!token.IsCancellationRequested) StatusMessage = ex.Message; }
+        catch (CloudAuthenticationException ex) when (!token.IsCancellationRequested)
+        {
+            RequiredLoginProvider = ex.Provider;
+            EmptyText = "登录后浏览这个网盘";
+            StatusMessage = ex.Message;
+        }
+        catch (Exception ex)
+        {
+            if (!token.IsCancellationRequested)
+            {
+                StatusMessage = ex.Message;
+                EmptyText = Entries.Count == 0 ? "搜索失败，请重试" : string.Empty;
+            }
+        }
         finally { if (!token.IsCancellationRequested) IsLoading = false; }
     }
 

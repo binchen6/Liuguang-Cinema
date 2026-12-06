@@ -68,23 +68,31 @@ internal sealed class OutgoingCast(DispatcherQueue dispatcher, Func<PlaybackRequ
         IProgress<double> progress, CancellationToken token)
     {
         HidePicker();
-        var player = new MediaPlayer { AutoPlay = false, Volume = volume / 100d };
-        player.CommandManager.IsEnabled = false;
-        player.MediaOpened += OnOpened;
-        player.MediaEnded += OnEnded;
-        player.MediaFailed += OnMediaFailed;
-        _player = player;
-        await ReplaceMediaAsync(media, position, progress, token);
-        token.ThrowIfCancellationRequested();
-        var connection = device.CreateCastingConnection();
-        _connection = connection;
-        connection.StateChanged += OnStateChanged;
-        connection.ErrorOccurred += OnError;
-        var result = await connection.RequestStartCastingAsync(player.GetAsCastingSource()).AsTask(token);
-        if (result != CastingConnectionErrorStatus.Succeeded)
-            throw new InvalidOperationException("设备未接受投送，请检查网络或媒体格式。");
-        _started = true;
-        if (!paused) player.Play();
+        try
+        {
+            var player = new MediaPlayer { AutoPlay = false, Volume = Math.Clamp(volume, 0, 100) / 100d };
+            player.CommandManager.IsEnabled = false;
+            player.MediaOpened += OnOpened;
+            player.MediaEnded += OnEnded;
+            player.MediaFailed += OnMediaFailed;
+            _player = player;
+            await ReplaceMediaAsync(media, position, progress, token);
+            token.ThrowIfCancellationRequested();
+            var connection = device.CreateCastingConnection();
+            _connection = connection;
+            connection.StateChanged += OnStateChanged;
+            connection.ErrorOccurred += OnError;
+            var result = await connection.RequestStartCastingAsync(player.GetAsCastingSource()).AsTask(token);
+            if (result != CastingConnectionErrorStatus.Succeeded)
+                throw new InvalidOperationException("设备未接受投送，请检查网络或媒体格式。");
+            _started = true;
+            if (!paused) player.Play();
+        }
+        catch
+        {
+            await DisposeAsync();
+            throw;
+        }
     }
 
     public async Task FollowAsync(PlaybackRequest media, long position, int volume, IProgress<double> progress, CancellationToken token)
@@ -92,7 +100,7 @@ internal sealed class OutgoingCast(DispatcherQueue dispatcher, Func<PlaybackRequ
         if (!Connected || _player is not { } player || _connection is not { } connection)
             throw new InvalidOperationException("投送设备已断开。");
         player.Pause();
-        player.Volume = volume / 100d;
+        player.Volume = Math.Clamp(volume, 0, 100) / 100d;
         await ReplaceMediaAsync(media, position, progress, token);
         token.ThrowIfCancellationRequested();
         if (connection != _connection) throw new InvalidOperationException("投送设备已断开。");
@@ -158,7 +166,7 @@ internal sealed class OutgoingCast(DispatcherQueue dispatcher, Func<PlaybackRequ
 
     public void SetVolume(int volume)
     {
-        if (_player is { } player) player.Volume = volume / 100d;
+        if (_player is { } player) player.Volume = Math.Clamp(volume, 0, 100) / 100d;
     }
 
     public void SetPaused(bool paused)

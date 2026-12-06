@@ -91,6 +91,7 @@ public sealed class NavigationRailController
     private bool _hasPlaced;
     private int _syncVersion;
     private bool _waitingLayout;
+    private int _layoutWaitPasses;
     private int _pendingLayoutVersion;
     private bool _pendingLayoutAnimate;
     private bool _pendingLayoutBringIntoView;
@@ -118,6 +119,15 @@ public sealed class NavigationRailController
         {
             TryAttachInnerScroller();
             Sync(animate: false);
+        };
+        _host.Unloaded += (_, _) =>
+        {
+            DetachLayoutWait();
+            if (_innerScroller is not null)
+            {
+                _innerScroller.ViewChanged -= OnInnerScrollViewChanged;
+                _innerScroller = null;
+            }
         };
 
         if (_listView is not null)
@@ -165,6 +175,7 @@ public sealed class NavigationRailController
         _pendingLayoutVersion = version;
         _pendingLayoutAnimate = animate;
         _pendingLayoutBringIntoView = bringIntoView;
+        _layoutWaitPasses = 0;
         if (_waitingLayout) return;
         _waitingLayout = true;
         _host.LayoutUpdated += OnHostLayoutUpdated;
@@ -174,6 +185,7 @@ public sealed class NavigationRailController
     {
         if (!_waitingLayout) return;
         _waitingLayout = false;
+        _layoutWaitPasses = 0;
         _host.LayoutUpdated -= OnHostLayoutUpdated;
     }
 
@@ -185,7 +197,7 @@ public sealed class NavigationRailController
             return;
         }
         TryAttachInnerScroller();
-        if (ApplyImmediate(_pendingLayoutAnimate, _pendingLayoutBringIntoView))
+        if (ApplyImmediate(_pendingLayoutAnimate, _pendingLayoutBringIntoView) || ++_layoutWaitPasses >= 16)
             DetachLayoutWait();
     }
 

@@ -14,6 +14,7 @@ public sealed partial class LibraryViewModel : ObservableObject, IDisposable
     private readonly Action<VodItem> _openDetail;
     private readonly Microsoft.UI.Dispatching.DispatcherQueue _dispatcher;
     private readonly SemaphoreSlim _loadGate = new(1, 1);
+    private int _disposed;
     private CancellationTokenSource? _mediaServerCts;
     private CancellationTokenSource? _mediaServerSearchDebounce;
     private bool _suppressMediaServerSelection;
@@ -35,24 +36,27 @@ public sealed partial class LibraryViewModel : ObservableObject, IDisposable
 
     public void Dispose()
     {
+        if (Interlocked.Exchange(ref _disposed, 1) != 0) return;
         _services.LocalMedia.Changed -= OnLocalMediaChanged;
         _services.MediaServers.ServersChanged -= OnMediaServersChanged;
         try { _mediaServerCts?.Cancel(); _mediaServerCts?.Dispose(); } catch (ObjectDisposedException) { }
         try { _mediaServerSearchDebounce?.Cancel(); _mediaServerSearchDebounce?.Dispose(); } catch (ObjectDisposedException) { }
-        _loadGate.Dispose();
+        // Keep _loadGate alive so in-flight RefreshLocalFilesAsync unwinds without ObjectDisposedException.
     }
 
     private void OnMediaServersChanged(object? sender, EventArgs e) =>
-        _dispatcher.TryEnqueue(() => _ = ReloadMediaServersAsync());
+        _dispatcher.TryEnqueue(() => { if (Volatile.Read(ref _disposed) == 0) _ = ReloadMediaServersAsync(); });
 
     private void OnLocalMediaChanged(object? sender, EventArgs e) =>
-        _dispatcher.TryEnqueue(() => _ = RefreshLocalFilesAsync());
+        _dispatcher.TryEnqueue(() => { if (Volatile.Read(ref _disposed) == 0) _ = RefreshLocalFilesAsync(); });
 
     private async Task RefreshLocalFilesAsync()
     {
+        if (Volatile.Read(ref _disposed) != 0) return;
         await _loadGate.WaitAsync();
         try
         {
+            if (Volatile.Read(ref _disposed) != 0) return;
             _localFiles = await _services.LocalMedia.GetFilesAsync();
             ApplySearch();
         }

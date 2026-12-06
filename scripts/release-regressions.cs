@@ -4322,6 +4322,105 @@ await RepositoryAdaptationRegressions.RunAsync(args[0], Check);
         "DetailPage automatically triggers cancellable background source aggregation, preserves manual refresh button, and reuses preloaded candidates");
 }
 
+// --- 2.2.2-beta.3 Step 9 Regressions: Security, MediaServer, EPG, Theme Parity, Diagnostics & Installer ---
+{
+    // 1. Styles/Tokens.xaml & Styles/Controls.xaml maintain strict 1:1 ThemeDictionaries key parity across Default, Light, HighContrast
+    static (bool Balanced, int Count) VerifyThemeDictionaryParity(string xamlPath)
+    {
+        var doc = XDocument.Load(xamlPath);
+        var xNs = XNamespace.Get("http://schemas.microsoft.com/winfx/2006/xaml");
+        var td = doc.Descendants().FirstOrDefault(e => e.Name.LocalName == "ResourceDictionary.ThemeDictionaries");
+        if (td is null) return (false, 0);
+        var sets = new Dictionary<string, HashSet<string>>(StringComparer.Ordinal);
+        foreach (var dict in td.Elements())
+        {
+            var themeKey = dict.Attribute(xNs + "Key")?.Value;
+            if (string.IsNullOrEmpty(themeKey)) continue;
+            sets[themeKey] = dict.Elements()
+                .Select(el => el.Attribute(xNs + "Key")?.Value)
+                .Where(k => !string.IsNullOrEmpty(k))
+                .Select(k => k!)
+                .ToHashSet(StringComparer.Ordinal);
+        }
+        if (!sets.ContainsKey("Default") || !sets.ContainsKey("Light") || !sets.ContainsKey("HighContrast"))
+            return (false, 0);
+        var balanced = sets["Default"].SetEquals(sets["Light"]) && sets["Default"].SetEquals(sets["HighContrast"]) && sets["Default"].Count > 0;
+        return (balanced, sets["Default"].Count);
+    }
+
+    var tokensParity = VerifyThemeDictionaryParity(Path.Combine(Directory.GetCurrentDirectory(), "src", "TV", "Styles", "Tokens.xaml"));
+    var controlsParity = VerifyThemeDictionaryParity(Path.Combine(Directory.GetCurrentDirectory(), "src", "TV", "Styles", "Controls.xaml"));
+    Check(tokensParity.Balanced && controlsParity.Balanced,
+        $"Tokens.xaml ({tokensParity.Count}) and Controls.xaml ({controlsParity.Count}) maintain exact 3-theme Default/Light/HighContrast key parity");
+
+    // 2. MediaServerService XXE rejection, NAS path containment, and api_key stripping
+    var xxeBlocked = false;
+    try
+    {
+        const string xxeXml = """
+            <?xml version="1.0" encoding="utf-8"?>
+            <!DOCTYPE foo [<!ENTITY xxe SYSTEM "file:///C:/Windows/win.ini">]>
+            <D:multistatus xmlns:D="DAV:"><D:response><D:href>/dav/&xxe;</D:href></D:response></D:multistatus>
+            """;
+        _ = MediaServerService.ParseWebDavMultistatus(
+            new MediaServerConfig { Id = "xxe", Kind = MediaServerKind.WebDav, Address = "https://dav.example.invalid/dav/" },
+            new Uri("https://dav.example.invalid/dav/"),
+            xxeXml);
+    }
+    catch (System.Xml.XmlException) { xxeBlocked = true; }
+    Check(xxeBlocked, "MediaServerService.ParseWebDavMultistatus prohibits DTD/XXE declarations");
+
+    var nasTraversalBlocked = false;
+    try { _ = MediaServerService.CombineNasPath(@"\\nas.local\media", @"..\..\Windows\System32"); }
+    catch (InvalidDataException) { nasTraversalBlocked = true; }
+    Check(nasTraversalBlocked, "MediaServerService.CombineNasPath rejects root-escaping relative traversal");
+
+    var strippedPoster = MediaServerService.StripApiKeyFromUrl("https://emby.example.invalid/Items/1/Images/Primary?tag=abc&api_key=secret-99&X-Emby-Token=tok-88&maxHeight=480");
+    Check(!strippedPoster.Contains("secret-99", StringComparison.Ordinal) &&
+          !strippedPoster.Contains("tok-88", StringComparison.Ordinal) &&
+          strippedPoster.Contains("tag=abc", StringComparison.Ordinal) &&
+          strippedPoster.Contains("maxHeight=480", StringComparison.Ordinal),
+        "MediaServerService.StripApiKeyFromUrl removes secret tokens while preserving safe image query parameters");
+
+    // 3. EpgService XMLTV <channel><display-name> resolution
+    var epgNow = DateTimeOffset.UtcNow;
+    string EpgStamp(DateTimeOffset t) => t.ToOffset(TimeSpan.FromHours(8)).ToString("yyyyMMddHHmmss", CultureInfo.InvariantCulture) + " +0800";
+    var epgXml = Encoding.UTF8.GetBytes(
+        $"""<tv><channel id="ch-001"><display-name>CCTV-1</display-name><display-name>CCTV1综合</display-name></channel><programme channel="ch-001" start="{EpgStamp(epgNow.AddMinutes(-10))}" stop="{EpgStamp(epgNow.AddMinutes(30))}"><title>新闻联播</title></programme></tv>""");
+    var (epgPrograms, epgNameMap) = EpgService.Parse(epgXml, epgNow);
+    Check(epgPrograms.Count == 1 && epgPrograms[0].ChannelId == "ch-001" &&
+          epgNameMap.TryGetValue("CCTV-1", out var mappedIds) && mappedIds.Contains("ch-001") &&
+          epgNameMap.TryGetValue("CCTV1综合", out var mappedIds2) && mappedIds2.Contains("ch-001"),
+        "EpgService.Parse indexes XMLTV <channel><display-name> aliases to channel ids");
+
+    // 4. Diagnostics.Redact scrubs media/SMB userinfo and auth cookies/headers
+    var step9Redacted = Diagnostics.Redact("rtsp://admin:pass123@192.168.1.9/live smb://nasuser:naspass@nas.local/share X-Emby-Token=embysecret99 SESSDATA=bili_sess_secret bili_jct=csrf_secret");
+    Check(!step9Redacted.Contains("pass123", StringComparison.Ordinal) &&
+          !step9Redacted.Contains("naspass", StringComparison.Ordinal) &&
+          !step9Redacted.Contains("embysecret99", StringComparison.Ordinal) &&
+          !step9Redacted.Contains("bili_sess_secret", StringComparison.Ordinal) &&
+          !step9Redacted.Contains("csrf_secret", StringComparison.Ordinal),
+        "Diagnostics.Redact scrubs rtsp/smb credentials, Emby tokens, and Bilibili cookies");
+
+    // 5. DatabaseService.GetSettingsByPrefixAsync excludes sensitive keys by default
+    await database.SetSettingAsync("step9.safe.option", "enabled");
+    await database.SetSettingAsync("step9.safe.api_token", "top-secret-token");
+    await database.SetSettingAsync("step9.safe.cookie", "SESSDATA=xyz");
+    var safePrefixSettings = await database.GetSettingsByPrefixAsync("step9.safe.");
+    Check(safePrefixSettings.Any(p => p.Key == "step9.safe.option") &&
+          !safePrefixSettings.Any(p => p.Key == "step9.safe.api_token") &&
+          !safePrefixSettings.Any(p => p.Key == "step9.safe.cookie"),
+        "DatabaseService.GetSettingsByPrefixAsync filters out sensitive credential keys");
+
+    // 6. TV-Update.iss includes full audio/ISO media file associations matching TV.iss
+    var updateIss = File.ReadAllText(Path.Combine(Directory.GetCurrentDirectory(), "installer", "TV-Update.iss"));
+    Check(updateIss.Contains(".iso", StringComparison.OrdinalIgnoreCase) &&
+          updateIss.Contains(".flac", StringComparison.OrdinalIgnoreCase) &&
+          updateIss.Contains(".opus", StringComparison.OrdinalIgnoreCase) &&
+          updateIss.Contains(".mp3", StringComparison.OrdinalIgnoreCase),
+        "installer/TV-Update.iss registers ISO and lossless/compressed audio associations matching TV.iss");
+}
+
 Console.WriteLine($"{checks} checks passed");
 
 static string EncryptTvBoxAesHex(string plainText, string key, string iv)
