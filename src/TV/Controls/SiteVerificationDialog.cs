@@ -1,4 +1,5 @@
 using System.Runtime.InteropServices.WindowsRuntime;
+using System.Text.Json;
 using Microsoft.UI.Xaml;
 using Microsoft.UI.Xaml.Controls;
 using Microsoft.UI.Xaml.Input;
@@ -38,6 +39,31 @@ public sealed class SiteVerificationDialog
     }
 
     public bool Verified { get; private set; }
+
+    internal static bool IsImageCaptchaResponse(string html) =>
+        html.Contains("vdimgck", StringComparison.OrdinalIgnoreCase) ||
+        html.Contains("系统安全验证", StringComparison.Ordinal) ||
+        html.Contains("验证码不正确", StringComparison.Ordinal) ||
+        html.Contains("验证码错误", StringComparison.Ordinal);
+
+    internal static Uri CookieCollectionUri(Uri target) => new(target.GetLeftPart(UriPartial.Authority) + "/");
+
+    internal static string ParseUserAgentScriptResult(string? scriptResult, string? fallback)
+    {
+        if (!string.IsNullOrWhiteSpace(scriptResult))
+        {
+            try
+            {
+                var userAgent = JsonSerializer.Deserialize<string>(scriptResult)?.Trim();
+                if (!string.IsNullOrWhiteSpace(userAgent)) return userAgent;
+            }
+            catch (JsonException) { }
+        }
+        return fallback?.Trim() ?? string.Empty;
+    }
+
+    private static async Task<string> ReadBrowserUserAgentAsync(CoreWebView2 core) =>
+        ParseUserAgentScriptResult(await core.ExecuteScriptAsync("navigator.userAgent"), core.Settings.UserAgent);
 
     public async Task<bool> ShowAsync()
     {
@@ -187,12 +213,7 @@ public sealed class SiteVerificationDialog
                 if (!string.IsNullOrWhiteSpace(merged)) _activeCookies = merged;
 
                 var html = SourceHttpClient.DecodeText(exchange.Payload.Content);
-                var stillCaptcha = html.Contains("vdimgck", StringComparison.OrdinalIgnoreCase) ||
-                    html.Contains("系统安全验证", StringComparison.Ordinal) ||
-                    html.Contains("验证码不正确", StringComparison.Ordinal) ||
-                    html.Contains("验证码错误", StringComparison.Ordinal);
-
-                if (stillCaptcha || (int)exchange.StatusCode >= 400)
+                if (IsImageCaptchaResponse(html) || (int)exchange.StatusCode >= 400)
                 {
                     status.Text = "验证码不正确或已过期，请重新输入。";
                     codeBox.Text = string.Empty;
@@ -206,7 +227,26 @@ public sealed class SiteVerificationDialog
                     return false;
                 }
 
-                await _services.SiteSessions.SaveAsync(challenge.RefererUri, _activeCookies, challenge.UserAgent);
+                var verifyHeaders = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase)
+                {
+                    ["User-Agent"] = challenge.UserAgent,
+                    ["Referer"] = challenge.RefererUri.AbsoluteUri,
+                    ["Cookie"] = _activeCookies,
+                    ["Accept"] = "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8"
+                };
+                var verifiedExchange = await _services.Http.GetExchangeAsync(_challenge.TargetUri.AbsoluteUri, verifyHeaders,
+                    maxBytes: 3 * 1024 * 1024, scopeRedirectHeaders: true, requestTimeout: TimeSpan.FromSeconds(8));
+                _activeCookies = SiteSessionStore.MergeCookies(_activeCookies, verifiedExchange.SetCookies);
+                if (!NativeSiteToolkit.IsVerifiedResponse(_challenge.TargetUri, verifiedExchange) ||
+                    IsImageCaptchaResponse(SourceHttpClient.DecodeText(verifiedExchange.Payload.Content)))
+                {
+                    status.Text = "原请求仍未通过验证，请重新输入验证码。";
+                    codeBox.Text = string.Empty;
+                    await LoadCaptchaImageAsync();
+                    return false;
+                }
+
+                await _services.SiteSessions.SaveAsync(_challenge.TargetUri, _activeCookies, challenge.UserAgent);
                 Verified = true;
                 return true;
             }
@@ -310,14 +350,19 @@ public sealed class SiteVerificationDialog
                 status.Text = "请在原站完成验证。";
                 return false;
             }
-            var cookies = await core.CookieManager.GetCookiesAsync(_challenge.TargetUri.AbsoluteUri);
+            var cookies = await core.CookieManager.GetCookiesAsync(CookieCollectionUri(_challenge.TargetUri).AbsoluteUri);
             if (cookies.Count == 0)
             {
                 status.Text = "尚未检测到验证通过的会话 Cookie，请等待页面加载完成或继续验证。";
                 return false;
             }
             var header = string.Join("; ", cookies.Select(c => $"{c.Name}={c.Value}"));
-            var ua = core.Settings.UserAgent;
+            var ua = await ReadBrowserUserAgentAsync(core);
+            if (string.IsNullOrWhiteSpace(ua))
+            {
+                status.Text = "无法读取浏览器标识，请重新打开验证窗口后重试。";
+                return false;
+            }
             var headers = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase)
             {
                 ["User-Agent"] = ua,
@@ -361,7 +406,7 @@ public sealed class SiteVerificationDialog
                         if (!isChallengeTitle && Uri.TryCreate(sender.Source, UriKind.Absolute, out var current) &&
                             MediaRequestHeaders.SameOrigin(current, _challenge.TargetUri))
                         {
-                            var cookies = await sender.CookieManager.GetCookiesAsync(_challenge.TargetUri.AbsoluteUri);
+                            var cookies = await sender.CookieManager.GetCookiesAsync(CookieCollectionUri(_challenge.TargetUri).AbsoluteUri);
                             if (cookies.Count > 0)
                             {
                                 _completing = true;

@@ -370,6 +370,7 @@ public sealed partial class PlayerPage : Page, IDisposable
         ProgressRow.ThumbnailCachePeek = ViewModel.TryPeekSeekThumbnail;
         ProgressRow.ThumbnailDecodeDeferred = ViewModel.IsSeekThumbnailDecodeDeferred;
         ProgressRow.ThumbnailDwellDelayMs = ViewModel.GetSeekThumbnailDwellMs;
+        ProgressRow.ThumbnailPrefetchCancel = ViewModel.CancelSeekThumbnailPrefetch;
         ProgressRow.ThumbnailShellEligible = ViewModel.IsSeekThumbnailEligible;
 
         if (!_pointerHandlersWired)
@@ -499,12 +500,13 @@ public sealed partial class PlayerPage : Page, IDisposable
         ViewModel.HlsCleanupNoticeRaised -= OnHlsCleanupNoticeRaised;
         ViewModel.AdaptiveNoticeRaised -= OnAdaptiveNoticeRaised;
         ViewModel.SeekPreviewResetRequested -= OnSeekPreviewResetRequested;
+        ProgressRow.ResetPreview();
         ProgressRow.ThumbnailProvider = null;
         ProgressRow.ThumbnailCachePeek = null;
         ProgressRow.ThumbnailDecodeDeferred = null;
         ProgressRow.ThumbnailDwellDelayMs = null;
+        ProgressRow.ThumbnailPrefetchCancel = null;
         ProgressRow.ThumbnailShellEligible = null;
-        ProgressRow.ResetPreview();
         _colorPromptDialog?.Hide();
         _colorPromptDialog = null;
         RestoreCursor();

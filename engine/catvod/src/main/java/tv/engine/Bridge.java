@@ -364,6 +364,13 @@ public final class Bridge {
         java.util.Set<Throwable> seen = java.util.Collections.newSetFromMap(new java.util.IdentityHashMap<>());
         for (int depth = 0; depth < 16 && cause.getCause() != null && seen.add(cause); depth++) cause = cause.getCause();
         response.addProperty("errorType", cause.getClass().getSimpleName());
+        for (StackTraceElement frame : cause.getStackTrace()) {
+            String owner = frame.getClassName();
+            if (!owner.startsWith("com.github.catvod.") && !owner.startsWith("tv.engine.")) continue;
+            String site = owner + "." + frame.getMethodName() + (frame.getLineNumber() >= 0 ? ":" + frame.getLineNumber() : "");
+            if (site.length() <= 320) response.addProperty("errorSite", site);
+            break;
+        }
         // A missing class name is useful for compatibility work. Arbitrary exception
         // messages may contain source credentials, so never send them through IPC.
         if (cause instanceof NoClassDefFoundError || cause instanceof ClassNotFoundException) {
@@ -429,6 +436,20 @@ public final class Bridge {
         return "{\"list\":[]}";
     }
 
+    private static boolean hasConfiguredSite(String ext) {
+        if (ext == null || ext.isBlank()) return false;
+        try {
+            JsonElement root = JsonParser.parseString(ext);
+            if (!root.isJsonObject()) return false;
+            JsonElement site = root.getAsJsonObject().get("site");
+            if (site == null || site.isJsonNull()) return false;
+            if (site.isJsonArray()) return site.getAsJsonArray().size() > 0;
+            return site.isJsonPrimitive() && !site.getAsString().isBlank();
+        } catch (Exception ignored) {
+            return false;
+        }
+    }
+
     private static Spider tryCreateBuiltin(String api, String ext) {
         try {
             if (api.startsWith("http")) {
@@ -441,6 +462,7 @@ public final class Bridge {
             }
             String name = api.startsWith("csp_") ? api.substring(4) : api;
             if (name.endsWith("Guard")) name = name.substring(0, name.length() - 5);
+            if ((name.equalsIgnoreCase("jianpian") || name.equalsIgnoreCase("jpj")) && hasConfiguredSite(ext)) return new com.github.catvod.spider.JianpianModern();
             name = switch (name.toLowerCase(Locale.ROOT)) {
                 case "wogg" -> "Wogg";
                 case "sixv" -> "Xb6v";

@@ -37,7 +37,7 @@ public sealed class AppServices : IDisposable
     private readonly Lazy<OnlineMediaService> _onlineMedia;
     private readonly Lazy<BailianSubtitleService> _bailianSubtitle;
     private readonly Lazy<RealtimeSubtitleService> _realtimeSubtitle;
-    private readonly Lazy<SeekThumbnailService> _thumbnails = new(() => new SeekThumbnailService());
+    private readonly Lazy<SeekThumbnailService> _thumbnails;
 
     // Heavy or secondary subsystems deferred until first actual use to keep startup fast and RAM/thread count lean.
     private readonly Lazy<RepoPackService> _repoPacks;
@@ -74,6 +74,7 @@ public sealed class AppServices : IDisposable
         _dns = new Lazy<DnsResolverService>(() => new DnsResolverService(Database));
         _siteSessions = new Lazy<SiteSessionStore>(() => new SiteSessionStore(Database));
         _http = new Lazy<SourceHttpClient>(() => new SourceHttpClient(_dns.Value, _siteSessions.Value));
+        _thumbnails = new Lazy<SeekThumbnailService>(() => new SeekThumbnailService(_http.Value));
         _bilibiliAccount = new Lazy<BilibiliAccountService>(() => new BilibiliAccountService(Database, _dns.Value));
         _danmaku = new Lazy<DanmakuService>(() => new DanmakuService(_http.Value));
         _danDanPlay = new Lazy<DanDanPlayService>(() => new DanDanPlayService(_http.Value, Database));

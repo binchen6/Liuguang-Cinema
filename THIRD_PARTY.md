@@ -14,6 +14,7 @@
 | CatVodTVSpider | CatVod 架构与接口来源 | [CatVodTVOfficial/CatVodTVSpider](https://github.com/CatVodTVOfficial/CatVodTVSpider) |
 | Jint & Acornima | C# 托管 JavaScript 沙盒（`drpy2 js:` / `CatVod-JS` 规则执行） | [sebastienros/jint](https://github.com/sebastienros/jint) 4.18.1（BSD-2-Clause）、Acornima 1.9.1（BSD-3-Clause） |
 | dex2jar (`dex-translator`) | Java 引擎将外部安卓 DEX 字节码实时转换为 JVM 类文件 | [dex2jar](https://github.com/pxb1988/dex2jar) 2.4.37，Apache-2.0 |
+| JSON-java (`org.json`) | JVM JSON 解析；仅对 `JSONObject.getString`、`JSONArray.getString` 做 Android 数字与布尔标量兼容，其余实现沿用上游 | [JSON-java](https://github.com/stleary/JSON-java) 20260719，Public Domain；保留源码中的许可声明 |
 | BouncyCastle (`bcprov-jdk18on`) | 外部安卓爬虫加密与签名兼容 | [Bouncy Castle](https://www.bouncycastle.org/) 1.87，MIT 兼容许可 |
 | Xerial SQLite JDBC | Android SQLite 宿主的真实 SQL、事务和磁盘持久化；随包包含 Java 驱动与 Windows 原生库 | [sqlite-jdbc 3.54.1.0](https://github.com/xerial/sqlite-jdbc/releases/tag/3.54.1.0)，SQLite 3.54.1，[Apache-2.0 / BSD-2-Clause](https://github.com/xerial/sqlite-jdbc/blob/3.54.1.0/LICENSE)；SQLite 核心为公共领域。固定 `without-natives` 与 `natives-windows` 分类包，不携带其他平台原生库 |
 | SLF4J JUL binding | SQLite JDBC 日志接入 Java 内置日志系统 | [SLF4J 1.7.36](https://www.slf4j.org/license.html)，MIT |

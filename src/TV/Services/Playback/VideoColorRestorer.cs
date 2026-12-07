@@ -201,7 +201,7 @@ internal sealed class VideoColorRestorer
 
         Array.Clear(_histogram);
         var total = 0;
-        var sum = 0d;
+        var sumLog = 0d;
         var outOfLimitedCount = 0;
         var columns = Math.Min(48, width);
         var rows = Math.Min(27, height);
@@ -228,10 +228,11 @@ internal sealed class VideoColorRestorer
                         : Math.Clamp((int)((code10 - 64) * 1023.0 / 876.0 + 0.5), 0, 1023);
 
                     var nits = isHlg ? HlgNitsLut[normalizedIndex] : PqInverseLut[normalizedIndex];
+                    var logNits = Math.Log2(nits + 1);
 
-                    var bin = Math.Clamp((int)(Math.Log2(nits + 1) * logScale), 0, Bins - 1);
+                    var bin = Math.Clamp((int)(logNits * logScale), 0, Bins - 1);
                     _histogram[bin]++;
-                    sum += Math.Min(10_000, nits);
+                    sumLog += logNits;
                     total++;
                 }
             }
@@ -272,7 +273,7 @@ internal sealed class VideoColorRestorer
         var floorPeak = isHlg ? 1000d : Math.Clamp(masteringPeakNits ?? 500d, 400d, 1000d);
         var ceilingPeak = masteringPeakNits is >= 400 and <= 10_000 ? Math.Max(floorPeak, masteringPeakNits.Value) : 10_000d;
         var measuredPeak = Math.Clamp(Math.Max(rawPeak, floorPeak), floorPeak, ceilingPeak);
-        var measuredAverage = Math.Clamp(sum * invTotal, 1, 10_000);
+        var measuredAverage = Math.Clamp(Math.Pow(2, sumLog * invTotal) - 1, 1, 10_000);
 
         var sceneChange = histDiff > 0.55 || measuredPeak > _peakNits * 1.9 || measuredPeak < _peakNits * 0.5;
         var blend = sceneChange ? 0.62 : 0.14;
@@ -282,7 +283,8 @@ internal sealed class VideoColorRestorer
         // Keep SDR reference diffuse white rock-steady at ~203 nits (ITU-R BT.2408);
         // only gently nudge up to 220 nits for very bright HDR scenes to preserve highlight sparkle without darkening midtones.
         var desiredTarget = Math.Clamp(203 + Math.Max(0, _averageNits - 140) * 0.08, 203, 224);
-        _targetNits += (desiredTarget - _targetNits) * blend;
+        var targetBlend = sceneChange ? 0.18 : 0.025;
+        _targetNits += (desiredTarget - _targetNits) * targetBlend;
 
         Current = new(_peakNits, _averageNits, enhancementScale, _targetNits, useFullRange);
         return Current;

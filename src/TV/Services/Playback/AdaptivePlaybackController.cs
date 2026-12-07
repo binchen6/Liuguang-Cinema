@@ -104,6 +104,7 @@ internal sealed class NetworkThroughputMeter
     private const int WindowCapacity = 16;
     private readonly object _sync = new();
     private readonly double[] _window = new double[WindowCapacity];
+    private readonly double[] _windowWeights = new double[WindowCapacity];
     private int _windowCount;
     private int _windowCursor;
     private double _ewmaBytesPerSecond;
@@ -125,6 +126,7 @@ internal sealed class NetworkThroughputMeter
         {
             _lastSampleTickMs = nowMs;
             _window[_windowCursor] = sample;
+            _windowWeights[_windowCursor] = bytes;
             _windowCursor = (_windowCursor + 1) % WindowCapacity;
             if (_windowCount < WindowCapacity) _windowCount++;
 
@@ -162,6 +164,7 @@ internal sealed class NetworkThroughputMeter
         lock (_sync)
         {
             Array.Clear(_window);
+            Array.Clear(_windowWeights);
             _windowCount = 0;
             _windowCursor = 0;
             _ewmaBytesPerSecond = 0;
@@ -180,11 +183,18 @@ internal sealed class NetworkThroughputMeter
             if (_windowCount == 0 || _ewmaBytesPerSecond <= 0)
                 return new(0, 0, _averageRttMs, IsStale: true);
 
-            // Harmonic mean over recent sliding window naturally weights slow weak-network fetches realistically.
+            // Byte-weighted harmonic mean equals total bytes / total transfer time, so tiny API probes
+            // cannot distort the media throughput estimate merely by occupying most window slots.
             var invSum = 0d;
+            var weightSum = 0d;
             for (var i = 0; i < _windowCount; i++)
-                invSum += 1.0 / Math.Max(1.0, _window[i]);
-            var harmonic = _windowCount / Math.Max(1e-9, invSum);
+            {
+                var weight = _windowWeights[i];
+                if (weight <= 0) continue;
+                weightSum += weight;
+                invSum += weight / Math.Max(1.0, _window[i]);
+            }
+            var harmonic = weightSum / Math.Max(1e-9, invSum);
 
             // Blend harmonic mean (65%) with asymmetric EWMA (35%), capped by EWMA to stay conservative under spikes.
             var estimate = Math.Min(_ewmaBytesPerSecond * 1.15, harmonic * 0.65 + _ewmaBytesPerSecond * 0.35);
@@ -339,6 +349,8 @@ internal sealed class AdaptivePlaybackController
         var preferSameResLowerBitrate = false;
         var canAdapt = sample.IsAutomatic && sample.IsPlaying && sample.HasPlayed;
         var hasAnyLower = sample.HasLowerQuality || sample.HasSameResolutionLowerBitrate;
+        if (sample.StallEventsInWindow < _lastProcessedStallCount)
+            _lastProcessedStallCount = sample.StallEventsInWindow;
 
         if (canAdapt)
         {
@@ -348,7 +360,7 @@ internal sealed class AdaptivePlaybackController
             {
                 if (_bufferingSinceMs < 0) _bufferingSinceMs = sample.NowMs;
             }
-            else if (!sample.IsBuffering && buffered > 4.0)
+            else
             {
                 _bufferingSinceMs = -1;
             }
@@ -464,6 +476,7 @@ internal sealed class AdaptivePlaybackController
         _deficitSinceMs = -1;
         _stableSinceMs = -1;
         _oscillationPenaltyLevel = 0;
+        _lastProcessedStallCount = 0;
         _lastUpgradeMs = -1;
         _downgradeCooldownUntilMs = nowMs + BaseDowngradeCooldownMs;
         _upgradeCooldownUntilMs = nowMs + BaseUpgradeCooldownMs;

@@ -1,6 +1,7 @@
 using System.Globalization;
 using System.Text.RegularExpressions;
 using TV.Models;
+using TV.Services.Http;
 using TV.Services.Spider;
 
 namespace TV.Services.Playback;
@@ -266,6 +267,43 @@ internal static partial class HlsManifest
             IFramePlaylistUri = iFramePlaylistUri
         };
     }
+
+    internal static HlsPreviewSegment? FindPreviewSegment(string playlist, Uri baseUri, long targetMs)
+    {
+        if (!IsClosedVodPlaylist(playlist) || playlist.Contains("#EXT-X-KEY:", StringComparison.OrdinalIgnoreCase) ||
+            playlist.Contains("#EXT-X-MAP:", StringComparison.OrdinalIgnoreCase) ||
+            playlist.Contains("#EXT-X-BYTERANGE:", StringComparison.OrdinalIgnoreCase) ||
+            playlist.Contains("#EXT-X-DISCONTINUITY", StringComparison.OrdinalIgnoreCase)) return null;
+        HlsPreviewSegment? containing = null;
+        var startSeconds = 0d;
+        var durationSeconds = 0d;
+        using var reader = new StringReader(playlist);
+        while (reader.ReadLine() is { } raw)
+        {
+            var line = raw.Trim();
+            if (line.StartsWith("#EXTINF:", StringComparison.OrdinalIgnoreCase))
+            {
+                var value = line[8..].Split(',', 2)[0];
+                if (!double.TryParse(value, NumberStyles.Float, CultureInfo.InvariantCulture, out durationSeconds) ||
+                    !double.IsFinite(durationSeconds) || durationSeconds <= 0 || durationSeconds > 86_400) return null;
+                continue;
+            }
+            if (line.Length == 0 || line.StartsWith('#') || durationSeconds <= 0) continue;
+            if (!Uri.TryCreate(baseUri, line, out var uri) || !MediaRequestHeaders.IsHttpAddress(uri) ||
+                Path.GetExtension(uri.AbsolutePath).ToLowerInvariant() is ".m4s" or ".mp4" or ".cmfv" or ".cmfa") return null;
+            var startMs = (long)Math.Round(startSeconds * 1000);
+            var endMs = (long)Math.Round((startSeconds + durationSeconds) * 1000);
+            if (targetMs >= startMs && targetMs < endMs) containing = new(uri.AbsoluteUri, startMs);
+            if (startMs >= targetMs)
+                return startMs - targetMs <= 2000 ? new(uri.AbsoluteUri, startMs) : containing;
+            startSeconds += durationSeconds;
+            durationSeconds = 0;
+        }
+        return containing;
+    }
+
+    private static bool IsClosedVodPlaylist(string playlist) =>
+        IsMediaPlaylist(playlist) && HlsPlaylistCleaner.IsClosedVod(playlist);
 
     private static string? SelectLightweightPreviewVariant(Variant[] original)
     {

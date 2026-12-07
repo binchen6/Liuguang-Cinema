@@ -315,9 +315,10 @@ float3 ApplyDualScaleClarity(float2 uv, float2 minUv, float2 maxUv, float3 color
     float avgFine = (n + s + w + e) * 0.175 + (nw + ne + sw + se) * 0.075;
     float lapFine = cAligned - avgFine;
 
-    // Medium 2px texture detail band (automatically skipped under GPU load when Enhancement < 0.65).
+    // Medium detail reconstruction is useful for upscaling only; native/downscaled frames use the fine band
+    // to avoid halo amplification and four unnecessary texture samples.
     float lapMed = 0.0;
-    if (Enhancement >= 0.65)
+    if (Enhancement >= 0.65 && upscaleRatio > 1.01)
     {
         float2 medStep = texel * 1.75;
         float n2 = SamplePerceptualLuma(clamp(uv - float2(0.0, medStep.y), minUv, maxUv));

@@ -122,16 +122,9 @@ public sealed class SiteSessionStore
         var origin = NormalizeOrigin(uri);
         var now = DateTimeOffset.UtcNow;
         var session = new SiteSession(origin, cookieHeader.Trim(), userAgent.Trim(), now, now.Add(ttl ?? DefaultTtl));
+        var json = JsonSerializer.Serialize(session);
+        await _database.SetSettingAsync(SettingKey(origin), SecretStore.Protect(json), token).ConfigureAwait(false);
         CacheValue(origin, session);
-        try
-        {
-            var json = JsonSerializer.Serialize(session);
-            await _database.SetSettingAsync(SettingKey(origin), SecretStore.Protect(json), token).ConfigureAwait(false);
-        }
-        catch (Exception ex) when (ex is not OperationCanceledException)
-        {
-            Diagnostics.Log($"保存站点验证会话失败 ({origin}): {ex.GetType().Name}");
-        }
     }
 
     public async Task ClearAsync(Uri uri, CancellationToken token = default)
@@ -168,7 +161,11 @@ public sealed class SiteSessionStore
             {
                 var name = first[..eq].Trim();
                 var value = first[(eq + 1)..].Trim();
-                if (name.Length > 0 && !value.Equals("deleted", StringComparison.OrdinalIgnoreCase))
+                if (name.Length == 0) continue;
+                if (value.Length == 0 || value.Equals("deleted", StringComparison.OrdinalIgnoreCase) ||
+                    header.Contains("max-age=0", StringComparison.OrdinalIgnoreCase))
+                    map.Remove(name);
+                else
                     map[name] = value;
             }
         }

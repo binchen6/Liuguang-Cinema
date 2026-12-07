@@ -9,6 +9,7 @@ internal sealed class SeekThumbnailQueue(Action<SeekThumbnail> display, Action? 
     internal Func<long, long, SeekThumbnail?>? CachePeek { get; set; }
     internal Func<bool>? IsDecodeDeferred { get; set; }
     internal Func<int>? DwellDelayMs { get; set; }
+    internal Action? PrefetchCancel { get; set; }
     private long _target = -1;
     private long _duration;
     private long _displayed = -1;
@@ -38,16 +39,11 @@ internal sealed class SeekThumbnailQueue(Action<SeekThumbnail> display, Action? 
             display(cached);
             return;
         }
-        // Entering an uncached bucket must immediately hide stale pixels from the previous timestamp.
+        // Never substitute a nearby scene for the requested timestamp: exact seeking depends on visual accuracy.
         if (clearDisplay is not null && !_visualCleared)
         {
             _visualCleared = true;
             clearDisplay();
-        }
-        if (IsDecodeDeferred?.Invoke() == true)
-        {
-            _retryAfterMs = Environment.TickCount64 + 600;
-            return;
         }
         if (_active is null)
         {
@@ -75,7 +71,11 @@ internal sealed class SeekThumbnailQueue(Action<SeekThumbnail> display, Action? 
                         if (request.IsCancellationRequested || mediaGeneration != _mediaGeneration) return;
                         if (_target != bucket || _duration != duration) continue;
                     }
-                    if (IsDecodeDeferred?.Invoke() == true) break;
+                    if (IsDecodeDeferred?.Invoke() == true)
+                    {
+                        await Task.Delay(250, request.Token);
+                        continue;
+                    }
                     var attemptStarted = Environment.TickCount64;
                     SeekThumbnail? frame = null;
                     try { frame = await provider(bucket, duration, request.Token); }
@@ -92,6 +92,11 @@ internal sealed class SeekThumbnailQueue(Action<SeekThumbnail> display, Action? 
                         _displayedDuration = duration;
                         _displayedGeneration = mediaGeneration;
                         display(frame);
+                    }
+                    else if (frame is null && IsDecodeDeferred?.Invoke() == true)
+                    {
+                        await Task.Delay(250, request.Token);
+                        continue;
                     }
                     else if (frame is null && IsDecodeDeferred?.Invoke() != true && fastRetriedBucket != bucket &&
                         Environment.TickCount64 - attemptStarted <= 350)
@@ -125,6 +130,7 @@ internal sealed class SeekThumbnailQueue(Action<SeekThumbnail> display, Action? 
 
     internal void Reset()
     {
+        PrefetchCancel?.Invoke();
         var previous = _active;
         _active = null;
         _target = _displayed = -1;

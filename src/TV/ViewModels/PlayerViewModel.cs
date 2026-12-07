@@ -270,6 +270,8 @@ public sealed partial class PlayerViewModel : ObservableObject, IDisposable
         return _services.Thumbnails.TryPeekCached(media, positionMs, durationMs, out var frame) ? frame : null;
     }
 
+    internal void CancelSeekThumbnailPrefetch() => _services.Thumbnails.CancelPrefetch();
+
     internal Task<SeekThumbnail?> GetSeekThumbnailAsync(long positionMs, long durationMs, CancellationToken token)
     {
         if (!IsSeekThumbnailEligible() || _resolvedMedia is not { } media) return Task.FromResult<SeekThumbnail?>(null);
@@ -1237,8 +1239,11 @@ public sealed partial class PlayerViewModel : ObservableObject, IDisposable
             PlaybackFeatures.IsEnabled(db, PlaybackFeatures.SmartPrefetchKey),
             PlaybackFeatures.IsEnabled(db, PlaybackFeatures.AdaptiveQualityKey));
         var displayHdr = _displayHdrCached ??= VideoDisplay.IsHdrActive(App.Window.AppWindow.Id);
-        var videoHeight = Math.Max(_services.Player.CurrentVideoHeight, media.ResolvedQuality?.Height ?? 0);
-        var isHighRes = videoHeight >= 1440 || VideoColorCompatibility.IsTenBitColor(media.ColorKind);
+        var videoHeight = Math.Max(media.MainVideoHeight,
+            Math.Max(_services.Player.CurrentVideoHeight, media.ResolvedQuality?.Height ?? 0));
+        if (media.UsesNativeAdaptiveBitrate && media.ResolvedQuality?.Height is not > 0)
+            videoHeight = Math.Max(videoHeight, media.AvailableVideoHeights?.Max() ?? 0);
+        var isHighRes = videoHeight >= 1440;
         var isNetStream = !(Uri.TryCreate(media.Url, UriKind.Absolute, out var u) && u.IsFile);
         var ctx = new SmartPlaybackContext(
             flags,
@@ -1268,10 +1273,11 @@ public sealed partial class PlayerViewModel : ObservableObject, IDisposable
         var plan = EvaluateSmartPlan(media, default);
         ApplySmartPlanResources(in plan);
         var clarityRequested = await PlaybackFeatures.IsEnabledAsync(_services.Database, PlaybackFeatures.ClarityEnhancementKey, token);
-        // When hardware decoding is unavailable (e.g., 4K 10-bit HEVC software decode), bypass optional vmem custom
-        // rendering so zero-copy native direct3d11 avoids CPU double-copy frame drops and audio thread starvation.
-        var wantsCustom = (media.UseCustomColorRendering || (clarityRequested && !media.ForceSoftwareDecoding)) &&
+        var wantsCustom = plan.UseCustomRenderer &&
+            (media.UseCustomColorRendering || (clarityRequested && !media.ForceSoftwareDecoding)) &&
             !_customRenderingFailed && CustomVideoOutputRequested is not null;
+        if (!plan.UseCustomRenderer && clarityRequested && !media.UseCustomColorRendering)
+            media.Notice ??= "4K 原生 D3D11 低延迟输出";
         if (wantsCustom)
         {
             if (_resolvedMedia is not null) await _services.StopPlayerAsync();
@@ -1984,7 +1990,7 @@ public sealed partial class PlayerViewModel : ObservableObject, IDisposable
                 MediaInfoText = snapshot.MediaInfo;
             if (IsBuffering != decision.ShowBuffering) IsBuffering = decision.ShowBuffering;
             if (!decision.ShowBuffering && !positionPending && snapshot.CanControlTimeline &&
-                snapshot.State == VLCState.Paused && snapshot.TimeMs > 1000 && snapshot.LengthMs > 0 &&
+                snapshot.State is VLCState.Paused or VLCState.Playing && snapshot.TimeMs > 1000 && snapshot.LengthMs > 0 &&
                 nowMs >= _nextThumbnailPreparationMs && !IsMusicMode && !IsCasting && !IsLivePlayback &&
                 !request.IsIncomingCast && _resolvedMedia is { } previewMedia)
             {

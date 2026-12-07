@@ -681,8 +681,7 @@ public sealed class PlayerService : IDisposable
             if (request.IsMusic) media.AddOption(":no-video");
             player.EnableHardwareDecoding = HardwareDecoding;
             media.AddOption(HardwareDecoding ? ":avcodec-hw=any" : ":avcodec-hw=none");
-            var isCustomRender = _customCallbackRuntimes.Contains(libVLC);
-            var decodeThreads = (isCustomRender || !HardwareDecoding) ? DecoderThreads : 2;
+            var decodeThreads = HardwareDecoding ? 2 : DecoderThreads;
             media.AddOption($":avcodec-threads={decodeThreads}");
             if (isIso && !openedIsoDirect)
             {

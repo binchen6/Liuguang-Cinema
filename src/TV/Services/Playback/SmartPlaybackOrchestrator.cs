@@ -50,12 +50,13 @@ internal static class SmartPlaybackOrchestrator
         var isTenBit = VideoColorCompatibility.IsTenBitColor(context.SourceColorKind);
         var wantsNativeHdr = f.NativeAdvancedColor && context.DisplayIsHdr && isTenBit;
 
-        // Unified single-pass pipeline: HDR10 + Clarity, SDR Color Restoration + Clarity,
-        // SDR + Clarity, Dolby Vision Profile 5 (always needs custom IPTPQc2 shader),
-        // or HDR/Dolby Color Restoration on SDR displays all execute cleanly in ONE pass.
-        var useCustom = f.ClarityEnhancement
-            || context.SourceColorKind == VideoColorKind.DolbyVisionProfile5
-            || (f.ColorRestoration && isEnhancedColor && !wantsNativeHdr);
+        // HDR/Dolby color processing and ordinary-resolution clarity share one custom pass.
+        // High-resolution SDR without a color-conversion requirement stays on native D3D11,
+        // avoiding the DX11 -> CPU NV12 -> GPU round trip that starves playback and audio.
+        var requiresCustomColor = context.SourceColorKind == VideoColorKind.DolbyVisionProfile5 ||
+            (f.ColorRestoration && isEnhancedColor && !wantsNativeHdr);
+        var preferNativeHighResolution = context.IsHighResolution && !isTenBit && !requiresCustomColor;
+        var useCustom = requiresCustomColor || (f.ClarityEnhancement && !preferNativeHighResolution);
         var outputHdr10 = wantsNativeHdr;
         var skipVideoViewPreInit = useCustom;
 

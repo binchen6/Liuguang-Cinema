@@ -48,14 +48,14 @@ $env:TV_DATA_ROOT = Join-Path $PWD 'artifacts/tmp/dev-profile'
 | `src/TV/Services/Vod/`、`Spider/` | `VodClientRouter` 三层调度、22 个原生站点适配器、`UniversalProtocolVodProvider`、`UniversalAutoHtmlVodProvider`、`JsSpiderClient`（`drpy2 js:` + `CryptoJS.AES` + T3）、`PySpiderClient` 与 Java IPC |
 | `src/TV/Services/Packs/` | `RepoPackService` / `RepoPackVodProvider`：独立 GitHub 资源包清单解析、自动匹配安装、SHA-256 与 Zip-Slip 校验、热重载 |
 | `src/TV/Services/Http/`、`Imaging/` | `GitHubMirrorService`（5 条国内镜像加速 + 流式 SHA-256）、自定义 DNS、跨域请求头隔离、分片头部探测与 HTTP/2 图片池 |
-| `src/TV/Services/Playback/` | `PlaybackSeekCoordinator` 无回弹状态机、`AdaptivePlaybackController`（无极码率与自动画质统一联动 + 防震荡 + 右上角轻提示）、`SmartPlaybackOrchestrator`（智能画质与弱网全项深度联动 + 内存与清晰度补偿协同）、`MediaColorProbe`（杜比视界 Profile 5/8 与漏标 HDR `.m3u8`/`.ts` SPS VUI 自动探测）、`VideoColorRestorer`（预计算 LUT 加速 BT.2390 + HLG OOTF 色彩还原与双尺度自适应清晰度增强 + 650ms 光学扫描切换动画）、`IsoMediaReader`（`.iso` 光盘镜像播放）、`SeekThumbnailService`（热复用解码器、弱网带宽护航与视口钳制）、`PlaybackHistoryWriter`（即时落盘与退出同步冲刷）、字幕、弹幕匹配（`MediaMatching`）、防休眠与离线下载 |
+| `src/TV/Services/Playback/` | `PlaybackSeekCoordinator` 无回弹状态机、`AdaptivePlaybackController`（无极码率与自动画质统一联动 + 防震荡 + 右上角轻提示）、`SmartPlaybackOrchestrator`（智能画质与弱网全项深度联动 + 内存与清晰度补偿协同）、`MediaColorProbe`（杜比视界 Profile 5/8、漏标 HDR `.m3u8`/`.ts` SPS VUI 自动探测、远程 MP4 有限 Range 尺寸与色彩探测）、`VideoColorRestorer`（预计算 LUT 加速 BT.2390 + HLG OOTF 色彩还原与双尺度自适应清晰度增强 + 650ms 光学扫描切换动画）、`IsoMediaReader`（`.iso` 光盘镜像播放）、`SeekThumbnailService`（播放中仅预取轻量清单、暂停帧预取、真实时间窗缓存、按媒体类型选择硬解/软解、远程 MP4 可定位后单次 seek、HLS 分片定位与真实帧追赶、弱网后台预取限流）、`PlaybackHistoryWriter`（即时落盘与退出同步冲刷）、字幕、弹幕匹配（`MediaMatching`）、防休眠与离线下载 |
 | `src/TV/Services/Cloud/` | 四网盘接口、纯 C# secp256k1 阿里设备签名、跳转感知 `CloudBlockCache` 与回环安全媒体代理 `CloudMediaProxy`（VOD 首片独占预热、3 次 HTTP Range 206 断流续传、动态前向预取与实时吞吐/缓冲遥测） |
 | `src/TV/Services/AI/` | 阿里云百炼字幕生成、双语翻译、无头音轨提取与 WASAPI 进程环回实时字幕 |
 | `src/TV/Services/Live/`、`Casting/` | 直播源聚合、EPG 节目单、DLNA/UPnP 与手机扫码投屏接收 |
 | `src/TV/Services/Library/`、`Metadata/` | 本地媒体索引、侧车字幕/弹幕、目录监视、`MediaServerService`（Emby / Jellyfin / WebDAV / NAS 导入与播放）、`NasShareConnector`（SMB/UNC/映射盘凭据与根边界校验）及豆瓣公开元数据 |
 | `src/TV/Services/Persistence/`、`Maintenance/` | SQLite（3 MB 页缓存、24h 节流过期元数据清理、退出 WAL Checkpoint、`VACUUM` 压缩与无敏备份恢复）、Windows DPAPI `SecretStore` 与分项风险分级清理引擎 `CleanupService` |
 | `src/TV/Services/Updates/` | GitHub Release 检查、复用 `GitHubMirrorService` 多镜分片下载与双向差异增量升级 |
-| `engine/catvod/` | Java 17/21 CatVod JSON IPC 引擎、`ExternalJarLoader`（DEX 转译 + 5 条国内镜像）与 Android 兼容层 |
+| `engine/catvod/` | Java 17/21 CatVod JSON IPC 引擎、`ExternalJarLoader`（DEX 转译 + 5 条国内镜像）、Android 兼容层及 `org.json` 数字/布尔标量读取兼容 |
 | `installer/`、`scripts/` | Inno Setup 完整/增量安装脚本（含污染/失效旧安装路径自愈与分项卸载数据选项对话框）、打包签名（自动清理临时暂存目录）、启动测速、离线协议回归与注册表隔离 QA 脚本 |
 
 ## 4. 安全与仓库资源包约定

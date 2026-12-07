@@ -8,12 +8,14 @@ internal readonly record struct MediaColorInfo(
     bool? FullRange = null,
     double? MasteringPeakNits = null,
     int? DolbyProfile = null,
-    int? DolbyBlCompat = null);
+    int? DolbyBlCompat = null,
+    int Width = 0,
+    int Height = 0);
 
 /// <summary>
-/// Lightweight, bounded container color-space probe for MP4/MOV/MKV/WebM streams.
-/// Detects Dolby Vision (Profile 5 IPTPQc2 vs Profile 7/8 compatible), HDR10 (PQ), HLG,
-/// wide-gamut BT.2020 SDR (帧彩), signal range, and mastering peak luminance with zero external dependencies.
+/// Lightweight, bounded media probe for MP4/MOV/MKV/WebM and elementary video streams.
+/// Reads visible dimensions, Dolby Vision, HDR10/HLG, wide-gamut SDR, signal range,
+/// and mastering luminance without a full decoder or external dependencies.
 /// </summary>
 internal static class MediaColorProbe
 {
@@ -136,6 +138,50 @@ internal static class MediaColorProbe
 
     private static MediaColorInfo ProbeMp4Span(ReadOnlySpan<byte> data) => ParseMp4Container(data, 0);
 
+    internal static MediaColorInfo ProbeMp4Metadata(ReadOnlySpan<byte> data) =>
+        data.Length >= 8 && data.Slice(4, 4).SequenceEqual("moov"u8) ? ParseMp4Container(data, 0) : default;
+
+    internal static bool TryFindMp4MoovRange(ReadOnlySpan<byte> head, long totalLength, int maxBytes,
+        out long offset, out int length)
+    {
+        offset = 0;
+        length = 0;
+        if (!IsIsoBmff(head) || totalLength < head.Length || maxBytes < 16) return false;
+        while (offset + 8 <= head.Length && offset + 8 <= totalLength)
+        {
+            var pos = (int)offset;
+            ulong size = BinaryPrimitives.ReadUInt32BigEndian(head.Slice(pos, 4));
+            var headerSize = 8L;
+            if (size == 1)
+            {
+                if (pos + 16 > head.Length) return false;
+                size = BinaryPrimitives.ReadUInt64BigEndian(head.Slice(pos + 8, 8));
+                headerSize = 16;
+            }
+            else if (size == 0)
+            {
+                size = (ulong)(totalLength - offset);
+            }
+            if (size < (ulong)headerSize || size > (ulong)(totalLength - offset)) return false;
+            if (head.Slice(pos + 4, 4).SequenceEqual("moov"u8))
+            {
+                if (size > (ulong)maxBytes) return false;
+                length = (int)size;
+                return true;
+            }
+            var next = offset + (long)size;
+            if (next > head.Length)
+            {
+                if (totalLength - next < 16 || totalLength - next > maxBytes) return false;
+                offset = next;
+                length = (int)(totalLength - next);
+                return true;
+            }
+            offset = next;
+        }
+        return false;
+    }
+
     private static MediaColorInfo ParseMp4Container(ReadOnlySpan<byte> data, int depth)
     {
         if (depth > MaxBoxDepth) return default;
@@ -145,6 +191,8 @@ internal static class MediaColorProbe
         int? dolbyProfile = null;
         int? dolbyBlCompat = null;
         int primaries = 0, transfer = 0;
+        var width = 0;
+        var height = 0;
 
         var pos = 0;
         while (pos + 8 <= data.Length)
@@ -183,11 +231,11 @@ internal static class MediaColorProbe
                 case 0x6D646961: // mdia
                 case 0x6D696E66: // minf
                 case 0x7374626C: // stbl
-                    Merge(ref color, ref fullRange, ref peakNits, ref dolbyProfile, ref dolbyBlCompat, ParseMp4Container(body, depth + 1));
+                    Merge(ref color, ref fullRange, ref peakNits, ref dolbyProfile, ref dolbyBlCompat, ref width, ref height, ParseMp4Container(body, depth + 1));
                     break;
                 case 0x73747364: // stsd (4 version/flags + 4 entry_count)
                     if (body.Length > 8)
-                        Merge(ref color, ref fullRange, ref peakNits, ref dolbyProfile, ref dolbyBlCompat, ParseMp4Container(body[8..], depth + 1));
+                        Merge(ref color, ref fullRange, ref peakNits, ref dolbyProfile, ref dolbyBlCompat, ref width, ref height, ParseMp4Container(body[8..], depth + 1));
                     break;
                 case 0x64766831: // dvh1
                 case 0x64766865: // dvhe
@@ -195,16 +243,18 @@ internal static class MediaColorProbe
                 case 0x64766131: // dva1
                 case 0x64766176: // dvav
                     if (color == VideoColorKind.Unknown) color = VideoColorKind.DolbyVision;
+                    ReadMp4VisualSampleSize(body, ref width, ref height);
                     if (body.Length > 78)
-                        Merge(ref color, ref fullRange, ref peakNits, ref dolbyProfile, ref dolbyBlCompat, ParseMp4Container(body[78..], depth + 1));
+                        Merge(ref color, ref fullRange, ref peakNits, ref dolbyProfile, ref dolbyBlCompat, ref width, ref height, ParseMp4Container(body[78..], depth + 1));
                     break;
                 case 0x68766331: // hvc1
                 case 0x68657631: // hev1
                 case 0x61766331: // avc1
                 case 0x61763031: // av01
                 case 0x76703039: // vp09
+                    ReadMp4VisualSampleSize(body, ref width, ref height);
                     if (body.Length > 78)
-                        Merge(ref color, ref fullRange, ref peakNits, ref dolbyProfile, ref dolbyBlCompat, ParseMp4Container(body[78..], depth + 1));
+                        Merge(ref color, ref fullRange, ref peakNits, ref dolbyProfile, ref dolbyBlCompat, ref width, ref height, ParseMp4Container(body[78..], depth + 1));
                     break;
                 case 0x64766343: // dvcC
                 case 0x64767643: // dvvC
@@ -246,7 +296,19 @@ internal static class MediaColorProbe
         }
 
         var resolved = ResolveCicpAndDolby(color, dolbyProfile, dolbyBlCompat, primaries, transfer);
-        return new MediaColorInfo(resolved, fullRange, peakNits, dolbyProfile, dolbyBlCompat);
+        return new MediaColorInfo(resolved, fullRange, peakNits, dolbyProfile, dolbyBlCompat, width, height);
+    }
+
+    private static void ReadMp4VisualSampleSize(ReadOnlySpan<byte> body, ref int width, ref int height)
+    {
+        if (body.Length < 28) return;
+        var sampleWidth = BinaryPrimitives.ReadUInt16BigEndian(body.Slice(24, 2));
+        var sampleHeight = BinaryPrimitives.ReadUInt16BigEndian(body.Slice(26, 2));
+        if (sampleWidth is > 0 and <= 16384 && sampleHeight is > 0 and <= 16384)
+        {
+            width = sampleWidth;
+            height = sampleHeight;
+        }
     }
 
     private static MediaColorInfo ProbeMkvSpan(ReadOnlySpan<byte> data)
@@ -256,14 +318,37 @@ internal static class MediaColorProbe
         double? peakNits = null;
         int? dolbyProfile = null;
         int? dolbyBlCompat = null;
+        var width = 0;
+        var height = 0;
 
-        // Scan bounded EBML header/Tracks window for Matroska Colour (0x55B0) and Dolby dvcC/dvvC extra data.
+        // Scan bounded EBML header/Tracks window for video dimensions, Matroska Colour (0x55B0) and Dolby dvcC/dvvC extra data.
         // Stop immediately at the first Cluster (0x1F43B675) so compressed media payloads never trigger false positives.
         var pos = 0;
         while (pos + 4 < data.Length)
         {
             if (data[pos] == 0x1F && data[pos + 1] == 0x43 && data[pos + 2] == 0xB6 && data[pos + 3] == 0x75)
                 break;
+            if (data[pos] == 0xE1) // Video element
+            {
+                var p = pos + 1;
+                if (TryReadEbmlVint(data, ref p, out var size) && size > 0 && size <= 64 * 1024 && p < data.Length)
+                {
+                    var end = (int)Math.Min(p + (long)size, data.Length);
+                    for (var vp = p; vp + 3 <= end; vp++)
+                    {
+                        if (data[vp] is not (0xB0 or 0xBA)) continue;
+                        var id = data[vp];
+                        var sp = vp + 1;
+                        if (!TryReadEbmlVint(data, ref sp, out var dimension) || dimension == 0 || dimension > 4 || sp + (int)dimension > end) continue;
+                        var value = ReadBigEndianUint(data.Slice(sp, (int)dimension));
+                        if (value == 0 || value > 16384) continue;
+                        if (id == 0xB0) width = Math.Max(width, (int)value);
+                        else height = Math.Max(height, (int)value);
+                    }
+                    pos = end;
+                    continue;
+                }
+            }
             if (data[pos] == 0x55 && data[pos + 1] == 0xB0) // Colour element
             {
                 var p = pos + 2;
@@ -305,7 +390,7 @@ internal static class MediaColorProbe
         }
 
         var color = ResolveCicpAndDolby(VideoColorKind.Unknown, dolbyProfile, dolbyBlCompat, primaries, transfer);
-        return new MediaColorInfo(color, fullRange, peakNits, dolbyProfile, dolbyBlCompat);
+        return new MediaColorInfo(color, fullRange, peakNits, dolbyProfile, dolbyBlCompat, width, height);
     }
 
     private static void ParseMkvColour(ReadOnlySpan<byte> colour, ref int primaries, ref int transfer,
@@ -375,7 +460,7 @@ internal static class MediaColorProbe
     }
 
     private static void Merge(ref VideoColorKind color, ref bool? fullRange, ref double? peakNits,
-        ref int? dolbyProfile, ref int? dolbyBlCompat, MediaColorInfo child)
+        ref int? dolbyProfile, ref int? dolbyBlCompat, ref int width, ref int height, MediaColorInfo child)
     {
         if (child.DolbyProfile.HasValue) dolbyProfile = child.DolbyProfile;
         if (child.DolbyBlCompat.HasValue) dolbyBlCompat = child.DolbyBlCompat;
@@ -384,6 +469,7 @@ internal static class MediaColorProbe
             color = child.ColorKind;
         fullRange ??= child.FullRange;
         peakNits ??= child.MasteringPeakNits;
+        if (child.Width > 0 && child.Height > 0) (width, height) = (child.Width, child.Height);
     }
 
     private static bool TryReadEbmlVint(ReadOnlySpan<byte> data, ref int pos, out ulong value)
@@ -499,11 +585,10 @@ internal static class MediaColorProbe
             if ((nal[0] & 0x80) == 0 && ((nal[0] >> 1) & 0x3F) == 33 && (nal[1] & 0x07) >= 1)
             {
                 var rbsp = StripEmulationPrevention(nal[2..], maxOut: 1024);
-                if (TryParseHevcSpsVui(rbsp, out var primaries, out var transfer, out var fullRange))
+                if (TryParseHevcSpsVui(rbsp, out var primaries, out var transfer, out var fullRange, out var width, out var height))
                 {
                     var kind = ResolveCicpAndDolby(VideoColorKind.Unknown, null, null, primaries, transfer);
-                    if (kind != VideoColorKind.Unknown || fullRange.HasValue)
-                        return new MediaColorInfo(kind, fullRange);
+                    return new MediaColorInfo(kind, fullRange, Width: width, Height: height);
                 }
             }
 
@@ -511,11 +596,10 @@ internal static class MediaColorProbe
             if ((nal[0] & 0x80) == 0 && (nal[0] & 0x1F) == 7)
             {
                 var rbsp = StripEmulationPrevention(nal[1..], maxOut: 1024);
-                if (TryParseAvcSpsVui(rbsp, out var primaries, out var transfer, out var fullRange))
+                if (TryParseAvcSpsVui(rbsp, out var primaries, out var transfer, out var fullRange, out var width, out var height))
                 {
                     var kind = ResolveCicpAndDolby(VideoColorKind.Unknown, null, null, primaries, transfer);
-                    if (kind != VideoColorKind.Unknown || fullRange.HasValue)
-                        return new MediaColorInfo(kind, fullRange);
+                    return new MediaColorInfo(kind, fullRange, Width: width, Height: height);
                 }
             }
         }
@@ -612,11 +696,20 @@ internal static class MediaColorProbe
         public bool TrySkipSe() => TryReadUe(out _);
     }
 
-    private static bool TryParseHevcSpsVui(ReadOnlySpan<byte> rbsp, out int primaries, out int transfer, out bool? fullRange)
+    private static uint CropDimension(uint coded, uint first, uint second, uint unit)
+    {
+        var crop = ((ulong)first + second) * unit;
+        return crop >= coded ? 0 : coded - (uint)crop;
+    }
+
+    private static bool TryParseHevcSpsVui(ReadOnlySpan<byte> rbsp, out int primaries, out int transfer, out bool? fullRange,
+        out int width, out int height)
     {
         primaries = 0;
         transfer = 0;
         fullRange = null;
+        width = 0;
+        height = 0;
         var r = new BitReader(rbsp);
         if (!r.SkipBits(4)) return false; // sps_video_parameter_set_id
         if (!r.CanRead(4)) return false;
@@ -641,14 +734,28 @@ internal static class MediaColorProbe
         }
 
         if (!r.TryReadUe(out _)) return false; // sps_seq_parameter_set_id
-        if (!r.TryReadUe(out var chromaFormatIdc)) return false;
-        if (chromaFormatIdc == 3 && !r.SkipBits(1)) return false; // separate_colour_plane_flag
-        if (!r.TryReadUe(out _) || !r.TryReadUe(out _)) return false; // pic_width / pic_height
+        if (!r.TryReadUe(out var chromaFormatIdc) || chromaFormatIdc > 3) return false;
+        var separateColourPlane = false;
+        if (chromaFormatIdc == 3)
+        {
+            if (!r.CanRead(1)) return false;
+            separateColourPlane = r.ReadBits(1) != 0;
+        }
+        if (!r.TryReadUe(out var codedWidth) || !r.TryReadUe(out var codedHeight) ||
+            codedWidth is 0 or > 16384 || codedHeight is 0 or > 16384) return false;
+        Span<uint> crop = [0, 0, 0, 0];
         if (!r.CanRead(1)) return false;
         if (r.ReadBits(1) != 0) // conformance_window_flag
         {
-            for (var i = 0; i < 4; i++) if (!r.TryReadUe(out _)) return false;
+            for (var i = 0; i < 4; i++) if (!r.TryReadUe(out crop[i])) return false;
         }
+        var subWidth = chromaFormatIdc is 1 or 2 && !separateColourPlane ? 2u : 1u;
+        var subHeight = chromaFormatIdc == 1 && !separateColourPlane ? 2u : 1u;
+        var visibleWidth = CropDimension(codedWidth, crop[0], crop[1], subWidth);
+        var visibleHeight = CropDimension(codedHeight, crop[2], crop[3], subHeight);
+        if (visibleWidth == 0 || visibleHeight == 0) return false;
+        width = (int)visibleWidth;
+        height = (int)visibleHeight;
         if (!r.TryReadUe(out _) || !r.TryReadUe(out _)) return false; // bit_depth_luma/chroma_minus8
         if (!r.TryReadUe(out var log2MaxPocLsbMinus4)) return false;
         if (!r.CanRead(1)) return false;
@@ -689,7 +796,7 @@ internal static class MediaColorProbe
         }
 
         if (!r.SkipBits(2)) return false; // sps_temporal_mvp + strong_intra_smoothing
-        if (!r.CanRead(1) || r.ReadBits(1) == 0) return false; // vui_parameters_present_flag
+        if (!r.CanRead(1) || r.ReadBits(1) == 0) return true; // vui_parameters_present_flag
 
         // Parse VUI parameters (ITU-T H.265 E.2.1)
         if (!r.CanRead(1)) return false;
@@ -766,11 +873,16 @@ internal static class MediaColorProbe
         return true;
     }
 
-    private static bool TryParseAvcSpsVui(ReadOnlySpan<byte> rbsp, out int primaries, out int transfer, out bool? fullRange)
+    private static bool TryParseAvcSpsVui(ReadOnlySpan<byte> rbsp, out int primaries, out int transfer, out bool? fullRange,
+        out int width, out int height)
     {
         primaries = 0;
         transfer = 0;
         fullRange = null;
+        width = 0;
+        height = 0;
+        var chroma = 1u;
+        var separateColourPlane = false;
         var r = new BitReader(rbsp);
         if (!r.CanRead(24)) return false;
         var profileIdc = r.ReadBits(8);
@@ -778,8 +890,12 @@ internal static class MediaColorProbe
         if (!r.TryReadUe(out _)) return false; // seq_parameter_set_id
         if (profileIdc is 100 or 110 or 122 or 244 or 44 or 83 or 86 or 118 or 128 or 138 or 139 or 134 or 135)
         {
-            if (!r.TryReadUe(out var chroma)) return false;
-            if (chroma == 3 && !r.SkipBits(1)) return false;
+            if (!r.TryReadUe(out chroma) || chroma > 3) return false;
+            if (chroma == 3)
+            {
+                if (!r.CanRead(1)) return false;
+                separateColourPlane = r.ReadBits(1) != 0;
+            }
             if (!r.TryReadUe(out _) || !r.TryReadUe(out _) || !r.SkipBits(1)) return false;
             if (!r.CanRead(1)) return false;
             if (r.ReadBits(1) != 0) // seq_scaling_matrix_present_flag
@@ -814,13 +930,25 @@ internal static class MediaColorProbe
             if (!r.SkipBits(1) || !r.TrySkipSe() || !r.TrySkipSe() || !r.TryReadUe(out var n) || n > 256) return false;
             for (var i = 0; i < (int)n; i++) if (!r.TrySkipSe()) return false;
         }
-        if (!r.TryReadUe(out _) || !r.SkipBits(1) || !r.TryReadUe(out _) || !r.TryReadUe(out _)) return false;
+        if (!r.TryReadUe(out _) || !r.SkipBits(1) || !r.TryReadUe(out var widthMbs) || !r.TryReadUe(out var heightMapUnits) ||
+            widthMbs > 1024 || heightMapUnits > 1024) return false;
         if (!r.CanRead(1)) return false;
-        if (r.ReadBits(1) == 0 && !r.SkipBits(1)) return false; // frame_mbs_only_flag -> mb_adaptive_frame_field_flag
+        var frameMbsOnly = r.ReadBits(1) != 0;
+        if (!frameMbsOnly && !r.SkipBits(1)) return false; // mb_adaptive_frame_field_flag
         if (!r.SkipBits(1)) return false; // direct_8x8_inference_flag
+        Span<uint> crop = [0, 0, 0, 0];
         if (!r.CanRead(1)) return false;
-        if (r.ReadBits(1) != 0) { for (var i = 0; i < 4; i++) if (!r.TryReadUe(out _)) return false; } // frame_cropping_flag
-        if (!r.CanRead(1) || r.ReadBits(1) == 0) return false; // vui_parameters_present_flag
+        if (r.ReadBits(1) != 0) { for (var i = 0; i < 4; i++) if (!r.TryReadUe(out crop[i])) return false; }
+        var cropUnitX = chroma is 1 or 2 && !separateColourPlane ? 2u : 1u;
+        var cropUnitY = (chroma == 1 && !separateColourPlane ? 2u : 1u) * (frameMbsOnly ? 1u : 2u);
+        var codedWidth = (widthMbs + 1) * 16;
+        var codedHeight = (heightMapUnits + 1) * 16 * (frameMbsOnly ? 1u : 2u);
+        var visibleWidth = CropDimension(codedWidth, crop[0], crop[1], cropUnitX);
+        var visibleHeight = CropDimension(codedHeight, crop[2], crop[3], cropUnitY);
+        if (visibleWidth == 0 || visibleHeight == 0 || visibleWidth > 16384 || visibleHeight > 16384) return false;
+        width = (int)visibleWidth;
+        height = (int)visibleHeight;
+        if (!r.CanRead(1) || r.ReadBits(1) == 0) return true; // vui_parameters_present_flag
 
         if (!r.CanRead(1)) return false;
         if (r.ReadBits(1) != 0)

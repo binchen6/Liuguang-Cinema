@@ -17,7 +17,7 @@
 2. **三层全源自适应生态 × 仓库资源包（原生 > 通用 > 专属包）**
    支持 C# 原生直连、通用多协议、自动 HTML、`drpy2 js:` 与 `CryptoJS`、Python 和 Android DEX 动态转译。导入仓库时可匹配专属资源包。独立资源包仓库提供 SHA-256，下载包体时可走国内镜像。支持按仓切换，导入时可自定义仓库名，也可随时重命名。 [Liuguang-RepoPacks](https://github.com/binchen6/Liuguang-RepoPacks)
 3. **自研色彩还原与 D3D11 渲染 × 弱网无极码率联动**
-   支持原生/兼容杜比播放、默认开启 BT.2390 / HLG 智能色彩还原（含漏标 HDR `.m3u8`/`.ts` 自动识别）、噪声门控清晰度与 `.iso` 光盘镜像播放；默认 `:avcodec-hw=any` 硬解自动降级软解，搭载 `AdaptivePlaybackController` 无极码率与自动画质统一防震荡联动、`PlaybackSeekCoordinator` 零回弹状态机、进度条热复用缩略图预览与 3 秒悬停感知隐藏控制栏。
+   支持原生/兼容杜比播放、默认开启 BT.2390 / HLG 智能色彩还原（含漏标 HDR `.m3u8`/`.ts` 自动识别）、噪声门控清晰度与 `.iso` 光盘镜像播放；默认 `:avcodec-hw=any` 硬解自动降级软解，搭载 `AdaptivePlaybackController` 无极码率与自动画质统一防震荡联动、`PlaybackSeekCoordinator` 零回弹状态机、进度条真实时间戳缩略图预览与 3 秒悬停感知隐藏控制栏。
 4. **四大网盘直连 × 自建影视库与自适应媒体库 × 直播与投屏**
    阿里、夸克、UC、百度网盘通过本地 `127.0.0.1` 回环代理和弱网分块预取直连播放；媒体库原生支持 **Emby、Jellyfin、WebDAV 与 NAS（SMB/UNC/映射盘）** 连接导入，观看历史封面右下角清晰显示已看集数，支持 M3U/TXT 直播与 EPG 回看、DLNA 与扫码投屏。
 5. **纯净原生工程 × 轻量低门槛 × 本地优先隐私边界**

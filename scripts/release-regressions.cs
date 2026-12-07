@@ -1053,6 +1053,21 @@ Check(VideoColorMath.PqInverse(0) == 0 && Math.Abs(VideoColorMath.PqInverse(1) -
     Check(dvWarmSrgb.R > dvWarmSrgb.G && dvWarmSrgb.G > dvWarmSrgb.B,
         "Dolby Vision Profile 5 IPTPQc2 chromatic decode preserves natural warm hue balance");
 }
+{
+    var scene = new ushort[48 * 27];
+    for (var i = 0; i < scene.Length; i++) scene[i] = (ushort)((i % 10 == 0 ? 940 : 64) << 6);
+    var analyzer = new VideoColorRestorer();
+    analyzer.Reset(masteringPeakNits: 1000, knownFullRange: false);
+    var pin = System.Runtime.InteropServices.GCHandle.Alloc(scene, System.Runtime.InteropServices.GCHandleType.Pinned);
+    try
+    {
+        var settings = analyzer.ObserveP010(pin.AddrOfPinnedObject(), 48 * 2, 48, 27,
+            VideoColorKind.Hdr10, 1.0, nowMs: 1_000, knownFullRange: false, masteringPeakNits: 1000);
+        Check(settings.AverageNits < 95 && Math.Abs(settings.TargetNits - 203) < 0.001,
+            "Log-luminance scene analysis prevents isolated HDR highlights from dominating exposure or moving diffuse white");
+    }
+    finally { pin.Free(); }
+}
 Check(NativeShaderCompiler.VertexShader.Length > 0 && NativeShaderCompiler.PixelShader.Length > 0,
     "The embedded HLSL vertex and pixel shaders compile through the Windows D3D compiler");
 const string colorMaster = """
@@ -1221,6 +1236,11 @@ Check(compatibleHls is { Range: HlsVideoRange.Sdr, VariantCount: 2 } && compatib
     var spiked = meter.Snapshot(14_500);
     Check(spiked.BytesPerSecond is > 400_000 and < 1_500_000 && !spiked.IsStale,
         "Harmonic throughput meter dampens single local-cache burst spikes instead of overestimating bandwidth");
+    var weightedMeter = new NetworkThroughputMeter();
+    weightedMeter.Record(8 * 1024 * 1024, TimeSpan.FromSeconds(1), 1_000);
+    for (var i = 0; i < 3; i++) weightedMeter.Record(1024, TimeSpan.FromSeconds(1), 2_000 + i * 1_000);
+    Check(weightedMeter.Snapshot(5_000).BytesPerSecond > 1_000_000,
+        "Byte-weighted throughput prevents tiny slow probes from collapsing the media bandwidth estimate");
     var stale = meter.Snapshot(45_000); // 31s idle
     Check(stale.IsStale && stale.BytesPerSecond < spiked.BytesPerSecond * 0.65,
         "Throughput meter applies staleness decay when upstream stalls silently for >12 seconds");
@@ -1264,6 +1284,26 @@ Check(compatibleHls is { Range: HlsVideoRange.Sdr, VariantCount: 2 } && compatib
         StreamBitrateBytesPerSec: 1_500_000, HasSameResolutionLowerBitrate: false, StallEventsInWindow: 3));
     Check(microDrop.SuggestLowerQuality && microDrop.Action == AdaptiveAction.LowerQuality,
         "Repeated micro-stalls inside the rolling window trigger step-down even without continuous 8s buffering");
+    _ = microCtrl.Evaluate(new AdaptivePlaybackSample(
+        5_000_000, 0.9, 24, false, true, true, true, true, false, 0, 0, NowMs: 30_000,
+        StreamBitrateBytesPerSec: 1_500_000, StallEventsInWindow: 0));
+    var nextMicroDrop = microCtrl.Evaluate(new AdaptivePlaybackSample(
+        700_000, 0.55, 3.5, false, true, true, true, true, false, 0, 0, NowMs: 66_000,
+        StreamBitrateBytesPerSec: 1_500_000, StallEventsInWindow: 3));
+    Check(nextMicroDrop.SuggestLowerQuality,
+        "A new micro-stall burst can trigger adaptation after the previous rolling-window count resets");
+
+    var interruptedBuffering = new AdaptivePlaybackController();
+    AdaptivePlaybackSample BufferingSample(long now, double buffered, double bytes, bool buffering = true) => new(
+        bytes, 0.55, buffered, buffering, true, true, true, true, false, 0, 0, now,
+        StreamBitrateBytesPerSec: 1_500_000);
+    _ = interruptedBuffering.Evaluate(BufferingSample(1_000, 1, 700_000));
+    _ = interruptedBuffering.Evaluate(BufferingSample(5_000, 10, 2_000_000));
+    _ = interruptedBuffering.Evaluate(BufferingSample(9_000, 1, 700_000));
+    var interruptedTooSoon = interruptedBuffering.Evaluate(BufferingSample(10_000, 1, 700_000));
+    var interruptedSustained = interruptedBuffering.Evaluate(BufferingSample(17_100, 1, 700_000));
+    Check(!interruptedTooSoon.SuggestLowerQuality && interruptedSustained.SuggestLowerQuality,
+        "Non-severe buffering clears stale timing so only eight consecutive severe seconds trigger a downgrade");
 
     var deficitCtrl = new AdaptivePlaybackController();
     AdaptivePlaybackDecision deficitDecision = default;
@@ -1419,8 +1459,8 @@ Check(compatibleHls is { Range: HlsVideoRange.Sdr, VariantCount: 2 } && compatib
     if (File.Exists(patternTs))
     {
         var tsProbe = MediaColorProbe.ProbeFile(patternTs);
-        Check(tsProbe.ColorKind == VideoColorKind.Hdr10 && tsProbe.FullRange == false,
-            "MediaColorProbe parses MPEG-TS HEVC SPS VUI and detects unlabeled HDR10 PQ streams for automatic BT.2390 restoration");
+        Check(tsProbe.ColorKind == VideoColorKind.Hdr10 && tsProbe.FullRange == false && tsProbe.Width > 0 && tsProbe.Height > 0,
+            "MediaColorProbe parses MPEG-TS HEVC SPS dimensions and VUI for native renderer selection and BT.2390 restoration");
     }
 
     // 2. Self-hosted MediaServerService: Emby, Jellyfin, WebDAV, NAS + DPAPI secret isolation + retention across reset
@@ -2462,14 +2502,25 @@ using (var thumbnailDeadline = new CancellationTokenSource(TimeSpan.FromSeconds(
     var warm = await thumbnails.CaptureAsync(media, 2000, 12000, thumbnailDeadline.Token);
     static bool VerifiesColor(SeekThumbnail? thumbnail, bool blue, int target)
     {
-        if (thumbnail is not { } frame || Math.Abs(frame.TimestampMs - target) > 600) return false;
+        if (thumbnail is not { } frame || frame.TimestampMs < target - 500 || frame.TimestampMs > target + 2000) return false;
         var center = (frame.Height / 2 * frame.Width + frame.Width / 2) * 4;
         return frame.Bgra[center + (blue ? 0 : 2)] > 150 &&
             frame.Bgra[center + (blue ? 2 : 0)] < 70 && frame.Bgra.Where((_, i) => i % 4 == 3).All(a => a == byte.MaxValue);
     }
     Check(VerifiesColor(cold, true, 8000) && VerifiesColor(warm, false, 2000) &&
-          thumbnails.TryPeekCached(media, 2400, 12000, out var cached) && ReferenceEquals(cached, warm),
-        "Cold and warm native thumbnail seeks return opaque pixels from the requested timeline position");
+          thumbnails.TryPeekCached(media, 2400, 12000, out var cached) && ReferenceEquals(cached, warm) &&
+          SeekThumbnailService.IsFrameTimestampUsable(12_000, 10_000, 1_500) &&
+          !SeekThumbnailService.IsFrameTimestampUsable(12_001, 10_000, 1_500) &&
+          !SeekThumbnailService.IsFrameTimestampUsable(8_000, 10_000, 1_500),
+        "Cold and warm native thumbnail seeks return opaque pixels within the precise target-0.5s/target+2s window");
+    SeekThumbnail? adjacent = null;
+    for (var attempt = 0; attempt < 50 && adjacent is null; attempt++)
+    {
+        thumbnails.TryPeekCached(media, 3000, 12000, out adjacent);
+        if (adjacent is null) await Task.Delay(100, thumbnailDeadline.Token);
+    }
+    Check(VerifiesColor(adjacent, false, 3000), "Adjacent thumbnail prefetch populates the exact next timeline bucket without a hover request");
+    thumbnails.CancelPrefetch();
     using var prepared = new SeekThumbnailService();
     await prepared.PrepareAsync(media, 2000, 12000, thumbnailDeadline.Token);
     Check(prepared.TryPeekCached(media, 2000, 12000, out var preparedFrame) && VerifiesColor(preparedFrame, false, 2000),
@@ -2689,6 +2740,55 @@ Check(!NativeSiteToolkit.IsBrowserChallenge(blocked, "permission denied") && !Na
       !NativeSiteToolkit.IsVerifiedResponse(requested, challenged) && NativeSiteToolkit.IsVerifiedResponse(requested, verified) &&
       !NativeSiteToolkit.IsVerifiedResponse(new Uri("https://not-the-search-origin.example.invalid/"), verified),
     "Search treats ordinary 403 as a failure, and dialog accepts only a successful same-origin probe without a challenge");
+Check(TV.Controls.SiteVerificationDialog.CookieCollectionUri(requested).AbsoluteUri == "https://search-fixture.example.invalid/" &&
+      TV.Controls.SiteVerificationDialog.ParseUserAgentScriptResult("\"Mozilla/5.0 VerifiedBrowser\"", string.Empty) == "Mozilla/5.0 VerifiedBrowser" &&
+      TV.Controls.SiteVerificationDialog.ParseUserAgentScriptResult("not-json", "Fallback/1.0") == "Fallback/1.0" &&
+      TV.Controls.SiteVerificationDialog.IsImageCaptchaResponse("<img src='include/vdimgck.php'>"),
+    "Verification dialog reads the real browser UA, collects same-origin root cookies, and recognizes persistent CAPTCHA pages");
+Check(SiteSessionStore.MergeCookies("clearance=old; theme=dark", ["clearance=deleted; Max-Age=0"]) == "theme=dark" &&
+      SiteSessionStore.MergeCookies("clearance=old", ["clearance=; Path=/"]) == string.Empty,
+    "Verification cookie merging removes deleted and expired credentials instead of resurrecting stale sessions");
+using (var empty360Handler = new StaticTextFixture("{\"data\":[]}"))
+using (var empty360Http = new SourceHttpClient(empty360Handler))
+{
+    var empty360Provider = new UniversalProtocolVodProvider(empty360Http);
+    var empty360 = await empty360Provider.SearchAsync(new SourceSite { Type = 3, Api = "csp_SP360", Key = "360", Name = "三六零" },
+        "无结果影片", 1, CancellationToken.None);
+    Check(empty360.List.Count == 0 && empty360.PageCount == 1,
+        "360Kan empty array search responses return an empty result instead of an Object/Array JSON exception");
+}
+var loadingHome = new CmsResponse { List = [new VodItem { Name = "提示", Remarks = "爬虫正在加载，请稍后刷新" }] };
+var normalHome = new CmsResponse { List = [new VodItem { Name = "三体", Id = "1" }] };
+var mixedHome = new CmsResponse { List = [..loadingHome.List, ..normalHome.List] };
+Check(TV.ViewModels.VodViewModel.NormalizeHomeResponse(loadingHome) is null &&
+      ReferenceEquals(TV.ViewModels.VodViewModel.NormalizeHomeResponse(normalHome), normalHome) &&
+      TV.ViewModels.VodViewModel.NormalizeHomeResponse(mixedHome)?.List.Single().Name == "三体",
+    "Transient spider-loading placeholders are never displayed or cached while real and mixed home results remain intact");
+{
+    var sessionUri = new Uri("https://verified-session-fixture.example.invalid/search?q=episode");
+    var failedSessionUri = new Uri("https://failed-session-fixture.example.invalid/search");
+    var failedSessions = new SiteSessionStore(database);
+    using var cancelledSave = new CancellationTokenSource();
+    cancelledSave.Cancel();
+    await CheckThrows<OperationCanceledException>(
+        () => failedSessions.SaveAsync(failedSessionUri, "clearance=must-not-commit", "VerifiedBrowser/1.0", token: cancelledSave.Token),
+        "Verification session persistence failures propagate instead of reporting false success");
+    Check(failedSessions.TryGetCached(failedSessionUri) is null && await new SiteSessionStore(database).GetAsync(failedSessionUri) is null,
+        "Failed verification persistence does not populate either the live cache or the database");
+    var savedSessions = new SiteSessionStore(database);
+    await savedSessions.SaveAsync(sessionUri, "clearance=verified", "VerifiedBrowser/1.0", TimeSpan.FromMinutes(10));
+    var reloadedSessions = new SiteSessionStore(database);
+    using var sessionHandler = new SiteSessionCaptureFixture();
+    using var sessionHttp = new SourceHttpClient(sessionHandler, reloadedSessions);
+    await sessionHttp.GetStringAsync(sessionUri.AbsoluteUri);
+    await sessionHttp.GetStringAsync("https://unrelated-session-fixture.example.invalid/search");
+    Check(sessionHandler.Requests.Count == 2 &&
+          sessionHandler.Requests[0].Cookie == "clearance=verified" &&
+          sessionHandler.Requests[0].UserAgent == "VerifiedBrowser/1.0" &&
+          sessionHandler.Requests[1].Cookie is null,
+        "Persisted verification sessions survive store reload, attach to the exact origin, and never leak cross-origin");
+    await reloadedSessions.ClearAsync(sessionUri);
+}
 
 var localArtFolder = Directory.CreateDirectory(Path.Combine(args[0], "本地片库")).FullName;
 var localMovie = Path.Combine(localArtFolder, "航行 2020.mp4");
@@ -3404,7 +3504,12 @@ Check(!opticsCs.Contains("玻璃光效初始化", StringComparison.Ordinal) &&
         new PlaybackFeatureFlags(false, false, true, false, true),
         DisplayIsHdr: false, VideoColorKind.Sdr, IsHighResolution: false,
         AdaptiveDowngradeSteps: 2, WeakNetworkActive: false, GpuFrameCostMs: 18.0, GpuFrameBudgetMs: 15.0, IsNetworkStream: false));
-    Check(clarityDowngradePlan.UseCustomRenderer && clarityDowngradePlan.OutputHdr10 &&
+    var native4kPlan = SmartPlaybackOrchestrator.Evaluate(new(
+        new PlaybackFeatureFlags(false, true, true, true, true),
+        DisplayIsHdr: false, VideoColorKind.Sdr, IsHighResolution: true,
+        AdaptiveDowngradeSteps: 0, WeakNetworkActive: false, GpuFrameCostMs: 0, GpuFrameBudgetMs: 15.0, IsNetworkStream: true));
+    Check(!native4kPlan.UseCustomRenderer && !native4kPlan.SkipNativeVideoViewPreInit && gpuGuardPlan.UseCustomRenderer &&
+          clarityDowngradePlan.UseCustomRenderer && clarityDowngradePlan.OutputHdr10 &&
           clarityDowngradePlan.SkipNativeVideoViewPreInit &&
           clarityDowngradePlan.ClarityBoost >= 1.29 &&
           clarityDowngradePlan.ProxyGlobalCacheCapBytes == 128L * 1024 * 1024 &&
@@ -3412,7 +3517,7 @@ Check(!opticsCs.Contains("玻璃光效初始化", StringComparison.Ordinal) &&
           clarityDowngradePlan.PauseRemoteSeekThumbnails &&
           locked4kPlan.TargetBufferSeconds >= 36.0 &&
           gpuGuardPlan.EnhancementScaleCap <= 0.65 && gpuGuardPlan.ClarityBoost <= 1.15,
-        "SmartPlaybackOrchestrator coordinates HDR+Clarity single-pass, downgrade clarity boost, 4K memory ceiling, locked-quality 36s buffer, and GPU guard");
+        "SmartPlaybackOrchestrator selects native 4K SDR, preserves HDR+Clarity and FHD custom rendering, and coordinates memory, buffering, and GPU budgets");
 
     using (var segBuf = new ProgressiveSegmentBuffer())
     {
@@ -3602,6 +3707,66 @@ Check(!opticsCs.Contains("玻璃光效初始化", StringComparison.Ordinal) &&
     var probedDv84 = MediaColorProbe.ProbeBytes(mp4Sample);
     Check(probedDv84.ColorKind == VideoColorKind.Hlg && probedDv84.DolbyProfile == 8 && probedDv84.DolbyBlCompat == 4,
         "MediaColorProbe descends into oversized moov prefix and classifies DV Profile 8.4 (blCompat=4) as HLG");
+
+    var visualSample = new byte[86];
+    System.Buffers.Binary.BinaryPrimitives.WriteUInt16BigEndian(visualSample.AsSpan(24, 2), 3840);
+    System.Buffers.Binary.BinaryPrimitives.WriteUInt16BigEndian(visualSample.AsSpan(26, 2), 1608);
+    var stsdPayload = new byte[8 + 8 + visualSample.Length];
+    Buffer.BlockCopy(Box("avc1", visualSample), 0, stsdPayload, 8, 8 + visualSample.Length);
+    var dimensionStbl = Box("stbl", Box("stsd", stsdPayload));
+    var dimensionMoov = Box("moov", Box("trak", Box("mdia", Box("minf", dimensionStbl))));
+    var dimensionFtyp = Box("ftyp", Encoding.ASCII.GetBytes("isom"));
+    var dimensionMp4 = new byte[dimensionFtyp.Length + dimensionMoov.Length];
+    Buffer.BlockCopy(dimensionFtyp, 0, dimensionMp4, 0, dimensionFtyp.Length);
+    Buffer.BlockCopy(dimensionMoov, 0, dimensionMp4, dimensionFtyp.Length, dimensionMoov.Length);
+    var dimensionProbe = MediaColorProbe.ProbeBytes(dimensionMp4);
+    Check(dimensionProbe.Width == 3840 && dimensionProbe.Height == 1608,
+        "MediaColorProbe reads MP4 visual sample dimensions before playback for native 4K renderer selection");
+    var mkvDimensions = MediaColorProbe.ProbeBytes([0x1A, 0x45, 0xDF, 0xA3, 0xE1, 0x8A, 0xB0, 0x82, 0x0F, 0x00, 0xBA, 0x82, 0x06, 0x48]);
+    Check(mkvDimensions.Width == 3840 && mkvDimensions.Height == 1608,
+        "MediaColorProbe reads bounded EBML video dimensions for native 4K MKV renderer selection");
+    var previewPlaylist = "#EXTM3U\n#EXT-X-VERSION:3\n" +
+        string.Concat(Enumerable.Range(0, 12).Select(i => $"#EXTINF:10,\nsegment{i}.ts\n")) + "#EXT-X-ENDLIST\n";
+    var preview95 = HlsManifest.FindPreviewSegment(previewPlaylist, new Uri("https://media.example.invalid/low.m3u8"), 95_000);
+    var preview99 = HlsManifest.FindPreviewSegment(previewPlaylist, new Uri("https://media.example.invalid/low.m3u8"), 99_000);
+    Check(preview95 == new HlsPreviewSegment("https://media.example.invalid/segment9.ts", 90_000) &&
+          preview99 == new HlsPreviewSegment("https://media.example.invalid/segment10.ts", 100_000) &&
+          HlsManifest.FindPreviewSegment(previewPlaylist.Replace("#EXT-X-ENDLIST", "#EXT-X-KEY:METHOD=AES-128,URI=\"key\"\n#EXT-X-ENDLIST"),
+              new Uri("https://media.example.invalid/low.m3u8"), 99_000) is null,
+        "HLS preview selects a real containing or near-future MPEG-TS segment and preserves encrypted-stream fallback");
+    var mdatBox = Box("mdat", new byte[600 * 1024]);
+    var remoteMp4 = new byte[dimensionFtyp.Length + mdatBox.Length + dimensionMoov.Length];
+    Buffer.BlockCopy(dimensionFtyp, 0, remoteMp4, 0, dimensionFtyp.Length);
+    Buffer.BlockCopy(mdatBox, 0, remoteMp4, dimensionFtyp.Length, mdatBox.Length);
+    Buffer.BlockCopy(dimensionMoov, 0, remoteMp4, dimensionFtyp.Length + mdatBox.Length, dimensionMoov.Length);
+    var remoteRangeFixture = new RemoteMediaRangeFixture(remoteMp4);
+    using (var rangeHttp = new SourceHttpClient(remoteRangeFixture))
+    {
+        var rangeUri = new Uri("https://media.example.invalid/4k.mp4");
+        var head = await rangeHttp.ReadMediaRangeAsync(rangeUri, 0, 512 * 1024 - 1, maxBytes: 512 * 1024,
+            cancellationToken: CancellationToken.None);
+        Check(head is not null && head.TotalLength == remoteMp4.Length && head.Content.Length == 512 * 1024 &&
+              MediaColorProbe.TryFindMp4MoovRange(head.Content, head.TotalLength.Value, 512 * 1024, out var moovOffset, out var moovLength),
+            "Remote media probe reads a bounded head and locates a tail MP4 moov box");
+        if (head is not null && MediaColorProbe.TryFindMp4MoovRange(head.Content, remoteMp4.Length, 512 * 1024, out var offset, out var length))
+        {
+            var moov = await rangeHttp.ReadMediaRangeAsync(rangeUri, offset, offset + length - 1,
+                cancellationToken: CancellationToken.None);
+            Check(moov is not null && MediaColorProbe.ProbeMp4Metadata(moov.Content).Height == 1608,
+                "Remote media probe obtains 4K dimensions from a bounded tail Range without downloading mdat");
+        }
+        var metadataBytesBefore = remoteRangeFixture.BytesSent;
+        var remoteInfo = await PlaybackResolver.ProbeRemoteMediaInfoAsync(rangeHttp, rangeUri,
+            new Dictionary<string, string>(), CancellationToken.None);
+        Check(remoteInfo.Height == 1608 && remoteRangeFixture.BytesSent - metadataBytesBefore <= 512 * 1024 + dimensionMoov.Length,
+            "PlaybackResolver completes bounded remote 4K metadata probing without downloading the media body");
+    }
+    using (var ignoredRangeHttp = new SourceHttpClient(new RemoteMediaRangeFixture(remoteMp4, ignoreTailRange: true)))
+    {
+        var ignored = await ignoredRangeHttp.ReadMediaRangeAsync(new Uri("https://media.example.invalid/4k.mp4"),
+            dimensionFtyp.Length + mdatBox.Length, remoteMp4.Length - 1, cancellationToken: CancellationToken.None);
+        Check(ignored is null, "Remote media probe rejects a full-body response when a tail Range is required");
+    }
 
     // 4. SubtitleFileCodec: whitespace-only blank lines & GB18030 decoding
     var srtWithSpaces = "1\r\n00:00:01,000 --> 00:00:03,000\r\n第一句\r\n   \r\n2\r\n00:00:04,000 --> 00:00:06,000\r\n第二句\r\n";
@@ -3811,9 +3976,19 @@ await RepositoryAdaptationRegressions.RunAsync(args[0], Check);
 
     Check(viewModelSource218.Contains("snapshot.HardwareDecoderUnavailable", StringComparison.Ordinal) &&
           viewModelSource218.Contains("software.ForceSoftwareDecoding = true", StringComparison.Ordinal) &&
-          viewModelSource218.Contains("snapshot.State == VLCState.Paused && snapshot.TimeMs > 1000", StringComparison.Ordinal) &&
+          viewModelSource218.Contains("snapshot.State is VLCState.Paused or VLCState.Playing && snapshot.TimeMs > 1000", StringComparison.Ordinal) &&
           viewModelSource218.Contains("_services.Thumbnails.MainPlaybackActive = snapshot.State == VLCState.Playing", StringComparison.Ordinal),
-        "PlayerViewModel restarts in software decoding and warms previews only while paused");
+        "PlayerViewModel restarts in software decoding and prewarms preview playlists during playback");
+
+    using (var playlistHttp = new SourceHttpClient(new StaticTextFixture("#EXTM3U\n#EXTINF:10,\nsegment0.ts\n#EXT-X-ENDLIST\n")))
+    using (var prewarm = new SeekThumbnailService(playlistHttp) { MainPlaybackActive = true })
+    {
+        var request = new PlaybackRequest { Kind = PlaybackKind.Vod, Url = "https://media.example.invalid/low.m3u8" };
+        await prewarm.PrepareAsync(request, 0, 10_000, CancellationToken.None);
+        Check(prewarm.GetType().GetField("_core", BindingFlags.Instance | BindingFlags.NonPublic)?.GetValue(prewarm) is null &&
+              prewarm.GetType().GetField("_previewPlaylistText", BindingFlags.Instance | BindingFlags.NonPublic)?.GetValue(prewarm) is string text && text.Contains("#EXTINF:"),
+            "Playing-state preparation caches the preview playlist without creating a native decoder");
+    }
 
     using (var gated = new SeekThumbnailService())
     using (var gateDeadline = new CancellationTokenSource(TimeSpan.FromSeconds(18)))
@@ -3822,19 +3997,22 @@ await RepositoryAdaptationRegressions.RunAsync(args[0], Check);
         gated.MainPlaybackActive = true;
         await gated.PrepareAsync(heavy4k, 2000, 12000, gateDeadline.Token);
         var preparedWhilePlaying = gated.TryPeekCached(heavy4k, 2000, 12000, out _);
+        var noDecoderWhilePreparing = typeof(SeekThumbnailService).GetField("_core", BindingFlags.Instance | BindingFlags.NonPublic)?.GetValue(gated) is null;
         var during4kPlayback = await gated.CaptureAsync(heavy4k, 2000, 12000, gateDeadline.Token);
         var distant4kPlayback = await gated.CaptureAsync(heavy4k, 9000, 12000, gateDeadline.Token);
-        var pressured = new PlaybackRequest { Kind = PlaybackKind.Vod, Url = new Uri(thumbnailVideo).AbsoluteUri };
+        var lightweightRequest = new PlaybackRequest { Kind = PlaybackKind.Vod, Url = new Uri(thumbnailVideo).AbsoluteUri };
+        var pressured = new PlaybackRequest { Kind = PlaybackKind.Vod, Url = new Uri(thumbnailVideo).AbsoluteUri, MainVideoHeight = 2160 };
         gated.AudioPipelineUnderPressure = true;
         var duringAudioPressure = await gated.CaptureAsync(pressured, 6000, 12000, gateDeadline.Token);
+        var lightweightDuringPressure = await gated.CaptureAsync(lightweightRequest, 6000, 12000, gateDeadline.Token);
         gated.AudioPipelineUnderPressure = false;
         var duringHealthyPlayback = await gated.CaptureAsync(pressured, 8000, 12000, gateDeadline.Token);
         gated.MainPlaybackActive = false;
         var afterPause = await gated.CaptureAsync(heavy4k, 4000, 12000, gateDeadline.Token);
-        Check(!preparedWhilePlaying && gated.IsHeavySingleRendition(heavy4k) &&
+        Check(!preparedWhilePlaying && noDecoderWhilePreparing && gated.IsHeavySingleRendition(heavy4k) &&
               during4kPlayback is not null && distant4kPlayback is not null &&
-              duringAudioPressure is null && duringHealthyPlayback is not null && afterPause is not null,
-            "Heavy 4K streams decode full-timeline hover thumbnails in eco-mode while keeping PrepareAsync paused-only and deferring under active audio pressure");
+              duringAudioPressure is null && lightweightDuringPressure is not null && duringHealthyPlayback is not null && afterPause is not null,
+            "Preview preparation avoids playback-time decoding; lightweight hover frames continue while heavy streams defer during audio pressure");
     }
 
     Check(windowSource218.Contains("Shutdown watchdog", StringComparison.Ordinal) &&
@@ -4034,6 +4212,9 @@ await RepositoryAdaptationRegressions.RunAsync(args[0], Check);
         Check(ingested && coreField?.GetValue(passiveSvc) is null &&
               passiveSvc.TryPeekCached(passiveReq, 12_500, 120_000, out var hit) && hit is { Bgra: [42, 84, 126, 255, ..] },
             "Tier 1 passive frame harvesting populates SeekThumbnailService cache without spawning any native decoder");
+        Check(!passiveSvc.TryPeekCached(passiveReq, 13_100, 120_000, out var outside) && outside is null &&
+              passiveSvc.TryPeekCached(passiveReq, 12_900, 120_000, out var valid) && valid is not null,
+            "Thumbnail cache checks the actual frame timestamp rather than treating a shared bucket as visual accuracy");
     }
 
     // 3. SeekThumbnailQueue: clears stale image on uncached bucket, invalidates across media change, avoids deferred retry
@@ -4061,7 +4242,12 @@ await RepositoryAdaptationRegressions.RunAsync(args[0], Check);
         deferred = true;
         q.Request(6000, 12000);
         Check(providerCalls == 1,
-            "SeekThumbnailQueue skips pointless decode retries while IsDecodeDeferred is true");
+            "SeekThumbnailQueue defers native decoding without issuing a request while IsDecodeDeferred is true");
+        deferred = false;
+        q.Request(6000, 12000);
+        for (var attempt = 0; attempt < 50 && providerCalls < 2; attempt++) await Task.Delay(20);
+        Check(providerCalls == 2, "SeekThumbnailQueue resumes a stationary hover as soon as decode deferral clears");
+        q.InvalidateMedia();
     }
 
     // 4. Fixed thumbnail card layout has identical width/height across timestamps (zero 58/76 -> 208 jump)
@@ -4613,6 +4799,46 @@ static string EncryptTvBoxAesHex(string plainText, string key, string iv)
     var cipherHex = Convert.ToHexString(cipher).ToLowerInvariant();
     var ivHex = Convert.ToHexString(Encoding.UTF8.GetBytes(iv)).ToLowerInvariant();
     return prefixHex + cipherHex + ivHex;
+}
+
+sealed class RemoteMediaRangeFixture(byte[] media, bool ignoreTailRange = false) : HttpMessageHandler
+{
+    internal long BytesSent { get; private set; }
+
+    protected override Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, CancellationToken cancellationToken)
+    {
+        var range = request.Headers.Range?.Ranges.SingleOrDefault();
+        if (range?.From is > 0 && ignoreTailRange)
+            return Task.FromResult(new HttpResponseMessage(HttpStatusCode.OK) { Content = new ByteArrayContent(media) });
+        var from = range?.From ?? 0;
+        var to = Math.Min(range?.To ?? media.Length - 1, media.Length - 1);
+        var body = media[(int)from..(int)(to + 1)];
+        BytesSent += body.Length;
+        var response = new HttpResponseMessage(HttpStatusCode.PartialContent) { Content = new ByteArrayContent(body) };
+        response.Content.Headers.ContentRange = new System.Net.Http.Headers.ContentRangeHeaderValue(from, to, media.Length);
+        return Task.FromResult(response);
+    }
+}
+
+sealed class StaticTextFixture(string body) : HttpMessageHandler
+{
+    protected override Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, CancellationToken token) =>
+        Task.FromResult(new HttpResponseMessage(HttpStatusCode.OK)
+        {
+            Content = new StringContent(body, Encoding.UTF8, "application/json")
+        });
+}
+
+sealed class SiteSessionCaptureFixture : HttpMessageHandler
+{
+    internal List<(Uri Uri, string? Cookie, string? UserAgent)> Requests { get; } = [];
+
+    protected override Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, CancellationToken token)
+    {
+        request.Headers.TryGetValues("Cookie", out var cookies);
+        Requests.Add((request.RequestUri!, cookies?.SingleOrDefault(), request.Headers.UserAgent.ToString()));
+        return Task.FromResult(new HttpResponseMessage(HttpStatusCode.OK) { Content = new StringContent("ok") });
+    }
 }
 
 sealed class AudioTypeProbeFixture : HttpMessageHandler

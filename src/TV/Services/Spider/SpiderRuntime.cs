@@ -154,7 +154,11 @@ public sealed class SpiderRuntime : IDisposable
                             System.Text.RegularExpressions.Regex.IsMatch(memberText,
                                 @"^(?:[A-Za-z_$][A-Za-z0-9_.$\[\]]* )?(?:android|androidx|dalvik|com|org|java|javax|kotlin|kotlinx|okio|okhttp3)(?:\.[A-Za-z_$][A-Za-z0-9_$]*)+\.[A-Za-z_$<>][A-Za-z0-9_$<>]*(?:\((?:[A-Za-z_$][A-Za-z0-9_.$\[\]]*(?:, ?[A-Za-z_$][A-Za-z0-9_.$\[\]]*)*)?\))?$",
                                 System.Text.RegularExpressions.RegexOptions.CultureInvariant, TimeSpan.FromMilliseconds(100)) ? memberText : null;
-                        Diagnostics.Log($"Spider error (req {id}): {kind ?? "adapter-error"} {errorType} {errorSymbol} {errorMember}");
+                        var errorSite = root.TryGetProperty("errorSite", out var siteElement) && siteElement.ValueKind == JsonValueKind.String &&
+                            siteElement.GetString() is { Length: <= 320 } siteText &&
+                            Regex.IsMatch(siteText, @"^(?:com|org|tv)(?:\.[A-Za-z_$][A-Za-z0-9_$]*)+\.[A-Za-z_$<>][A-Za-z0-9_$<>]*(?::[0-9]{1,6})?$",
+                                RegexOptions.CultureInvariant, TimeSpan.FromMilliseconds(100)) ? siteText : null;
+                        Diagnostics.Log($"Spider error (req {id}): {kind ?? "adapter-error"} {errorType} {errorSymbol} {errorMember} {errorSite}");
                         Exception failure = kind switch
                         {
                             "android-native-library" => new NotSupportedException("此站点需要 Android 原生库。可使用站点提供的桌面接口或仓库适配包。"),
@@ -164,6 +168,7 @@ public sealed class SpiderRuntime : IDisposable
                         if (errorType is not null) failure.Data["adapterErrorType"] = errorType;
                         if (errorSymbol is not null) failure.Data["adapterErrorSymbol"] = errorSymbol;
                         if (errorMember is not null) failure.Data["adapterErrorMember"] = errorMember;
+                        if (errorSite is not null) failure.Data["adapterErrorSite"] = errorSite;
                         pending.Completion.TrySetException(failure);
                     }
                 }

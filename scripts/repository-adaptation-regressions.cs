@@ -42,9 +42,57 @@ internal static class RepositoryAdaptationRegressions
             !TV.Services.Updates.AppUpdateService.ShouldOfferRelease(new Version(2, 1, 8), false, new Version(2, 1, 8)) &&
             !TV.Services.Updates.AppUpdateService.ShouldOfferRelease(new Version(2, 1, 8), true, new Version(2, 1, 7)),
             "Beta can upgrade to the same numeric final version without reinstall or downgrade loops");
+        var fullTopics = SpiderVodClient.PostProcess(new SourceSite { Type = 3, Api = "csp_AppYQK" },
+            new CmsResponse { Page = 1, PageCount = 2, Total = 2, List = [new VodItem { Id = "1" }, new VodItem { Id = "2" }] },
+            normalizePagination: true, action: "category");
+        var pagedTopics = SpiderVodClient.PostProcess(new SourceSite { Type = 3, Api = "csp_AppYQK" },
+            new CmsResponse { Page = 1, PageCount = 3, Total = 6, List = [new VodItem { Id = "1" }, new VodItem { Id = "2" }] },
+            normalizePagination: true, action: "category");
+        check(fullTopics.PageCount == 1 && fullTopics.List.Count == 2 && pagedTopics.PageCount == 3,
+            "AppYQK full-topic responses become a single page without flattening genuinely paged responses");
         using var handler = new AppFixture();
         using var http = new SourceHttpClient(handler);
         var database = new DatabaseService();
+        var huaziSessions = new SiteSessionStore(database);
+        await huaziSessions.SaveAsync(new Uri("https://www.huazidm.com/"), "verified=1", "Verified UA");
+        var huaziFixture = new HuaziSearchFixture();
+        using (var huaziHttp = new SourceHttpClient(huaziFixture, huaziSessions))
+        {
+            using var huaziRuntime = new SpiderRuntime(database);
+            var huaziClient = new SpiderVodClient(huaziRuntime, huaziHttp);
+            var huaziSite = new SourceSite { Key = "huazi", Name = "花子动漫", Type = 3, Api = "csp_AnimeHuazi" };
+            SiteVerificationRequiredException? huaziChallenge = null;
+            try { await huaziClient.SearchAsync(huaziSite, "鬼灭", 1); }
+            catch (SiteVerificationRequiredException ex) { huaziChallenge = ex; }
+            var huaziEmpty = await huaziClient.SearchAsync(huaziSite, "鬼灭", 1);
+            var huaziValid = await huaziClient.SearchAsync(huaziSite, "鬼灭", 1);
+            check(huaziChallenge is { Kind: SiteVerificationKind.BrowserChallenge } && huaziChallenge.TargetUri.Host == "www.huazidm.com" &&
+                  huaziEmpty.List.Count == 0 && huaziValid.List.Count == 1 && huaziValid.List[0].Id == "723" &&
+                  huaziFixture.RequestCookie == "verified=1" && huaziFixture.RequestUserAgent == "Verified UA" &&
+                  huaziFixture.RequestReferer == "https://www.huazidm.com/" && huaziFixture.Query?.Contains("q=%E9%AC%BC%E7%81%AD") == true,
+                "Huazi search preserves CAPTCHA state, legitimate empty results, numeric IDs and the verified same-origin session");
+        }
+        using (var jianpianFixture = new ModernJianpianFixture())
+        using (var jianpianRuntime = new SpiderRuntime(database))
+        {
+            var jianpianClient = new SpiderVodClient(jianpianRuntime, http);
+            var jianpianSite = new SourceSite { Key = "jianpian-modern", Api = "csp_JianPian", Type = 3,
+                Ext = JsonSerializer.SerializeToElement(new { site = new[] { jianpianFixture.Url + "offline/", jianpianFixture.Url + "modern/" } }) };
+            var jianpianHome = await jianpianClient.GetHomeAsync(jianpianSite);
+            var jianpianPage1 = await jianpianClient.GetCategoryAsync(jianpianSite, "1", 1);
+            var jianpianPage2 = await jianpianClient.GetCategoryAsync(jianpianSite, "1", 2);
+            var jianpianSearch = await jianpianClient.SearchAsync(jianpianSite, "测试", 1);
+            var jianpianDetail = await jianpianClient.GetDetailAsync(jianpianSite, jianpianSearch.List[0].Id);
+            var episode = jianpianDetail.PlayUrl.Split('$', 2)[1];
+            var jianpianPlay = await jianpianClient.ResolvePlayAsync(jianpianSite, jianpianDetail.PlayFrom, episode);
+            check(jianpianHome.Categories.Count == 5 && jianpianHome.List.Single().Name == "首页影片" &&
+                  jianpianPage1.List[0].Id != jianpianPage2.List[0].Id && jianpianPage2.PageCount == 2 &&
+                  jianpianSearch.List.Single().Id.StartsWith("556545$$$", StringComparison.Ordinal) &&
+                  jianpianDetail.PlayFrom == "主线" && jianpianDetail.Actor == "演员甲,演员乙" &&
+                  jianpianPlay.Url == "https://media.example.invalid/video.m3u8" && jianpianPlay.Parse == 0 &&
+                  jianpianPlay.Jx == 0 && jianpianPlay.Headers.Count == 0 && jianpianFixture.SawModernUserAgent && jianpianFixture.SawEncodedSearch,
+                "Jianpian site-list protocol runs home, paged categories, search, details and direct playback without external code");
+        }
         using var config = new SourceConfigService(http, database);
         var zip = Path.Combine(directory, "local-repository.zip");
         using (var archive = ZipFile.Open(zip, ZipArchiveMode.Create))
@@ -349,6 +397,94 @@ internal static class RepositoryAdaptationRegressions
         public Task<SpiderPlayResult> ResolvePlayAsync(SourceSite site, string flag, string id, CancellationToken token)
         { RequireSession(site); return Task.FromResult(new SpiderPlayResult("https://media.example.invalid/fixture.mp4", site.GetHeaders(), 0, 0)); }
     }
+    private sealed class HuaziSearchFixture : HttpMessageHandler
+    {
+        private int _index;
+        internal string? RequestCookie { get; private set; }
+        internal string? RequestUserAgent { get; private set; }
+        internal string? RequestReferer { get; private set; }
+        internal string? Query { get; private set; }
+
+        protected override Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, CancellationToken cancellationToken)
+        {
+            var index = _index++;
+            RequestCookie = request.Headers.TryGetValues("Cookie", out var cookies) ? string.Join(';', cookies) : null;
+            RequestUserAgent = request.Headers.UserAgent.ToString();
+            RequestReferer = request.Headers.Referrer?.AbsoluteUri;
+            Query = request.RequestUri?.Query;
+            var json = index switch
+            {
+                0 => """{"code":4001,"message":"需要验证码"}""",
+                1 => """{"list":[]}""",
+                _ => """{"total":1,"pagecount":1,"list":[{"vodId":723,"vodName":"致不灭的你","vodPic":"https://img.example.invalid/723.jpg","vodRemarks":"20"}]}"""
+            };
+            return Task.FromResult(new HttpResponseMessage(HttpStatusCode.OK) { Content = new StringContent(json, Encoding.UTF8, "application/json") });
+        }
+    }
+
+    private sealed class ModernJianpianFixture : IDisposable
+    {
+        private readonly System.Net.Sockets.TcpListener _listener = new(IPAddress.Loopback, 0);
+        private readonly CancellationTokenSource _lifetime = new();
+        private readonly Task _loop;
+        internal string Url { get; }
+        internal bool SawModernUserAgent { get; private set; }
+        internal bool SawEncodedSearch { get; private set; }
+
+        internal ModernJianpianFixture()
+        {
+            _listener.Start();
+            Url = $"http://127.0.0.1:{((IPEndPoint)_listener.LocalEndpoint).Port}/";
+            _loop = AcceptAsync();
+        }
+
+        private async Task AcceptAsync()
+        {
+            try
+            {
+                while (!_lifetime.IsCancellationRequested)
+                    _ = ServeAsync(await _listener.AcceptTcpClientAsync(_lifetime.Token));
+            }
+            catch (Exception ex) when (ex is OperationCanceledException or System.Net.Sockets.SocketException or ObjectDisposedException) { }
+        }
+
+        private async Task ServeAsync(System.Net.Sockets.TcpClient client)
+        {
+            try
+            {
+                using (client)
+                {
+                    var token = _lifetime.Token;
+                    var stream = client.GetStream();
+                    using var reader = new StreamReader(stream, Encoding.ASCII, false, 4096, true);
+                    var request = await reader.ReadLineAsync(token) ?? string.Empty;
+                    while (await reader.ReadLineAsync(token) is { Length: > 0 } header)
+                        SawModernUserAgent |= header.StartsWith("User-Agent: ", StringComparison.OrdinalIgnoreCase) && header.Contains("appVersion:422", StringComparison.Ordinal);
+                    var path = request.Split(' ').ElementAtOrDefault(1) ?? string.Empty;
+                    SawEncodedSearch |= path.Contains("key=%E6%B5%8B%E8%AF%95", StringComparison.OrdinalIgnoreCase);
+                    var page = path.Contains("page=2", StringComparison.Ordinal) ? 2 : 1;
+                    var body = path.Contains("/api/dyTag/") ? """{"data":[{"dataList":[{"id":1,"title":"首页影片","path":"/poster/1.jpg","mask":"更新"}]}]}""" :
+                        path.Contains("/api/v2/search/") ? """{"data":{"list":[{"id":556545,"title":"测试影片","thumbnail":"/poster/556545.jpg","mask":"全40集","top_category":{"id":2}}]}}""" :
+                        path.Contains("/api/crumb/list") ? JsonSerializer.Serialize(new { data = new[] { new { id = 100 + page, title = "第" + page + "页", path = "/poster/" + page + ".jpg", mask = "更新" } } }) :
+                        path.Contains("/api/video/detailv2") ? """{"data":{"description":"详情","year":2023,"area":"中国大陆","actors":[{"name":"演员甲"},{"name":"演员乙"}],"source_list_source":[{"name":"主线","source_list":[{"source_name":"第01集","url":"https://media.example.invalid/video.m3u8"}]}]}}""" : null;
+                    var bytes = body is null ? [] : Encoding.UTF8.GetBytes(body);
+                    var head = $"HTTP/1.1 {(body is null ? "503 Service Unavailable" : "200 OK")}\r\nContent-Type: application/json\r\nContent-Length: {bytes.Length}\r\nConnection: close\r\n\r\n";
+                    await stream.WriteAsync(Encoding.ASCII.GetBytes(head), token);
+                    await stream.WriteAsync(bytes, token);
+                }
+            }
+            catch (Exception ex) when (ex is IOException or OperationCanceledException or System.Net.Sockets.SocketException or ObjectDisposedException) { }
+        }
+
+        public void Dispose()
+        {
+            _lifetime.Cancel();
+            _listener.Stop();
+            try { _loop.GetAwaiter().GetResult(); } catch (OperationCanceledException) { }
+            _lifetime.Dispose();
+        }
+    }
+
     private sealed class AppFixture : HttpMessageHandler
     {
         internal bool PrimaryUnavailable { get; set; }

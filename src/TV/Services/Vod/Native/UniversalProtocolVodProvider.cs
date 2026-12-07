@@ -782,8 +782,8 @@ public sealed class UniversalProtocolVodProvider(SourceHttpClient http, CloudDri
         var raw = await http.GetStringAsync(url, headers, token).ConfigureAwait(false);
         using var doc = JsonDocument.Parse(raw);
         var items = new List<VodItem>();
-        if (doc.RootElement.TryGetProperty("data", out var data) &&
-            data.TryGetProperty("longData", out var longData) &&
+        if (doc.RootElement.TryGetProperty("data", out var data) && data.ValueKind == JsonValueKind.Object &&
+            data.TryGetProperty("longData", out var longData) && longData.ValueKind == JsonValueKind.Object &&
             longData.TryGetProperty("rows", out var rows) && rows.ValueKind == JsonValueKind.Array)
         {
             foreach (var row in rows.EnumerateArray())

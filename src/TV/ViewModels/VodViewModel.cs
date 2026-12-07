@@ -657,15 +657,41 @@ public sealed partial class VodViewModel : ObservableObject, IDisposable
             yield return site;
     }
 
+    internal static CmsResponse? NormalizeHomeResponse(CmsResponse? response)
+    {
+        if (response is null || response.List.Count == 0) return response;
+        var items = response.List.Where(item =>
+        {
+            var text = $"{item.Name} {item.Remarks}";
+            return !text.Contains("爬虫正在加载", StringComparison.OrdinalIgnoreCase) &&
+                !text.Contains("爬虫加载中", StringComparison.OrdinalIgnoreCase) &&
+                !text.Contains("正在加载爬虫", StringComparison.OrdinalIgnoreCase) &&
+                !(text.Contains("请稍后刷新", StringComparison.OrdinalIgnoreCase) && text.Contains("加载", StringComparison.OrdinalIgnoreCase)) &&
+                !(text.Contains("spider", StringComparison.OrdinalIgnoreCase) && text.Contains("loading", StringComparison.OrdinalIgnoreCase));
+        }).ToList();
+        if (items.Count == response.List.Count) return response;
+        if (items.Count == 0 && response.Categories.Count == 0) return null;
+        return new CmsResponse
+        {
+            Categories = response.Categories,
+            List = items,
+            Page = response.Page,
+            PageCount = response.PageCount,
+            Total = response.Total == response.List.Count ? items.Count : response.Total,
+            Filters = response.Filters,
+            HomeCategoryName = response.HomeCategoryName
+        };
+    }
+
     private async Task<CmsResponse?> TryReadHomeAsync(SourceSite site, bool startup, CancellationToken token, TimeSpan? timeout = null)
     {
-        if (!startup) return await _services.Vod.GetHomeAsync(site, token);
+        if (!startup) return NormalizeHomeResponse(await _services.Vod.GetHomeAsync(site, token));
         using var deadline = CancellationTokenSource.CreateLinkedTokenSource(token);
         // 首页候选站点可能较慢（比特首屏实测 >5s），启动路径给足时间，避免误判失败后回退豆瓣；
         // 真正的“快速可用”由上一次成功首页的本地缓存保证。
         deadline.CancelAfter(timeout ?? TimeSpan.FromSeconds(
             Services.Vod.Native.ChangZhangVodProvider.IsChangZhangApi(site.Api) ? 20 : 12));
-        try { return await _services.Vod.GetHomeAsync(site, deadline.Token); }
+        try { return NormalizeHomeResponse(await _services.Vod.GetHomeAsync(site, deadline.Token)); }
         catch (Exception ex) when (!token.IsCancellationRequested)
         {
             Diagnostics.Log($"首页候选不可用 ({site.Key}): {ex.Message}");
@@ -704,7 +730,9 @@ public sealed partial class VodViewModel : ObservableObject, IDisposable
             try
             {
                 if (!entries.TryGetValue(HomeCatalogKey(candidate), out var entry) ||
-                    JsonSerializer.Deserialize<CmsResponse>(entry.Json, JsonUtil.Options) is not { List.Count: > 0 } cached) continue;
+                    JsonSerializer.Deserialize<CmsResponse>(entry.Json, JsonUtil.Options) is not { List.Count: > 0 } cached ||
+                    NormalizeHomeResponse(cached) is not { List.Count: > 0 } usable) continue;
+                cached = usable;
                 var fresh = entry.ExpiresAt > DateTimeOffset.UtcNow;
                 if (fresh) return (candidate, cached, true);
                 stale ??= (candidate, cached, false);
@@ -716,6 +744,8 @@ public sealed partial class VodViewModel : ObservableObject, IDisposable
 
     private async Task SaveHomeCacheAsync(SourceSite site, CmsResponse response, CancellationToken token)
     {
+        if (NormalizeHomeResponse(response) is not { List.Count: > 0 } normalized) return;
+        response = normalized;
         try
         {
             var cached = new CmsResponse { Categories = response.Categories, List = response.List.Take(80).ToList(),

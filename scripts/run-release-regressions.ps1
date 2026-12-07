@@ -31,7 +31,8 @@ $testBuild = Join-Path $profile 'TV.ReleaseRegression.dll'
 $assembly = Join-Path $app 'TV.ReleaseRegression.dll'
 $responseFile = Join-Path $profile 'compile.rsp'
 @('/nologo', '/target:exe', '/nullable:enable', '/langversion:latest',
-    ('/out:"{0}"' -f $testBuild), ('/reference:"{0}/TV.dll"' -f $app), ('/reference:"{0}/LibVLCSharp.dll"' -f $app)) +
+    ('/out:"{0}"' -f $testBuild), ('/reference:"{0}/TV.dll"' -f $app), ('/reference:"{0}/LibVLCSharp.dll"' -f $app),
+    ('/reference:"{0}/CommunityToolkit.Mvvm.dll"' -f $app)) +
     $references + $torrentReferences + ('"{0}/release-regressions.cs"' -f $PSScriptRoot) +
     ('"{0}/playback-stability-regressions.cs"' -f $PSScriptRoot) +
     ('"{0}/repository-adaptation-regressions.cs"' -f $PSScriptRoot) |

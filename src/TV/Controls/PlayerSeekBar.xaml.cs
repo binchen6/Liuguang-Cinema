@@ -35,6 +35,7 @@ public sealed partial class PlayerSeekBar : UserControl
     internal Func<long, long, SeekThumbnail?>? ThumbnailCachePeek { set => _thumbnails.CachePeek = value; }
     internal Func<bool>? ThumbnailDecodeDeferred { set => _thumbnails.IsDecodeDeferred = value; }
     internal Func<int>? ThumbnailDwellDelayMs { set => _thumbnails.DwellDelayMs = value; }
+    internal Action? ThumbnailPrefetchCancel { set => _thumbnails.PrefetchCancel = value; }
     internal Func<bool>? ThumbnailShellEligible { get; set; }
 
     public PlayerSeekBar()

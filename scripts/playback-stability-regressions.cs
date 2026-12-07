@@ -42,11 +42,31 @@ internal static class PlaybackStabilityRegressions
         var proxyUrl = proxy.Register(new CloudPlayResult(online ? file : origin!.Url, new Dictionary<string, string>(),
             online && file.EndsWith(".m3u8", StringComparison.OrdinalIgnoreCase) ? "application/vnd.apple.mpegurl" : "video/mp4")
             { UseBoundedRanges = true }, null, 3, 2);
+        if (!online)
+        {
+            using var rangeClient = new System.Net.Http.HttpClient();
+            var fileLength = new FileInfo(file).Length;
+            foreach (var offset in new[] { 0L, fileLength / 2, Math.Max(0, fileLength - 65536) })
+            {
+                using var rangeRequest = new System.Net.Http.HttpRequestMessage(System.Net.Http.HttpMethod.Get, proxyUrl);
+                rangeRequest.Headers.UserAgent.ParseAdd(SeekThumbnailService.PreviewUserAgent);
+                rangeRequest.Headers.Range = new System.Net.Http.Headers.RangeHeaderValue(offset, offset + 65535);
+                using var rangeResponse = await rangeClient.SendAsync(rangeRequest, token);
+                var actual = await rangeResponse.Content.ReadAsByteArrayAsync(token);
+                var expected = new byte[65536];
+                await using var sample = File.OpenRead(file);
+                sample.Position = offset;
+                sample.ReadExactly(expected);
+                if (rangeResponse.StatusCode != HttpStatusCode.PartialContent || !actual.AsSpan().SequenceEqual(expected))
+                    throw new InvalidDataException($"Preview proxy returned non-byte-exact range at offset {offset}: status={rangeResponse.StatusCode}, length={actual.Length}");
+            }
+            Console.WriteLine("PASS Preview proxy bounded ranges are byte-exact against the source file");
+        }
         foreach (var mode in online ? new[] { "online-direct", "online-resolved" } : new[] { "local", "paced-proxy" })
         {
             Console.WriteLine("## Playback and audio/video stability: " + mode);
-            using var player = new PlayerService { HardwareDecoding = false };
-            // Use the production core options without constructing a WinUI swapchain in this console test.
+            using var player = new PlayerService { HardwareDecoding = true };
+            // Match the app's hardware-decoding default; only the output surface is replaced by a dummy.
             var core = ((LibVLC Vlc, MediaPlayer Player))typeof(PlayerService)
                 .GetMethod("CreateCore", BindingFlags.Instance | BindingFlags.NonPublic)!
                 .Invoke(player, new object[] { new[] { "--vout=dummy", "--stats" } })!;
@@ -86,27 +106,49 @@ internal static class PlaybackStabilityRegressions
                 throw new TimeoutException("Native player did not reach the requested state.");
             }
             var initial = await WaitAsync(s => s.State == VLCState.Playing && s.AudioTrack >= 0 && s.LengthMs > 10000 && s.TimeMs > 100);
+            request.MainVideoHeight = initial.VideoFormat?.Height ?? 0;
+            if (mode == "paced-proxy")
+            {
+                using var openClient = new System.Net.Http.HttpClient();
+                using var openRequest = new System.Net.Http.HttpRequestMessage(System.Net.Http.HttpMethod.Get, proxyUrl);
+                openRequest.Headers.UserAgent.ParseAdd(SeekThumbnailService.PreviewUserAgent);
+                openRequest.Headers.Range = new System.Net.Http.Headers.RangeHeaderValue(0, null);
+                using var openResponse = await openClient.SendAsync(openRequest, System.Net.Http.HttpCompletionOption.ResponseHeadersRead, token);
+                var actual = new byte[2 * 1024 * 1024];
+                await using var responseStream = await openResponse.Content.ReadAsStreamAsync(token);
+                await responseStream.ReadExactlyAsync(actual, token);
+                var expected = new byte[actual.Length];
+                await using var sample = File.OpenRead(file);
+                await sample.ReadExactlyAsync(expected, token);
+                if (openResponse.StatusCode != HttpStatusCode.PartialContent || !actual.AsSpan().SequenceEqual(expected))
+                    throw new InvalidDataException("Preview proxy open-ended cached-prefix/tail response is not byte-exact.");
+                Console.WriteLine("PASS Preview proxy open-ended cached-prefix/tail bytes are exact across a 2 MB read");
+            }
             var startupMs = opened.ElapsedMilliseconds;
             monitoring = true;
             using var observed = player.MediaPlayer.Media!;
             var initialStats = observed.Statistics;
             check(initial.VideoFormat is not null && initial.AudioInfo.Length > 0, mode + " decodes both video and audio");
             using var thumbnails = new SeekThumbnailService();
+            thumbnails.ActiveMainVideoHeight = request.MainVideoHeight;
             Console.WriteLine("## Seek thumbnail latency during playback (MainPlaybackActive=true): " + mode);
             var timings = new List<double>();
             var thumbnailWork = Task.Run(async () =>
             {
+                thumbnails.MainPlaybackActive = true;
                 var preparation = Stopwatch.StartNew();
                 await thumbnails.PrepareAsync(request, initial.TimeMs, initial.LengthMs, token);
-                Console.WriteLine("Preview preparation ms: " + preparation.ElapsedMilliseconds);
-                thumbnails.MainPlaybackActive = true;
+                Console.WriteLine("Preview playlist preparation ms: " + preparation.ElapsedMilliseconds);
                 foreach (var fraction in new[] { 0.55, 0.15, 0.75, 0.35 })
                 {
                     var at = (long)(initial.LengthMs * fraction);
                     var timer = Stopwatch.StartNew();
                     var frame = await thumbnails.CaptureAsync(request, at, initial.LengthMs, token);
                     timings.Add(timer.Elapsed.TotalMilliseconds);
-                    check(frame is not null, mode + " playing-state thumbnail decodes at " + at.ToString(CultureInfo.InvariantCulture) + "ms");
+                    if (frame is not null) WritePreviewBmp(frame, Path.Combine(output, $"preview-{mode}-{timings.Count}.bmp"));
+                    check(frame is not null && HasVisiblePixels(frame), mode + " returns nonblank decoded pixels at " + at.ToString(CultureInfo.InvariantCulture) + "ms");
+                    check(frame is not null && frame.TimestampMs >= at - 500 && frame.TimestampMs <= at + 2000,
+                        mode + " playing-state thumbnail decodes within the precise target window at " + at.ToString(CultureInfo.InvariantCulture) + "ms");
                     timer.Restart();
                     var cached = await thumbnails.CaptureAsync(request, at, initial.LengthMs, token);
                     check(ReferenceEquals(frame, cached) && timer.ElapsedMilliseconds < 50, mode + " cached thumbnail returns within 50ms");
@@ -160,6 +202,7 @@ internal static class PlaybackStabilityRegressions
             }
             await thumbnailWork;
             check(timings.Count > 0 && timings[0] < 2500, mode + " prepared first hover finishes within 2.5 seconds on the public test source");
+            check(timings.Count == 4 && timings.All(value => value < 2500), mode + " every uncached hover finishes within 2.5 seconds");
             check(player.LastSnapshot.MediaGeneration == initial.MediaGeneration, mode + " keeps its media session throughout the stress run");
             Console.WriteLine($"{mode} audioMissing={audioMissing}, faults={faults.Count}, maxGap={maximumGap}, thumbnails={JsonSerializer.Serialize(timings)}");
             check(audioMissing == 0 && faults.IsEmpty, mode + " has no missing audio track or fatal audio endpoint fault");
@@ -251,6 +294,41 @@ internal static class PlaybackStabilityRegressions
                                     message.Contains("failed to create audio output", StringComparison.OrdinalIgnoreCase));
     }
 
+    private static bool HasVisiblePixels(SeekThumbnail frame)
+    {
+        if (frame.Width != 288 || frame.Height != 162 || frame.Bgra.Length != 288 * 162 * 4) return false;
+        uint? first = null;
+        for (var offset = 0; offset < frame.Bgra.Length; offset += 1024)
+        {
+            var pixel = BitConverter.ToUInt32(frame.Bgra, offset);
+            if (first.HasValue && pixel != first.Value) return true;
+            first = pixel;
+        }
+        return false;
+    }
+
+    private static void WritePreviewBmp(SeekThumbnail frame, string path)
+    {
+        using var stream = File.Create(path);
+        using var writer = new BinaryWriter(stream, Encoding.UTF8, false);
+        writer.Write((ushort)0x4D42);
+        writer.Write(54 + frame.Bgra.Length);
+        writer.Write(0);
+        writer.Write(54);
+        writer.Write(40);
+        writer.Write(frame.Width);
+        writer.Write(-frame.Height);
+        writer.Write((ushort)1);
+        writer.Write((ushort)32);
+        writer.Write(0);
+        writer.Write(frame.Bgra.Length);
+        writer.Write(2835);
+        writer.Write(2835);
+        writer.Write(0);
+        writer.Write(0);
+        writer.Write(frame.Bgra);
+    }
+
     private sealed class PacedMediaOrigin : IDisposable
     {
         private readonly string _file;
@@ -293,12 +371,33 @@ internal static class PlaybackStabilityRegressions
                     while (await reader.ReadLineAsync(token) is { Length: > 0 } header)
                     {
                         if (!header.StartsWith("Range: bytes=", StringComparison.OrdinalIgnoreCase)) continue;
-                        var pair = header[13..].Split('-');
-                        from = long.Parse(pair[0], CultureInfo.InvariantCulture);
-                        if (pair.Length > 1 && pair[1].Length > 0) end = Math.Min(end, long.Parse(pair[1], CultureInfo.InvariantCulture));
+                        var value = header[13..].Trim();
+                        if (value.Contains(',')) return;
+                        var separator = value.IndexOf('-');
+                        if (separator < 0) return;
+                        if (separator == 0)
+                        {
+                            if (!long.TryParse(value.AsSpan(1), NumberStyles.Integer, CultureInfo.InvariantCulture, out var suffix) || suffix <= 0) return;
+                            from = Math.Max(0, size - suffix);
+                        }
+                        else
+                        {
+                            if (!long.TryParse(value.AsSpan(0, separator), NumberStyles.Integer, CultureInfo.InvariantCulture, out from)) return;
+                            if (separator + 1 < value.Length)
+                            {
+                                if (!long.TryParse(value.AsSpan(separator + 1), NumberStyles.Integer, CultureInfo.InvariantCulture, out var requestedEnd) || requestedEnd < 0) return;
+                                end = Math.Min(end, requestedEnd);
+                            }
+                        }
                         partial = true;
                     }
-                    if (from >= size || end < from) return;
+                    if (from >= size || end < from)
+                    {
+                        Diagnostics.Log($"QA 限速源非法 Range: {from}-{end}/{size}");
+                        await stream.WriteAsync(Encoding.ASCII.GetBytes($"HTTP/1.1 416 Range Not Satisfiable\r\nContent-Range: bytes */{size}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"), token);
+                        return;
+                    }
+                    Diagnostics.Log($"QA 限速源 Range: {from}-{end}");
                     var range = partial ? $"Content-Range: bytes {from}-{end}/{size}\r\n" : "";
                     var head = $"HTTP/1.1 {(partial ? "206 Partial Content" : "200 OK")}\r\nContent-Type: video/mp4\r\nAccept-Ranges: bytes\r\n{range}Content-Length: {end - from + 1}\r\nConnection: close\r\n\r\n";
                     await stream.WriteAsync(Encoding.ASCII.GetBytes(head), token);

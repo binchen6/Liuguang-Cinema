@@ -93,7 +93,7 @@ if (decode) Core.Initialize(Path.Combine(AppContext.BaseDirectory, "libvlc", "wi
 // These samples verify source resolution and software A/V decoding, separately from WinUI hardware playback.
 using var decoder = decode ? new LibVLC("--quiet", "--vout=dummy", "--aout=dummy", "--avcodec-hw=none", "--network-caching=1000") : null;
 if (decode) Console.Error.WriteLine("Decode mode: software; dummy audio/video outputs");
-var sites = document.Sites.Where(site => selected.Count == 0 || selected.Contains(site.Key)).ToArray();
+var sites = document.Sites.Where(site => selected.Count == 0 || selected.Contains(site.Key) || selected.Contains(site.Api)).ToArray();
 var lives = document.Lives.Select((source, index) => (Source: source, Key: $"live:{index + 1}"))
     .Where(entry => selected.Count == 0 || selected.Contains(entry.Key)).ToArray();
 if (liveChannel is not null && (sites.Length != 0 || lives.Length != 1))
@@ -250,10 +250,63 @@ async Task<Row> ProbeSiteAsync(SourceSite site)
                     text.StartsWith("<", StringComparison.Ordinal) ? "XML/HTML" : text.StartsWith("{", StringComparison.Ordinal) || text.StartsWith("[", StringComparison.Ordinal) ? "JSON" : "二进制/其他";
                 var (exchange, exchangeError) = await TryAsync(ct => http.GetExchangeAsync(media.Url, media.Headers,
                     maxBytes: 4096, cancellationToken: ct, requestTimeout: TimeSpan.FromSeconds(5), skipBodyForContentType: _ => true));
+                var playlistLines = text.Split('\n', StringSplitOptions.TrimEntries | StringSplitOptions.RemoveEmptyEntries);
+                var masterVariants = playlistLines.Count(line => line.StartsWith("#EXT-X-STREAM-INF:", StringComparison.Ordinal));
+                var playlistUris = playlistLines.Count(line => !line.StartsWith('#'));
+                string? keyMethod = null, keyType = null, keyFailure = null, segmentFailure = null;
+                int? keyLength = null, segmentLength = null, segmentStatus = null;
+                bool? segmentTs = null, segmentUriValid = null;
+                if (format == "HLS")
+                {
+                    var keyTag = playlistLines.FirstOrDefault(line => line.StartsWith("#EXT-X-KEY:", StringComparison.OrdinalIgnoreCase));
+                    keyMethod = keyTag?.Split(',').Select(value => value.Trim()).FirstOrDefault(value => value.StartsWith("METHOD=", StringComparison.OrdinalIgnoreCase))?[7..];
+                    var keyMatch = keyTag is null ? Match.Empty : Regex.Match(keyTag, "(?:^|,)\\s*URI=\\\"([^\\\"]+)\\\"", RegexOptions.IgnoreCase, TimeSpan.FromMilliseconds(50));
+                    if (keyMatch.Success && Uri.TryCreate(failedMedia, keyMatch.Groups[1].Value, out var keyUri) && keyUri.Scheme is "http" or "https")
+                    {
+                        var (key, error) = await TryAsync(ct => http.GetBytesAsync(keyUri.AbsoluteUri, media.Headers, maxBytes: 64, cancellationToken: ct, requestTimeout: TimeSpan.FromSeconds(5)));
+                        keyLength = key?.Content.Length;
+                        keyType = key?.ContentType;
+                        keyFailure = error?.Data?.GetType().GetProperty("ExceptionType")?.GetValue(error.Data)?.ToString();
+                    }
+                    if (playlistLines.FirstOrDefault(line => !line.StartsWith('#')) is { } segment)
+                    {
+                        segmentUriValid = Uri.TryCreate(failedMedia, segment, out var segmentUri) && segmentUri.Scheme is "http" or "https";
+                        if (segmentUriValid == true)
+                        {
+                            try
+                            {
+                                using var client = new HttpClient { Timeout = TimeSpan.FromSeconds(5) };
+                                using var segmentRequest = new HttpRequestMessage(HttpMethod.Get, segmentUri);
+                                segmentRequest.Headers.Range = new System.Net.Http.Headers.RangeHeaderValue(0, 511);
+                                foreach (var (name, value) in media.Headers) segmentRequest.Headers.TryAddWithoutValidation(name, value);
+                                using var response = await client.SendAsync(segmentRequest, HttpCompletionOption.ResponseHeadersRead);
+                                segmentStatus = (int)response.StatusCode;
+                                await using var content = await response.Content.ReadAsStreamAsync();
+                                var bytes = new byte[512];
+                                var count = 0;
+                                while (count < bytes.Length && await content.ReadAsync(bytes.AsMemory(count, bytes.Length - count)) is var read && read > 0) count += read;
+                                segmentLength = count;
+                                segmentTs = count >= 376 && bytes[0] == 0x47 && bytes[188] == 0x47;
+                            }
+                            catch (Exception ex) when (ex is HttpRequestException or IOException or OperationCanceledException)
+                            {
+                                segmentFailure = ex.GetType().Name;
+                            }
+                        }
+                    }
+                }
                 proof = proof with { Data = new { Decode = proof.Data, ResolvedHost = failedMedia.Host,
                     ResolvedPort = failedMedia.Port, HttpStatus = exchange is null ? (int?)null : (int)exchange.StatusCode,
                     HttpFailure = exchangeError, Scheme = failedMedia.Scheme, HeaderNames = media.Headers.Keys,
-                    HeadBytes = head?.Length, HeadFormat = format } };
+                    HeadBytes = head?.Length, HeadFormat = format, HlsMasterVariants = masterVariants,
+                    HlsMediaSegments = Math.Max(0, playlistUris - masterVariants),
+                    HlsEndlist = text.Contains("#EXT-X-ENDLIST", StringComparison.Ordinal),
+                    HlsEncrypted = text.Contains("#EXT-X-KEY:", StringComparison.Ordinal),
+                    HlsKeyMethod = keyMethod, HlsKeyBytes = keyLength, HlsKeyType = keyType, HlsKeyFailure = keyFailure,
+                    HlsSegmentBytes = segmentLength, HlsSegmentTs = segmentTs, HlsSegmentUriValid = segmentUriValid,
+                    HlsSegmentStatus = segmentStatus, HlsSegmentFailure = segmentFailure,
+                    HlsByteRanges = text.Contains("#EXT-X-BYTERANGE:", StringComparison.Ordinal),
+                    HlsHeadTruncated = head?.Length == 4096 } };
             }
             playbackProof = proof;
             decodedLines.Add(proof);
@@ -427,7 +480,8 @@ async Task<(T?, Evidence?)> TryAsync<T>(Func<CancellationToken, Task<T>> operati
             AdapterErrorType = ex.Data["adapterErrorType"] as string,
             AdapterPhase = ex.Data["adapterPhase"] as string,
             AdapterErrorSymbol = ex.Data["adapterErrorSymbol"] as string,
-            AdapterErrorMember = ex.Data["adapterErrorMember"] as string
+            AdapterErrorMember = ex.Data["adapterErrorMember"] as string,
+            AdapterErrorSite = ex.Data["adapterErrorSite"] as string
         }));
     }
 }

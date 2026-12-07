@@ -11,6 +11,7 @@ using TV.Services.Playback;
 namespace TV.Services.Http;
 
 public sealed record HttpPayload(byte[] Content, string ContentType, Uri FinalUri);
+public sealed record HttpMediaRange(byte[] Content, long? TotalLength, Uri FinalUri);
 public sealed record HttpExchangeResult(HttpPayload Payload, HttpStatusCode StatusCode, IReadOnlyList<string> SetCookies, bool HasCloudflareChallenge);
 
 public sealed class SourceHttpClient : IDisposable
@@ -192,23 +193,40 @@ public sealed class SourceHttpClient : IDisposable
 
     /// <summary>
     /// Reads at most <paramref name="maxBytes"/> from the start of a remote media segment (using HTTP Range when supported)
-    /// without downloading the full object. Used for fast bounded container/bitstream color probing.
+    /// without downloading the full object. Used for fast bounded container/bitstream metadata probing.
     /// </summary>
     public async Task<byte[]?> ReadHeadBytesAsync(
         Uri uri,
         IReadOnlyDictionary<string, string>? headers = null,
         int maxBytes = 128 * 1024,
         TimeSpan? requestTimeout = null,
+        CancellationToken cancellationToken = default) =>
+        (await ReadMediaRangeAsync(uri, 0, maxBytes - 1, headers, maxBytes, requestTimeout, cancellationToken)
+            .ConfigureAwait(false))?.Content;
+
+    internal async Task<HttpMediaRange?> ReadMediaRangeAsync(
+        Uri uri,
+        long? from,
+        long? to,
+        IReadOnlyDictionary<string, string>? headers = null,
+        int maxBytes = 128 * 1024,
+        TimeSpan? requestTimeout = null,
         CancellationToken cancellationToken = default)
     {
-        if (uri.Scheme is not ("http" or "https") || maxBytes <= 0) return null;
+        if (uri.Scheme is not ("http" or "https") || maxBytes <= 0 || from < 0 || to < 0 ||
+            from is null && to is not > 0 || from > 0 && to < from) return null;
         using var timeout = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
         timeout.CancelAfter(requestTimeout ?? TimeSpan.FromMilliseconds(1200));
         try
         {
             using var response = await SendFollowingAsync(HttpMethod.Get, uri, headers, null, true, timeout.Token,
-                range: new RangeHeaderValue(0, maxBytes - 1)).ConfigureAwait(false);
+                range: new RangeHeaderValue(from, to)).ConfigureAwait(false);
             if (!response.IsSuccessStatusCode) return null;
+            var contentRange = response.Content.Headers.ContentRange;
+            if (response.StatusCode == HttpStatusCode.PartialContent &&
+                (contentRange?.From is null || from.HasValue && contentRange.From != from ||
+                 to.HasValue && contentRange.To > to || from > 0 && to.HasValue && contentRange.To != to)) return null;
+            if ((from is null || from > 0) && response.StatusCode != HttpStatusCode.PartialContent) return null;
             await using var stream = await response.Content.ReadAsStreamAsync(timeout.Token).ConfigureAwait(false);
             var buffer = new byte[maxBytes];
             var total = 0;
@@ -219,7 +237,8 @@ public sealed class SourceHttpClient : IDisposable
                 total += read;
             }
             if (total == 0) return null;
-            return total == buffer.Length ? buffer : buffer[..total];
+            var length = contentRange?.Length ?? (response.StatusCode == HttpStatusCode.OK ? response.Content.Headers.ContentLength : null);
+            return new HttpMediaRange(total == buffer.Length ? buffer : buffer[..total], length, response.RequestMessage?.RequestUri ?? uri);
         }
         catch (Exception ex) when (ex is HttpRequestException or IOException or OperationCanceledException or TimeoutException)
         {

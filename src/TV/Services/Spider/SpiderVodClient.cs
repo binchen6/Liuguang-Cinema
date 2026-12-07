@@ -68,6 +68,7 @@ public sealed class SpiderVodClient
 {
     private sealed record CachedPlay(SpiderPlayResult Result, DateTimeOffset ExpiresAt);
     private readonly SpiderRuntime _runtime;
+    private readonly SourceHttpClient? _http;
     private readonly AndroidCompatCmsFallback? _androidFallback;
     private readonly ConditionalWeakTable<SourceSite, ConcurrentDictionary<(string Api, string Flag, string Id), CachedPlay>> _playCache = new();
 
@@ -76,6 +77,7 @@ public sealed class SpiderVodClient
     public SpiderVodClient(SpiderRuntime runtime, SourceHttpClient? http)
     {
         _runtime = runtime;
+        _http = http;
         _androidFallback = http is null ? null : new AndroidCompatCmsFallback(http);
     }
 
@@ -90,7 +92,67 @@ public sealed class SpiderVodClient
         SendAsync(site, "category", new() { ["tid"] = categoryId, ["pg"] = page.ToString(System.Globalization.CultureInfo.InvariantCulture), ["extend"] = filters }, cancellationToken);
 
     public Task<CmsResponse> SearchAsync(SourceSite site, string keyword, int page = 1, CancellationToken cancellationToken = default) =>
-        SendAsync(site, "search", new() { ["keyword"] = keyword, ["pg"] = page.ToString(System.Globalization.CultureInfo.InvariantCulture) }, cancellationToken);
+        site.Api.Equals("csp_AnimeHuazi", StringComparison.OrdinalIgnoreCase) && _http is not null
+            ? SearchHuaziAsync(site, keyword, page, _http, cancellationToken)
+            : SendAsync(site, "search", new() { ["keyword"] = keyword, ["pg"] = page.ToString(System.Globalization.CultureInfo.InvariantCulture) }, cancellationToken);
+
+    private static async Task<CmsResponse> SearchHuaziAsync(SourceSite site, string keyword, int page,
+        SourceHttpClient http, CancellationToken token)
+    {
+        keyword = keyword.Trim();
+        page = Math.Max(1, page);
+        if (keyword.Length == 0) return new CmsResponse { Page = page, PageCount = 1 };
+        var target = "https://www.huazidm.com/api/search?q=" + Uri.EscapeDataString(keyword) +
+            $"&page={page}&pageSize=24";
+        var headers = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase)
+        {
+            ["User-Agent"] = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/158.0.0.0 Safari/537.36",
+            ["Accept"] = "application/json, text/plain, */*",
+            ["Accept-Language"] = "zh-CN,zh;q=0.9",
+            ["Referer"] = "https://www.huazidm.com/"
+        };
+        var exchange = await http.GetExchangeAsync(target, headers, maxBytes: 2 * 1024 * 1024,
+            cancellationToken: token, scopeRedirectHeaders: true).ConfigureAwait(false);
+        var text = SourceHttpClient.DecodeText(exchange.Payload.Content);
+        if (Vod.Native.NativeSiteToolkit.IsBrowserChallenge(exchange, text))
+        {
+            throw new SiteVerificationRequiredException(site.Key, site.Name, exchange.Payload.FinalUri,
+                SiteVerificationKind.BrowserChallenge, "花子动漫需要完成安全验证后搜索。");
+        }
+        if ((int)exchange.StatusCode is < 200 or >= 300)
+            throw new HttpRequestException($"花子动漫搜索返回 HTTP {(int)exchange.StatusCode}", null, exchange.StatusCode);
+        try
+        {
+            using var document = JsonDocument.Parse(text);
+            var root = document.RootElement;
+            if (root.TryGetProperty("code", out var code) && code.ValueKind == JsonValueKind.Number && code.GetInt32() == 4001)
+                throw new SiteVerificationRequiredException(site.Key, site.Name, exchange.Payload.FinalUri,
+                    SiteVerificationKind.BrowserChallenge, "花子动漫需要完成安全验证后搜索。");
+            if (!root.TryGetProperty("list", out var entries) || entries.ValueKind != JsonValueKind.Array)
+                throw new InvalidDataException("花子动漫搜索响应缺少结果列表。");
+            var items = new List<VodItem>();
+            foreach (var entry in entries.EnumerateArray())
+            {
+                if (entry.ValueKind != JsonValueKind.Object) continue;
+                var id = StringValue(entry, "vodId");
+                if (id.Length == 0) continue;
+                items.Add(new VodItem
+                {
+                    Id = id, SiteKey = site.Key, SiteName = site.Name,
+                    Name = StringValue(entry, "vodName"), Picture = StringValue(entry, "vodPic"),
+                    Remarks = StringValue(entry, "vodRemarks")
+                });
+            }
+            var total = root.TryGetProperty("total", out var count) && count.TryGetInt32(out var value) ? Math.Max(0, value) : items.Count;
+            var pages = root.TryGetProperty("pagecount", out var pageCount) && pageCount.TryGetInt32(out var declared) && declared > 0
+                ? declared : Math.Max(1, (total + 23) / 24);
+            return new CmsResponse { Page = page, PageCount = pages, Total = total, List = items };
+        }
+        catch (JsonException ex)
+        {
+            throw new InvalidDataException("花子动漫搜索响应不是有效 JSON。", ex);
+        }
+    }
 
     public async Task<VodItem> GetDetailAsync(SourceSite site, string id, CancellationToken cancellationToken = default)
     {
@@ -288,10 +350,10 @@ public sealed class SpiderVodClient
         if (!data.TryGetProperty("list", out _) && (action != "home" || !data.TryGetProperty("class", out _)))
             throw new InvalidDataException("站点响应格式无法识别。");
         var response = data.Deserialize<CmsResponse>(JsonUtil.Options)!;
-        return PostProcess(site, response, normalizePagination: true);
+        return PostProcess(site, response, normalizePagination: true, action);
     }
 
-    private static CmsResponse PostProcess(SourceSite site, CmsResponse response, bool normalizePagination = false)
+    internal static CmsResponse PostProcess(SourceSite site, CmsResponse response, bool normalizePagination = false, string? action = null)
     {
         if (normalizePagination)
         {
@@ -304,6 +366,8 @@ public sealed class SpiderVodClient
         response.Categories ??= [];
         response.List ??= [];
         response.List.RemoveAll(static item => item is null);
+        if (action == "category" && site.Api.Equals("csp_AppYQK", StringComparison.OrdinalIgnoreCase) &&
+            response.Total == response.List.Count) response.PageCount = 1;
         response.Categories.RemoveAll(static item => item is null);
         foreach (var item in response.List)
         {
