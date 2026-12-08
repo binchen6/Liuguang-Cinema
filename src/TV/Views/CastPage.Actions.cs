@@ -6,7 +6,6 @@ using Microsoft.UI.Xaml.Media;
 using Microsoft.Windows.Storage.Pickers;
 using QRCoder;
 using TV.Models;
-using TV.Controls;
 using TV.Services;
 using TV.Services.Casting;
 using TV.Services.Imaging;
@@ -135,7 +134,7 @@ public sealed partial class CastPage
         if (_dialog is not null || XamlRoot is not { } root) return;
         _dialog = dialog;
         Controls.DialogKit.Configure(dialog, root, ActualTheme, maxWidth: 460);
-        try { await DialogKit.ShowAsync(dialog); }
+        try { await dialog.ShowAsync(); }
         catch (Exception ex) { Diagnostics.Log($"打开投屏弹窗失败 (0x{ex.HResult:X8})"); }
         finally { _dialog = null; }
     }

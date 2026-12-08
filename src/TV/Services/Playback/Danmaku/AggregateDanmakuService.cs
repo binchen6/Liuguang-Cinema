@@ -57,7 +57,7 @@ public sealed class AggregateDanmakuService : IDisposable
     private readonly IAggregateDanmakuSource[] _sources;
     private readonly DatabaseService? _database;
     private readonly ConcurrentDictionary<string, HealthState> _health = new(StringComparer.OrdinalIgnoreCase);
-    private volatile HashSet<string> _disabledIds = new(StringComparer.OrdinalIgnoreCase);
+    private HashSet<string> _disabledIds = new(StringComparer.OrdinalIgnoreCase);
     private bool _disabledLoaded;
 
     public AggregateDanmakuService(SourceHttpClient http, DatabaseService? database = null)
@@ -181,37 +181,29 @@ public sealed class AggregateDanmakuService : IDisposable
         // Launch all enabled healthy aggregate sources in parallel with a bounded per-source deadline,
         // then evaluate outcomes in configured priority order so the highest-priority valid hit wins
         // without waiting serially for failing sources.
-        var groupCts = CancellationTokenSource.CreateLinkedTokenSource(token);
+        using var groupCts = CancellationTokenSource.CreateLinkedTokenSource(token);
         var tasks = candidates.Select(source => RunSourceAsync(source, identity, episodeName, episodeIndex, groupCts.Token)).ToArray();
 
-        try
+        var failures = new List<string>(skipped);
+        var hadTransientError = skipped.Count > 0;
+        for (var i = 0; i < tasks.Length; i++)
         {
-            var failures = new List<string>(skipped);
-            var hadTransientError = skipped.Count > 0;
-            for (var i = 0; i < tasks.Length; i++)
+            var outcome = await tasks[i].ConfigureAwait(false);
+            if (outcome.Result is { } hit)
             {
-                var outcome = await tasks[i].ConfigureAwait(false);
-                if (outcome.Result is { } hit)
-                {
-                    await groupCts.CancelAsync().ConfigureAwait(false);
-                    return hit;
-                }
-                if (outcome.TransientError) hadTransientError = true;
-                if (!string.IsNullOrEmpty(outcome.FailureReason)) failures.Add(outcome.FailureReason);
+                await groupCts.CancelAsync().ConfigureAwait(false);
+                return hit;
             }
+            if (outcome.TransientError) hadTransientError = true;
+            if (!string.IsNullOrEmpty(outcome.FailureReason))
+                failures.Add(outcome.FailureReason);
+        }
 
-            token.ThrowIfCancellationRequested();
-            var summary = string.Join("；", failures);
-            if (hadTransientError) throw new DanmakuSourceUnavailableException("部分聚合弹幕源暂不可用。 " + summary);
-            throw new DanmakuNotMatchedException("未在聚合弹幕源中找到匹配节目。 " + summary);
-        }
-        finally
-        {
-            await groupCts.CancelAsync().ConfigureAwait(false);
-            try { await Task.WhenAll(tasks).ConfigureAwait(false); }
-            catch (Exception ex) { Diagnostics.Log("聚合弹幕源收尾失败: " + ex.GetType().Name); }
-            groupCts.Dispose();
-        }
+        token.ThrowIfCancellationRequested();
+        var summary = string.Join("；", failures);
+        if (hadTransientError)
+            throw new DanmakuSourceUnavailableException("部分聚合弹幕源暂不可用。 " + summary);
+        throw new DanmakuNotMatchedException("未在聚合弹幕源中找到匹配节目。 " + summary);
     }
 
     private sealed record SourceOutcome(AggregateDanmakuResult? Result, string FailureReason, bool TransientError);
@@ -248,7 +240,7 @@ public sealed class AggregateDanmakuService : IDisposable
             RecordHealthy(source.Id, "无匹配分集", Stopwatch.GetElapsedTime(started).TotalMilliseconds);
             return new SourceOutcome(null, $"{source.DisplayName}：{ex.Message}", false);
         }
-        catch (Exception ex) when (ex is HttpRequestException or IOException or System.Xml.XmlException or InvalidDataException or JsonException or TimeoutException or InvalidOperationException)
+        catch (Exception ex) when (ex is HttpRequestException or InvalidDataException or JsonException or TimeoutException or InvalidOperationException)
         {
             var ms = Stopwatch.GetElapsedTime(started).TotalMilliseconds;
             RecordFailure(source.Id, ex.GetType().Name, ms);

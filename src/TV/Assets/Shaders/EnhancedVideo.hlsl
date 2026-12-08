@@ -113,16 +113,10 @@ float3 Bt2020ToBt709GamutMapped(float3 linear2020)
         dot(linear2020, float3(-0.0181508, -0.1005789,  1.1187297)));
     float luma = max(1e-6, dot(rgb, Luma709));
     float minC = min(rgb.r, min(rgb.g, rgb.b));
-    // C1-smooth luminance- & hue-preserving soft-knee gamut compression:
-    // preserves >=92% of in-gamut BT.709 colors bit-identically while preventing hard clipping kinks on vivid BT.2020 gradients.
-    float d = (luma - minC) / luma;
-    const float knee = 0.92;
-    if (d > knee)
+    if (minC < 0.0)
     {
-        float ex = d - knee;
-        float span = 1.0 - knee;
-        float dMapped = knee + span * (ex / (ex + span));
-        rgb = luma + (rgb - luma) * (dMapped / max(1e-6, d));
+        float scale = luma / max(1e-6, luma - minC);
+        rgb = luma + (rgb - luma) * scale;
     }
     return max(0.0, rgb);
 }
@@ -156,19 +150,13 @@ float3 ToneMapBt2020NitsToSrgb(float3 linear2020)
     float mappedNits = Bt2390EetfNits(luma, PeakNits, target);
     float3 mapped = rgb709 * (mappedNits / (luma * target));
 
-    // C1-smooth luminance-preserving highlight desaturation knee (starts at 0.92 headroom)
-    // to eliminate specular highlight banding and channel-clipping hue shifts (red->yellow / blue->cyan).
+    // Smooth luminance-preserving highlight desaturation prevents channel clipping hue shifts (red->yellow / blue->cyan).
     float maxC = max(mapped.r, max(mapped.g, mapped.b));
-    float mL = saturate(dot(mapped, Luma709));
-    float headroom = max(1e-5, 1.0 - mL);
-    float dHi = (maxC - mL) / headroom;
-    const float hiKnee = 0.92;
-    if (dHi > hiKnee)
+    if (maxC > 1.0)
     {
-        float ex = dHi - hiKnee;
-        float span = 1.0 - hiKnee;
-        float dMapped = hiKnee + span * (ex / (ex + span));
-        mapped = mL + (mapped - mL) * (dMapped / max(1e-6, dHi));
+        float mL = saturate(dot(mapped, Luma709));
+        float desat = (1.0 - mL) / max(1e-6, maxC - mL);
+        mapped = mL + (mapped - mL) * desat;
     }
     return LinearToSrgb(mapped);
 }
@@ -263,10 +251,7 @@ float3 ConvertColor(float2 uv)
         float3 nonlinear = saturate(YCbCr2020ToRgb(yr, cr));
         float3 scene = HlgSceneLinear(nonlinear);
         float ys = max(1e-6, dot(scene, Luma2020));
-        // ITU-R BT.2100 HLG OOTF with dynamic system gamma matched to mastering/display peak nits.
-        float hlgPeak = clamp(PeakNits, 200.0, 4000.0);
-        float hlgGamma = clamp(1.2 + 0.42 * log10(hlgPeak * 0.001), 1.0, 1.35);
-        float3 linear2020 = scene * pow(ys, hlgGamma - 1.0) * hlgPeak;
+        float3 linear2020 = scene * pow(ys, 0.2) * 1000.0;
         if (OutputHdr != 0)
             return PqForward3(linear2020);
         return ToneMapBt2020NitsToSrgb(linear2020);
@@ -311,15 +296,14 @@ float3 ApplyDualScaleClarity(float2 uv, float2 minUv, float2 maxUv, float3 color
     float maxL = max(maxCard, maxDiag);
     float range = maxL - minL;
 
-    // Anisotropy-gated edge-tangent alignment: suppresses diagonal staircase jaggies while keeping text/corners crisp.
+    // Directional edge tangent estimation to suppress jagged aliasing along diagonals.
     float gx = (e - w) * 0.5 + (ne - nw + se - sw) * 0.25;
     float gy = (s - n) * 0.5 + (sw - nw + se - ne) * 0.25;
     float gradMag = sqrt(gx * gx + gy * gy) + 1e-4;
     float2 tangent = float2(-gy, gx) / gradMag;
     float t1 = SamplePerceptualLuma(clamp(uv + tangent * texel * 0.75, minUv, maxUv));
     float t2 = SamplePerceptualLuma(clamp(uv - tangent * texel * 0.75, minUv, maxUv));
-    float edgeCoherence = saturate(gradMag * 3.0) * (1.0 - saturate(abs(t1 - t2) / max(gradMag, 0.02)));
-    float cAligned = lerp(c, (c * 2.0 + t1 + t2) * 0.25, edgeCoherence * 0.36);
+    float cAligned = lerp(c, (c * 2.0 + t1 + t2) * 0.25, saturate(gradMag * 3.0) * 0.38);
 
     // Upscale factor awareness + fractional sub-pixel edge crispness.
     float upscaleRatio = max(OutputSize.x / max(1.0, SourceSize.x), OutputSize.y / max(1.0, SourceSize.y));
@@ -347,21 +331,18 @@ float3 ApplyDualScaleClarity(float2 uv, float2 minUv, float2 maxUv, float3 color
 
     float detailRaw = lapFine * (1.15 + 0.35 * upscaleGain + subPixelCrisp) + lapMed * (0.38 + 0.22 * upscaleGain);
 
-    // CAS-style local headroom + dual-domain highlight/shadow protection + gradient-attenuated anti-ringing envelope.
-    float outLuma = dot(color, OutputHdr != 0 ? Luma2020 : Luma709);
+    // Perceptual noise floor gate, shadow/highlight protection lobe, and soft anti-ringing envelope.
     float noiseGate = smoothstep(0.010, 0.032, range);
-    float casAmp = sqrt(saturate(min(minCard, 1.0 - maxCard) / max(maxCard, 1e-4)));
-    float inLobe = smoothstep(0.015, 0.09, c) * smoothstep(0.015, 0.09, 1.0 - c);
-    float outLobe = smoothstep(0.015, 0.085, outLuma) * smoothstep(0.015, 0.095, 1.0 - outLuma);
-    float lobe = min(inLobe, outLobe);
-    float edgeComp = 1.0 / (1.0 + range * 1.55);
+    float lobe = smoothstep(0.015, 0.09, c) * smoothstep(0.015, 0.09, 1.0 - c);
+    float edgeComp = 1.0 / (1.0 + range * 1.45);
     float boost = clamp(ClarityBoost, 0.85, 1.35);
-    float gain = (0.94 + 0.36 * upscaleGain) * boost * Enhancement * noiseGate * (0.32 + 0.68 * lobe) * (0.55 + 0.45 * casAmp) * edgeComp;
+    float gain = (0.92 + 0.36 * upscaleGain) * boost * Enhancement * noiseGate * (0.35 + 0.65 * lobe) * edgeComp;
 
-    float overshoot = 0.06 * range * (1.0 - range) / (1.0 + gradMag * 4.0);
+    float overshoot = 0.18 * range * (1.0 - range);
     float delta = clamp(detailRaw * gain, (minCard - c) - overshoot, (maxCard - c) + overshoot);
-    delta = clamp(delta, -0.14, 0.14);
+    delta = clamp(delta, -0.16, 0.16);
 
+    float outLuma = dot(color, OutputHdr != 0 ? Luma2020 : Luma709);
     float targetLuma = saturate(outLuma + delta);
     float ratio = clamp(targetLuma / max(outLuma, 0.025), 0.72, 1.32);
     float3 scaled = color * ratio;

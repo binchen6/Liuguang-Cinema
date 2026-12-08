@@ -208,12 +208,12 @@ public sealed class SiteVerificationDialog
                 };
                 if (!string.IsNullOrWhiteSpace(_activeCookies)) headers["Cookie"] = _activeCookies;
 
-                var exchange = await _services.Http.PostFormAsync(challenge.FormActionUri.AbsoluteUri, fields, headers, followRedirects: true);
+                var exchange = await _services.Http.PostFormAsync(challenge.FormActionUri.AbsoluteUri, fields, headers);
                 var merged = SiteSessionStore.MergeCookies(_activeCookies, exchange.SetCookies);
                 if (!string.IsNullOrWhiteSpace(merged)) _activeCookies = merged;
 
                 var html = SourceHttpClient.DecodeText(exchange.Payload.Content);
-                if (IsImageCaptchaResponse(html) || NativeSiteToolkit.IsBrowserChallenge(exchange, html) || (int)exchange.StatusCode >= 400)
+                if (IsImageCaptchaResponse(html) || (int)exchange.StatusCode >= 400)
                 {
                     status.Text = "验证码不正确或已过期，请重新输入。";
                     codeBox.Text = string.Empty;
@@ -227,39 +227,26 @@ public sealed class SiteVerificationDialog
                     return false;
                 }
 
-                // Many MacCMS/SeaCMS endpoints consume the CAPTCHA on POST and return the real page directly;
-                // re-querying the search URL immediately can trigger server-side search cooldown or re-CAPTCHA.
-                var postAlreadyVerified = (int)exchange.StatusCode is >= 200 and < 300 &&
-                    NativeSiteToolkit.IsSameSiteOrUpgrade(_challenge.TargetUri, exchange.Payload.FinalUri) &&
-                    html.Length >= 200;
-                if (!postAlreadyVerified)
+                var verifyHeaders = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase)
                 {
-                    var verifyHeaders = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase)
-                    {
-                        ["User-Agent"] = challenge.UserAgent,
-                        ["Referer"] = challenge.RefererUri.AbsoluteUri,
-                        ["Accept-Language"] = "zh-CN,zh;q=0.9,en;q=0.8",
-                        ["Cookie"] = _activeCookies,
-                        ["Accept"] = "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8"
-                    };
-                    var verifiedExchange = await _services.Http.GetExchangeAsync(_challenge.TargetUri.AbsoluteUri, verifyHeaders,
-                        maxBytes: 3 * 1024 * 1024, scopeRedirectHeaders: true, requestTimeout: TimeSpan.FromSeconds(8));
-                    var refreshedCookies = SiteSessionStore.MergeCookies(_activeCookies, verifiedExchange.SetCookies);
-                    if (!string.IsNullOrWhiteSpace(refreshedCookies)) _activeCookies = refreshedCookies;
-                    if (!NativeSiteToolkit.IsVerifiedResponse(_challenge.TargetUri, verifiedExchange) ||
-                        IsImageCaptchaResponse(SourceHttpClient.DecodeText(verifiedExchange.Payload.Content)))
-                    {
-                        status.Text = "原请求仍未通过验证，请重新输入验证码。";
-                        codeBox.Text = string.Empty;
-                        await LoadCaptchaImageAsync();
-                        return false;
-                    }
+                    ["User-Agent"] = challenge.UserAgent,
+                    ["Referer"] = challenge.RefererUri.AbsoluteUri,
+                    ["Cookie"] = _activeCookies,
+                    ["Accept"] = "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8"
+                };
+                var verifiedExchange = await _services.Http.GetExchangeAsync(_challenge.TargetUri.AbsoluteUri, verifyHeaders,
+                    maxBytes: 3 * 1024 * 1024, scopeRedirectHeaders: true, requestTimeout: TimeSpan.FromSeconds(8));
+                _activeCookies = SiteSessionStore.MergeCookies(_activeCookies, verifiedExchange.SetCookies);
+                if (!NativeSiteToolkit.IsVerifiedResponse(_challenge.TargetUri, verifiedExchange) ||
+                    IsImageCaptchaResponse(SourceHttpClient.DecodeText(verifiedExchange.Payload.Content)))
+                {
+                    status.Text = "原请求仍未通过验证，请重新输入验证码。";
+                    codeBox.Text = string.Empty;
+                    await LoadCaptchaImageAsync();
+                    return false;
                 }
 
                 await _services.SiteSessions.SaveAsync(_challenge.TargetUri, _activeCookies, challenge.UserAgent);
-                if (!MediaRequestHeaders.SameOrigin(_challenge.TargetUri, exchange.Payload.FinalUri) &&
-                    NativeSiteToolkit.IsSameSiteOrUpgrade(_challenge.TargetUri, exchange.Payload.FinalUri))
-                    await _services.SiteSessions.SaveAsync(exchange.Payload.FinalUri, _activeCookies, challenge.UserAgent);
                 Verified = true;
                 return true;
             }
@@ -307,7 +294,7 @@ public sealed class SiteVerificationDialog
             await LoadCaptchaImageAsync();
         };
 
-        await DialogKit.ShowAsync(dialog);
+        await dialog.ShowAsync();
         return Verified;
     }
 
@@ -354,40 +341,22 @@ public sealed class SiteVerificationDialog
         }, _xamlRoot, maxWidth: 580);
         _dialog = dialog;
 
-        async Task<string> CollectSameSiteCookieHeaderAsync(CoreWebView2 core, Uri displayed)
-        {
-            var uris = new List<string> { CookieCollectionUri(_challenge.TargetUri).AbsoluteUri, _challenge.TargetUri.AbsoluteUri };
-            var displayedRoot = CookieCollectionUri(displayed).AbsoluteUri;
-            if (!uris.Contains(displayedRoot, StringComparer.OrdinalIgnoreCase)) uris.Add(displayedRoot);
-            if (!uris.Contains(displayed.AbsoluteUri, StringComparer.OrdinalIgnoreCase)) uris.Add(displayed.AbsoluteUri);
-            var map = new Dictionary<string, string>(StringComparer.Ordinal);
-            foreach (var uri in uris)
-            {
-                var batch = await core.CookieManager.GetCookiesAsync(uri);
-                foreach (var c in batch)
-                {
-                    if (!string.IsNullOrWhiteSpace(c.Name) && !string.IsNullOrWhiteSpace(c.Value))
-                        map[c.Name.Trim()] = c.Value.Trim();
-                }
-            }
-            return string.Join("; ", map.Select(pair => $"{pair.Key}={pair.Value}"));
-        }
-
         async Task<bool> CaptureCookiesAndSaveAsync()
         {
             if (_webView?.CoreWebView2 is not { } core) return false;
             if (!Uri.TryCreate(core.Source, UriKind.Absolute, out var displayed) ||
-                !NativeSiteToolkit.IsSameSiteOrUpgrade(_challenge.TargetUri, displayed))
+                !MediaRequestHeaders.SameOrigin(displayed, _challenge.TargetUri))
             {
                 status.Text = "请在原站完成验证。";
                 return false;
             }
-            var header = await CollectSameSiteCookieHeaderAsync(core, displayed);
-            if (string.IsNullOrWhiteSpace(header))
+            var cookies = await core.CookieManager.GetCookiesAsync(CookieCollectionUri(_challenge.TargetUri).AbsoluteUri);
+            if (cookies.Count == 0)
             {
                 status.Text = "尚未检测到验证通过的会话 Cookie，请等待页面加载完成或继续验证。";
                 return false;
             }
+            var header = string.Join("; ", cookies.Select(c => $"{c.Name}={c.Value}"));
             var ua = await ReadBrowserUserAgentAsync(core);
             if (string.IsNullOrWhiteSpace(ua))
             {
@@ -398,31 +367,16 @@ public sealed class SiteVerificationDialog
             {
                 ["User-Agent"] = ua,
                 ["Cookie"] = header,
-                ["Referer"] = CookieCollectionUri(displayed).AbsoluteUri,
-                ["Accept-Language"] = "zh-CN,zh;q=0.9,en;q=0.8",
-                ["Accept"] = "text/html,application/xhtml+xml,application/json;q=0.9,*/*;q=0.8"
+                ["Accept"] = "text/html,application/json;q=0.9,*/*;q=0.8"
             };
             var exchange = await _services.Http.GetExchangeAsync(_challenge.TargetUri.AbsoluteUri, headers,
                 maxBytes: 3 * 1024 * 1024, scopeRedirectHeaders: true, requestTimeout: TimeSpan.FromSeconds(8));
-            if (!NativeSiteToolkit.IsVerifiedResponse(_challenge.TargetUri, exchange) &&
-                !string.Equals(displayed.AbsoluteUri, _challenge.TargetUri.AbsoluteUri, StringComparison.OrdinalIgnoreCase))
-            {
-                exchange = await _services.Http.GetExchangeAsync(displayed.AbsoluteUri, headers,
-                    maxBytes: 3 * 1024 * 1024, scopeRedirectHeaders: true, requestTimeout: TimeSpan.FromSeconds(8));
-            }
             if (!NativeSiteToolkit.IsVerifiedResponse(_challenge.TargetUri, exchange))
             {
                 status.Text = "原请求仍未通过验证，请完成原站页面提示后重试。";
                 return false;
             }
-            var finalCookies = SiteSessionStore.MergeCookies(header, exchange.SetCookies);
-            if (string.IsNullOrWhiteSpace(finalCookies)) finalCookies = header;
-            await _services.SiteSessions.SaveAsync(_challenge.TargetUri, finalCookies, ua);
-            if (!MediaRequestHeaders.SameOrigin(_challenge.TargetUri, displayed))
-                await _services.SiteSessions.SaveAsync(displayed, finalCookies, ua);
-            if (!MediaRequestHeaders.SameOrigin(_challenge.TargetUri, exchange.Payload.FinalUri) &&
-                !MediaRequestHeaders.SameOrigin(displayed, exchange.Payload.FinalUri))
-                await _services.SiteSessions.SaveAsync(exchange.Payload.FinalUri, finalCookies, ua);
+            await _services.SiteSessions.SaveAsync(_challenge.TargetUri, header, ua);
             Verified = true;
             return true;
         }
@@ -450,10 +404,10 @@ public sealed class SiteVerificationDialog
                             title.Contains("正在验证", StringComparison.Ordinal) ||
                             title.Contains("安全验证", StringComparison.Ordinal);
                         if (!isChallengeTitle && Uri.TryCreate(sender.Source, UriKind.Absolute, out var current) &&
-                            NativeSiteToolkit.IsSameSiteOrUpgrade(_challenge.TargetUri, current))
+                            MediaRequestHeaders.SameOrigin(current, _challenge.TargetUri))
                         {
-                            var collected = await CollectSameSiteCookieHeaderAsync(sender, current);
-                            if (!string.IsNullOrWhiteSpace(collected))
+                            var cookies = await sender.CookieManager.GetCookiesAsync(CookieCollectionUri(_challenge.TargetUri).AbsoluteUri);
+                            if (cookies.Count > 0)
                             {
                                 _completing = true;
                                 try
@@ -497,7 +451,7 @@ public sealed class SiteVerificationDialog
 
         try
         {
-            await DialogKit.ShowAsync(dialog);
+            await dialog.ShowAsync();
         }
         finally
         {

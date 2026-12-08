@@ -23,8 +23,10 @@ public sealed partial class BilibiliVodProvider(SourceHttpClient http, CloudDriv
         ["Referer"] = SiteUrl
     };
     private static readonly SemaphoreSlim PublicWbiGate = new(1, 1);
-    private sealed record WbiState(string Buvid3, string Img, string Sub, DateTimeOffset ExpiresAt);
-    private static volatile WbiState _wbiState = new(string.Empty, string.Empty, string.Empty, DateTimeOffset.MinValue);
+    private static string _cachedBuvid3 = string.Empty;
+    private static string _cachedWbiImg = string.Empty;
+    private static string _cachedWbiSub = string.Empty;
+    private static DateTimeOffset _wbiExpiresAt = DateTimeOffset.MinValue;
     private static readonly Dictionary<int, (string Label, int Height)> QualityFormats = new()
     {
         [6] = ("240P 极速", 240), [15] = ("360P 流畅", 360), [16] = ("360P 流畅", 360),
@@ -521,25 +523,23 @@ public sealed partial class BilibiliVodProvider(SourceHttpClient http, CloudDriv
     private async Task<(string Buvid3, string ImgUrl, string SubUrl)> EnsurePublicWbiContextAsync(SourceSite site, CancellationToken token)
     {
         var now = DateTimeOffset.UtcNow;
-        var cached = _wbiState;
-        if (now < cached.ExpiresAt && cached.Img.Length > 0 && cached.Sub.Length > 0)
-            return (cached.Buvid3, cached.Img, cached.Sub);
+        if (now < _wbiExpiresAt && _cachedWbiImg.Length > 0 && _cachedWbiSub.Length > 0)
+            return (_cachedBuvid3, _cachedWbiImg, _cachedWbiSub);
 
         await PublicWbiGate.WaitAsync(token).ConfigureAwait(false);
         try
         {
             now = DateTimeOffset.UtcNow;
-            cached = _wbiState;
-            if (now < cached.ExpiresAt && cached.Img.Length > 0 && cached.Sub.Length > 0)
-                return (cached.Buvid3, cached.Img, cached.Sub);
+            if (now < _wbiExpiresAt && _cachedWbiImg.Length > 0 && _cachedWbiSub.Length > 0)
+                return (_cachedBuvid3, _cachedWbiImg, _cachedWbiSub);
 
-            if (cached.Buvid3.Length == 0)
+            if (_cachedBuvid3.Length == 0)
             {
                 try
                 {
                     var spi = await ReadApiAsync(site, "/x/frontend/finger/spi", token).ConfigureAwait(false);
                     var b3 = Text(spi, "b_3");
-                    if (b3.Length > 0) _wbiState = _wbiState with { Buvid3 = b3 };
+                    if (b3.Length > 0) _cachedBuvid3 = b3;
                 }
                 catch (Exception ex) when (!token.IsCancellationRequested && ex is HttpRequestException or InvalidDataException or JsonException or OperationCanceledException)
                 {
@@ -549,14 +549,16 @@ public sealed partial class BilibiliVodProvider(SourceHttpClient http, CloudDriv
 
             try
             {
-                var navCookie = _wbiState.Buvid3.Length > 0 ? $"buvid3={_wbiState.Buvid3}" : null;
+                var navCookie = _cachedBuvid3.Length > 0 ? $"buvid3={_cachedBuvid3}" : null;
                 var nav = await ReadApiQueryAsync(site, "/x/web-interface/nav", string.Empty, token, navCookie).ConfigureAwait(false);
                 var wbi = Value(nav, "wbi_img");
                 var img = Text(wbi, "img_url");
                 var sub = Text(wbi, "sub_url");
                 if (img.Length > 0 && sub.Length > 0)
                 {
-                    _wbiState = new WbiState(_wbiState.Buvid3, img, sub, DateTimeOffset.UtcNow + TimeSpan.FromMinutes(30));
+                    _cachedWbiImg = img;
+                    _cachedWbiSub = sub;
+                    _wbiExpiresAt = DateTimeOffset.UtcNow + TimeSpan.FromMinutes(30);
                 }
             }
             catch (Exception ex) when (!token.IsCancellationRequested && ex is HttpRequestException or InvalidDataException or JsonException or OperationCanceledException)
@@ -564,8 +566,7 @@ public sealed partial class BilibiliVodProvider(SourceHttpClient http, CloudDriv
                 Diagnostics.Log($"哔哩 WBI 密钥获取跳过: {ex.GetType().Name}");
             }
 
-            cached = _wbiState;
-            return (cached.Buvid3, cached.Img, cached.Sub);
+            return (_cachedBuvid3, _cachedWbiImg, _cachedWbiSub);
         }
         finally
         {

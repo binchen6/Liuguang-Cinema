@@ -20,8 +20,6 @@ public sealed class QuarkCloudProvider : ICloudDriveProvider, IDisposable
     private readonly SemaphoreSlim _saveLock = new(1, 1);
     private readonly CloudCookieJar _jar = new();
     private readonly SemaphoreSlim _jarLock = new(1, 1);
-    private readonly SemaphoreSlim _persistLock = new(1, 1);
-    private long _persistEpoch;
     private string? _seed;
     private string _persisted = string.Empty;
     private readonly ConcurrentDictionary<string, string> _saveDirIds = new(StringComparer.Ordinal);
@@ -40,7 +38,6 @@ public sealed class QuarkCloudProvider : ICloudDriveProvider, IDisposable
     {
         _saveLock.Dispose();
         _jarLock.Dispose();
-        _persistLock.Dispose();
     }
 
     public CloudProviderKind Kind { get; }
@@ -611,7 +608,6 @@ public sealed class QuarkCloudProvider : ICloudDriveProvider, IDisposable
         _jar.Clear();
         _jar.MergeHeader(cookie);
         _seed = _persisted = cookie;
-        Interlocked.Increment(ref _persistEpoch);
     }
 
     private async Task<CloudHttpResult> SendAsync(HttpMethod method, string url, object? json, string cookie, CancellationToken cancellationToken)
@@ -625,14 +621,12 @@ public sealed class QuarkCloudProvider : ICloudDriveProvider, IDisposable
         HttpMethod method, string url, object? json, string seed, CancellationToken cancellationToken)
     {
         string requestCookie;
-        long requestEpoch;
         await _jarLock.WaitAsync(cancellationToken).ConfigureAwait(false);
         try
         {
             if (!string.Equals(_seed, seed, StringComparison.Ordinal))
                 throw new InvalidOperationException("网盘账号已变更，请重新发起操作。");
             requestCookie = _jar.ToHeader();
-            requestEpoch = Volatile.Read(ref _persistEpoch);
         }
         finally { _jarLock.Release(); }
 
@@ -658,18 +652,14 @@ public sealed class QuarkCloudProvider : ICloudDriveProvider, IDisposable
 
         if (toPersist is not null)
         {
-            await _persistLock.WaitAsync(cancellationToken).ConfigureAwait(false);
             try
             {
-                if (string.Equals(_seed, seed, StringComparison.Ordinal) && Volatile.Read(ref _persistEpoch) == requestEpoch &&
-                    string.Equals(_persisted, toPersist, StringComparison.Ordinal))
-                    await _database.SetSettingAsync(CredentialKey, SecretStore.Protect(toPersist), cancellationToken).ConfigureAwait(false);
+                await _database.SetSettingAsync(CredentialKey, SecretStore.Protect(toPersist), cancellationToken).ConfigureAwait(false);
             }
             catch (Exception ex) when (!cancellationToken.IsCancellationRequested)
             {
                 Diagnostics.Log($"{Kind} 会话 Cookie 保存失败：{ex.GetType().Name}");
             }
-            finally { _persistLock.Release(); }
         }
         // Return requestCookie (bound to the signed download URL from this API call); rotated cookies in _jar apply to subsequent API calls.
         return (result, requestCookie);

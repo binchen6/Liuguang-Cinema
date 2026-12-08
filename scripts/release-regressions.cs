@@ -114,86 +114,6 @@ foreach (var inlineManifest in new[] { true, false })
         "Completed, stopped and failed media cannot advertise a controllable native timeline");
 }
 // Audit cases deliberately exercise cancellation and synchronous completion boundaries.
-using (var emptyDns = new DnsResolverService(database))
-using (var emptyPacks = new RepoPackService(new SourceHttpClient(new StaticTextFixture("{}")), emptyDns,
-    Path.Combine(args[0], "empty-packs")))
-{
-    Check(emptyPacks.InstalledPacks.Count == 0,
-        "A clean release profile contains no repository or installed adaptation pack");
-}
-Check(SourceHttpClient.IsPublicHttpAddress(new Uri("https://example.invalid/media")) &&
-      !SourceHttpClient.IsPublicHttpAddress(new Uri("https://127.0.0.1/media")) &&
-      !SourceHttpClient.IsPublicHttpAddress(new Uri("https://10.0.0.2/media")) &&
-      !SourceHttpClient.IsPublicHttpAddress(new Uri("https://[::1]/media")) &&
-      !SourceHttpClient.IsPublicHttpAddress(new Uri("https://user:pass@example.invalid/media")),
-    "Public HTTP validation rejects loopback, private networks and userinfo");
-{
-    var magnet = (MagnetPlayback)System.Runtime.CompilerServices.RuntimeHelpers.GetUninitializedObject(typeof(MagnetPlayback));
-    var request = new PlaybackRequest { Url = "magnet:test", Magnet = magnet };
-    Check(ReferenceEquals(request.Copy().Magnet, magnet), "PlaybackRequest.Copy preserves the magnet input");
-    var item = new VodItem();
-    item.SourceShares.Add(new SourceShareEntry("source", new Uri("https://example.invalid/share"), "ok"));
-    var copy = item.Copy();
-    copy.SourceShares.Clear();
-    Check(item.SourceShares.Count == 1 && !ReferenceEquals(item.SourceShares, copy.SourceShares),
-        "VodItem.Copy does not share mutable source-share lists");
-}
-{
-    var nested = "{}";
-    for (var i = 0; i < 18; i++) nested = JsonSerializer.Serialize(nested);
-    using var document = JsonDocument.Parse(JsonSerializer.Serialize(nested));
-    Check(HeaderValueParser.Parse(document.RootElement).Count == 0,
-        "Nested JSON header strings stop at the recursion safety limit");
-}
-Check(SecretStore.Unprotect(SecretStore.Protect("  password with spaces  ")) == "  password with spaces  ",
-    "DPAPI secrets preserve leading and trailing password spaces");
-{
-    var ladder = new[] { new QualityOption("1080p", 1080) { ProviderId = 1 }, new QualityOption("720p", 720) { ProviderId = 2 } };
-    Check(AdaptiveQualityLadder.FindNextLower(ladder, null, 900).Option?.Height == 720 &&
-          AdaptiveQualityLadder.FindNextLower(ladder, null, 500).Option is null,
-        "Adaptive quality never upgrades a non-standard height while stepping down");
-}
-{
-    var zipPath = Path.Combine(args[0], "unsafe-pack.zip");
-    if (File.Exists(zipPath)) File.Delete(zipPath);
-    using (var archive = ZipFile.Open(zipPath, ZipArchiveMode.Create))
-    using (var entry = archive.CreateEntry("payload.exe.").Open())
-    {
-        entry.Write([1, 2, 3], 0, 3);
-    }
-    var destination = Path.Combine(args[0], "unsafe-pack");
-    await CheckThrows<InvalidDataException>(() => Task.Run(() => RepoPackService.ExtractZipSafely(zipPath, destination)),
-        "RepoPack extraction rejects trailing-dot executable extensions");
-}
-{
-    var backup = Path.Combine(args[0], "unsafe-backup.json");
-    await File.WriteAllTextAsync(backup, "{\"schemaVersion\":1,\"settings\":{\"source.allowExternalExecutables\":\"true\",\"downloads.defaultFolder\":\"C:/unsafe\"}}");
-    var imported = await database.ImportUserDataBackupAsync(backup);
-    Check(imported.SettingsCount == 0 && await database.GetSettingAsync("source.allowExternalExecutables") is null &&
-          await database.GetSettingAsync("downloads.defaultFolder") is null,
-        "Backup import cannot enable external code or redirect cleanup folders");
-    await database.SetSettingAsync("cloud.saved.example", "cached-value");
-    Check((await database.GetSettingsByPrefixAsync("cloud.saved.")).Any(pair => pair.Key == "cloud.saved.example" && pair.Value == "cached-value"),
-        "Cleanup inspection lists non-sensitive cloud.saved metadata");
-}
-// Audit cases deliberately exercise cancellation and synchronous completion boundaries.
-{
-    var longCues = SubtitleFileCodec.ParseVttOrSrt("1\n90:12.500 --> 92:00.000\nminutes\n\n2\n25:00:00,000 --> 25:00:01,000\nhours\n\nNOTE comment\nnot a cue");
-    Check(longCues.Count == 2, "Subtitle parser retains long-minute and long-hour cues while skipping NOTE blocks");
-    Check(longCues[0].Start == TimeSpan.FromMinutes(90) + TimeSpan.FromSeconds(12.5) &&
-          longCues[1].Start == TimeSpan.FromHours(25), "Subtitle timestamps accept long WebVTT minutes and 24h+ SRT");
-    var ass = SubtitleFileCodec.ParseAss("Dialogue: 0,0:00:01.00,0:00:02.00,Default,,0,0,0,,{\\p1}m 0 0 l 1 1\nDialogue: 0,0:00:03.00,0:00:04.00,Default,,0,0,0,,{\\b1}visible");
-    Check(ass.Count == 1 && ass[0].Text == "visible", "ASS vector drawings are excluded from translatable subtitle text");
-    var utf32Path = Path.Combine(args[0], "utf32.srt");
-    var utf32Bom = new byte[] { 0xFF, 0xFE, 0, 0 }.Concat(Encoding.UTF32.GetBytes("1\n00:00:01,000 --> 00:00:02,000\nutf32")).ToArray();
-    await File.WriteAllBytesAsync(utf32Path, utf32Bom);
-    Check(SubtitleFileCodec.ReadSubtitleText(utf32Path).Contains("utf32"), "UTF-32 LE subtitle BOM is not misread as UTF-16");
-    Check(BailianSubtitleService.IsAliyunHttpsUrl("https://dashscope-result.oss-cn-beijing.aliyuncs.com/result.json") &&
-          !BailianSubtitleService.IsAliyunHttpsUrl("http://dashscope-result.oss-cn-beijing.aliyuncs.com/result.json") &&
-          !BailianSubtitleService.IsAliyunHttpsUrl("https://aliyuncs.com.evil.invalid/result.json"),
-        "Bailian upload and transcription URLs require an Aliyun HTTPS origin");
-}
-// Audit cases deliberately exercise cancellation and synchronous completion boundaries.
 {
     var pending = new ConcurrentDictionary<string, Lazy<Task<int>>>(StringComparer.Ordinal);
     var calls = 0;
@@ -2704,11 +2624,9 @@ using (var coalescingRuntime = new SpiderRuntime(database))
         "Cancelling one search waiter does not abandon another waiter's result");
     var shared = await second.WaitAsync(TimeSpan.FromSeconds(3));
     var cached = await coalescingRouter.SearchAsync(coalescingSite, "同一片名", 1);
-    Check(shared.List.Single().Name == "合并结果" && !ReferenceEquals(shared, cached) &&
+    Check(shared.List.Single().Name == "合并结果" && ReferenceEquals(shared, cached) &&
           coalescingFixture.Reads == 1 && !coalescingFixture.Cancelled,
-        "Concurrent searches share one bounded read and return isolated fresh results");
-    cached.List[0].Name = "调用方修改";
-    Check(shared.List[0].Name == "合并结果", "Cached search results cannot be mutated by downstream callers");
+        "Concurrent searches share one bounded read and reuse its fresh result");
 }
 
 var baiduDriveFixture = new BaiduDriveApiFixture();
@@ -4046,17 +3964,11 @@ await RepositoryAdaptationRegressions.RunAsync(args[0], Check);
           !playerSource218.Contains("ShouldTriggerDeadAudioRecovery", StringComparison.Ordinal),
         "PlayerService no longer resets or swaps the audio output on its own");
 
-    Check(!PlayerService.IsHardwareDecoderUnavailableLog("d3d11va", "Unsupported bitdepth 10 for HEVC Main profile") &&
+    Check(PlayerService.IsHardwareDecoderUnavailableLog("d3d11va", "Unsupported bitdepth 10 for HEVC Main profile") &&
           PlayerService.IsHardwareDecoderUnavailableLog("dxva2", "Failed to create video decoder") &&
-          PlayerService.IsHardwareDecoderUnavailableLog("d3d11va", "CreateDevice failed") &&
           !PlayerService.IsHardwareDecoderUnavailableLog("direct3d11", "Display creation failed") &&
           !PlayerService.IsHardwareDecoderUnavailableLog("main", "playback way too late (325854): flushing buffers"),
-        "Only a failed hardware decoder module asks for a software restart, never a harmless HEVC Main->Main10 profile probe or display/audio fault");
-
-    Check(PlayerService.IsVideoConverterFailureLog("chain", "Too high level of recursion (3)") &&
-          PlayerService.IsVideoConverterFailureLog("main", "Failed to create video converter") &&
-          !PlayerService.IsVideoConverterFailureLog("main", "normal playback"),
-        "PlayerService detects HDR video converter recursion failures for clean SDR fallback");
+        "Only a failed hardware decoder module asks for a software restart, never a display or audio fault");
 
     Check(new PlaybackRequest { Kind = PlaybackKind.Vod, ForceSoftwareDecoding = true }.Copy().ForceSoftwareDecoding &&
           !new PlaybackRequest { Kind = PlaybackKind.Vod }.Copy().ForceSoftwareDecoding,
@@ -4074,8 +3986,7 @@ await RepositoryAdaptationRegressions.RunAsync(args[0], Check);
         var request = new PlaybackRequest { Kind = PlaybackKind.Vod, Url = "https://media.example.invalid/low.m3u8" };
         await prewarm.PrepareAsync(request, 0, 10_000, CancellationToken.None);
         Check(prewarm.GetType().GetField("_core", BindingFlags.Instance | BindingFlags.NonPublic)?.GetValue(prewarm) is null &&
-              prewarm.GetType().GetField("_previewPlaylist", BindingFlags.Instance | BindingFlags.NonPublic)?.GetValue(prewarm) is { } preview &&
-              preview.GetType().GetProperty("Text")?.GetValue(preview) is string text && text.Contains("#EXTINF:"),
+              prewarm.GetType().GetField("_previewPlaylistText", BindingFlags.Instance | BindingFlags.NonPublic)?.GetValue(prewarm) is string text && text.Contains("#EXTINF:"),
             "Playing-state preparation caches the preview playlist without creating a native decoder");
     }
 
@@ -4751,72 +4662,6 @@ await RepositoryAdaptationRegressions.RunAsync(args[0], Check);
         var diagSnap = diagPlayer.CaptureDiagnosticsSnapshot();
         Check(diagSnap.AudioBackend == "DirectSound (mmdevice)",
             "PlayerService.CaptureDiagnosticsSnapshot reports configured audio output backend");
-
-        // Beta6 regressions: HLS discontinuity seek preview, same-site verification upgrade, spider placeholder guard,
-        // 2.39:1 letterbox-immune HDR metering, and byte-weighted ABR throughput stability.
-        var discontPlaylist = "#EXTM3U\n#EXT-X-VERSION:3\n#EXT-X-TARGETDURATION:6\n#EXTINF:5.0,\nseg0.ts\n#EXT-X-DISCONTINUITY\n#EXTINF:5.0,\nseg1.ts\n#EXT-X-ENDLIST\n";
-        var discontSeg = HlsManifest.FindPreviewSegment(discontPlaylist, new Uri("https://cdn.example/vod/index.m3u8"), 6_500);
-        Check(discontSeg == new HlsPreviewSegment("https://cdn.example/vod/seg1.ts", 5_000),
-            "HlsManifest.FindPreviewSegment resolves standalone segments across EXT-X-DISCONTINUITY playlists");
-
-        Check(NativeSiteToolkit.IsSameSiteOrUpgrade(new Uri("http://example.com/vod"), new Uri("https://www.example.com/vod")) &&
-              NativeSiteToolkit.IsSameSiteOrUpgrade(new Uri("https://www.example.com/vod"), new Uri("https://example.com/vod")) &&
-              !NativeSiteToolkit.IsSameSiteOrUpgrade(new Uri("https://example.com/vod"), new Uri("http://example.com/vod")) &&
-              !NativeSiteToolkit.IsSameSiteOrUpgrade(new Uri("https://example.com/vod"), new Uri("https://evil.invalid/vod")),
-            "NativeSiteToolkit.IsSameSiteOrUpgrade accepts http->https and apex<->www while rejecting downgrade/cross-site");
-
-        var loadingOnlyResp = new CmsResponse
-        {
-            List = [new VodItem { Id = "0", Name = "爬虫正在加载", Remarks = "请稍后刷新" }]
-        };
-        var mixedResp = new CmsResponse
-        {
-            List = [new VodItem { Id = "0", Name = "爬虫正在加载", Remarks = "请稍后刷新" }, new VodItem { Id = "1", Name = "三体", Remarks = "全30集" }]
-        };
-        Check(SpiderVodClient.IsLoadingPlaceholderOnly(loadingOnlyResp) &&
-              !SpiderVodClient.IsLoadingPlaceholderOnly(mixedResp) &&
-              TV.ViewModels.VodViewModel.NormalizeHomeResponse(loadingOnlyResp) is null &&
-              TV.ViewModels.VodViewModel.NormalizeHomeResponse(mixedResp)?.List.Count == 1,
-            "Spider loading placeholder detection catches placeholder-only responses and strips placeholder items cleanly");
-
-        // 2.39:1 letterboxed HDR scene should yield nearly identical average nits to the un-letterboxed active scene
-        var fullBright = new ushort[48 * 27];
-        var letterboxed = new ushort[48 * 27];
-        for (var r = 0; r < 27; r++)
-        {
-            for (var c = 0; c < 48; c++)
-            {
-                fullBright[r * 48 + c] = (ushort)(520 << 6);
-                letterboxed[r * 48 + c] = (ushort)((r < 4 || r >= 23 ? 64 : 520) << 6);
-            }
-        }
-        var restorerFull = new VideoColorRestorer();
-        var restorerBox = new VideoColorRestorer();
-        restorerFull.Reset(1000, false);
-        restorerBox.Reset(1000, false);
-        var pinFull = System.Runtime.InteropServices.GCHandle.Alloc(fullBright, System.Runtime.InteropServices.GCHandleType.Pinned);
-        var pinBox = System.Runtime.InteropServices.GCHandle.Alloc(letterboxed, System.Runtime.InteropServices.GCHandleType.Pinned);
-        try
-        {
-            var sFull = restorerFull.ObserveP010(pinFull.AddrOfPinnedObject(), 48 * 2, 48, 27, VideoColorKind.Hdr10, 1.0, 1000, false, 1000);
-            var sBox = restorerBox.ObserveP010(pinBox.AddrOfPinnedObject(), 48 * 2, 48, 27, VideoColorKind.Hdr10, 1.0, 1000, false, 1000);
-            Check(Math.Abs(sFull.AverageNits - sBox.AverageNits) < 1.0,
-                "VideoColorRestorer excludes top/bottom cinemascope black bars from HDR luminance metering");
-        }
-        finally
-        {
-            pinFull.Free();
-            pinBox.Free();
-        }
-
-        var weightedMeter = new NetworkThroughputMeter();
-        for (var k = 0; k < 6; k++)
-            weightedMeter.Record(1024 * 1024, TimeSpan.FromSeconds(1), 1000 + k * 1000);
-        var beforeProbe = weightedMeter.Snapshot(7000);
-        weightedMeter.Record(4096, TimeSpan.FromMilliseconds(5), 7500);
-        var afterProbe = weightedMeter.Snapshot(7500);
-        Check(afterProbe.Stability > 0.70 && Math.Abs(afterProbe.BytesPerSecond - beforeProbe.BytesPerSecond) / beforeProbe.BytesPerSecond < 0.20,
-            "NetworkThroughputMeter byte-weights EWMA and variance so tiny probes do not distort stability");
     }
 
     {

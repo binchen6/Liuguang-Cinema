@@ -32,11 +32,8 @@ public final class DesktopApplication extends Application {
     @Override public File getFilesDir() { data.mkdirs(); return data; }
     @Override public File getCacheDir() { File dir = new File(data, "cache"); dir.mkdirs(); return dir; }
     @Override public File getExternalFilesDir(String type) {
-        if (type != null && (type.isBlank() || type.equals(".") || type.contains("..") || type.indexOf('/') >= 0 ||
-                type.indexOf('\\') >= 0 || type.indexOf(':') >= 0 || type.indexOf('\0') >= 0)) {
-            throw new IllegalArgumentException("Android child paths must be simple relative names");
-        }
-        File dir = type == null ? new File(data, "external") : new File(new File(data, "external"), type);
+        String sub = (type == null || type.isBlank()) ? "external" : "external/" + type.replace("..", "").replace('\\', '/');
+        File dir = new File(data, sub);
         dir.mkdirs();
         return dir;
     }

@@ -104,7 +104,6 @@ public sealed partial class VodViewModel : ObservableObject, IDisposable
     public bool HasSiteTool => SelectedSite?.Tool is not (null or SourceTool.None);
     public bool IsPushSite => SelectedSite?.Tool == SourceTool.Push;
     public bool ShowSpecialSiteJumpPage => SelectedSite?.Tool is not (null or SourceTool.None) && Items.Count == 0 && !IsLoading;
-    public bool ShowEmptyRepositoryState => ActiveRepository is null && Items.Count == 0 && !IsLoading && !ShowSpecialSiteJumpPage;
 
     public string SpecialSiteEyebrow => SelectedSite?.Tool switch
     {
@@ -384,7 +383,6 @@ public sealed partial class VodViewModel : ObservableObject, IDisposable
         foreach (var repo in _services.Config.Repositories) Repositories.Add(repo);
         ActiveRepository = _services.Config.ActiveRepository;
         ActiveRepositoryName = ActiveRepository?.Name ?? Services.Configuration.SourceConfigService.EmptyRepositoryName;
-        OnPropertyChanged(nameof(ShowEmptyRepositoryState));
     }
 
     private static string HomeSiteSettingKey(string repoId) => $"source.homeSite.{repoId}";
@@ -406,16 +404,13 @@ public sealed partial class VodViewModel : ObservableObject, IDisposable
             token.ThrowIfCancellationRequested();
             Diagnostics.Log($"Vod config loaded: repo={repoId}, {config.Sites.Count} sites");
             _suppressSelection = true;
-            try
-            {
             Sites.Clear();
             foreach (var site in config.Sites) Sites.Add(site);
             SelectedSite = Sites.FirstOrDefault(site => site.Key == homeSite && site.IsSupported && site.Tool == SourceTool.None && !Services.Vod.Native.MyDriveVodProvider.Supports(site))
                 ?? AlternateHomeSites().FirstOrDefault()
                 ?? Sites.FirstOrDefault(site => site.IsSupported && site.Tool == SourceTool.None)
                 ?? Sites.FirstOrDefault(site => site.IsSupported) ?? Sites.FirstOrDefault();
-            }
-            finally { _suppressSelection = false; }
+            _suppressSelection = false;
             if (SelectedSite is null)
             {
                 Categories.Clear();
@@ -618,8 +613,6 @@ public sealed partial class VodViewModel : ObservableObject, IDisposable
     private void DisplayHome(SourceSite site, CmsResponse response, bool fromDouban = false)
     {
         _suppressSelection = true;
-        try
-        {
         SelectedSite = site;
         _siteFilters = response.Filters;
         var nextCategories = new List<VodCategory>(response.Categories.Count + 1);
@@ -646,8 +639,7 @@ public sealed partial class VodViewModel : ObservableObject, IDisposable
         }
         SelectedCategory = Categories.FirstOrDefault();
         UpdateCategoryFilters(SelectedCategory);
-        }
-        finally { _suppressSelection = false; }
+        _suppressSelection = false;
         ReplaceItems(response.List);
         _page = 1;
         _pageCount = Math.Max(1, response.PageCount);
@@ -668,7 +660,15 @@ public sealed partial class VodViewModel : ObservableObject, IDisposable
     internal static CmsResponse? NormalizeHomeResponse(CmsResponse? response)
     {
         if (response is null || response.List.Count == 0) return response;
-        var items = response.List.Where(item => !Services.Spider.SpiderVodClient.IsLoadingPlaceholderItem(item)).ToList();
+        var items = response.List.Where(item =>
+        {
+            var text = $"{item.Name} {item.Remarks}";
+            return !text.Contains("爬虫正在加载", StringComparison.OrdinalIgnoreCase) &&
+                !text.Contains("爬虫加载中", StringComparison.OrdinalIgnoreCase) &&
+                !text.Contains("正在加载爬虫", StringComparison.OrdinalIgnoreCase) &&
+                !(text.Contains("请稍后刷新", StringComparison.OrdinalIgnoreCase) && text.Contains("加载", StringComparison.OrdinalIgnoreCase)) &&
+                !(text.Contains("spider", StringComparison.OrdinalIgnoreCase) && text.Contains("loading", StringComparison.OrdinalIgnoreCase));
+        }).ToList();
         if (items.Count == response.List.Count) return response;
         if (items.Count == 0 && response.Categories.Count == 0) return null;
         return new CmsResponse
@@ -790,9 +790,7 @@ public sealed partial class VodViewModel : ObservableObject, IDisposable
                 response.Filters.TryGetProperty(category.Id, out _))
                 UpdateCategoryFilters(category, response.Filters);
             if (!append) _browseCards.Clear();
-            var newCards = response.List
-                .Where(item => !Services.Spider.SpiderVodClient.IsLoadingPlaceholderItem(item))
-                .Select(item => new VodCardViewModel(item, _services)).ToList();
+            var newCards = response.List.Select(item => new VodCardViewModel(item, _services)).ToList();
             _browseCards.AddRange(newCards);
             if (append && SortIndex == 0)
                 AppendBrowseCards(newCards);
@@ -1162,11 +1160,7 @@ public sealed partial class VodViewModel : ObservableObject, IDisposable
         OnPropertyChanged(nameof(SiteToolAction));
     }
 
-    partial void OnIsLoadingChanged(bool value)
-    {
-        OnPropertyChanged(nameof(ShowSpecialSiteJumpPage));
-        OnPropertyChanged(nameof(ShowEmptyRepositoryState));
-    }
+    partial void OnIsLoadingChanged(bool value) => OnPropertyChanged(nameof(ShowSpecialSiteJumpPage));
 
     partial void OnSelectedSiteChanged(SourceSite? value)
     {
@@ -1462,8 +1456,6 @@ public sealed partial class VodViewModel : ObservableObject, IDisposable
                     : previousKey;
 
                 _suppressSelection = true;
-                try
-                {
                 Sites.Clear();
                 foreach (var site in config.Sites) Sites.Add(site);
                 SelectedSite = Sites.FirstOrDefault(site => site.Key == savedSiteKey && site.IsSupported && site.Tool == SourceTool.None && !Services.Vod.Native.MyDriveVodProvider.Supports(site))
@@ -1471,8 +1463,7 @@ public sealed partial class VodViewModel : ObservableObject, IDisposable
                     ?? Sites.FirstOrDefault(site => site.IsSupported && site.Tool == SourceTool.None)
                     ?? Sites.FirstOrDefault(site => site.IsSupported)
                     ?? Sites.FirstOrDefault();
-                }
-                finally { _suppressSelection = false; }
+                _suppressSelection = false;
 
                 if (repoChanged)
                 {
@@ -1516,7 +1507,6 @@ public sealed partial class VodViewModel : ObservableObject, IDisposable
         foreach (var card in Items.Take(8)) GalleryItems.Add(card);
         OnPropertyChanged(nameof(ShowGallery));
         OnPropertyChanged(nameof(ShowSpecialSiteJumpPage));
-        OnPropertyChanged(nameof(ShowEmptyRepositoryState));
         if (Items.Count > 0)
             _services.Images.Prefetch(Items.Select(c => c.Item.BestPicture), maxCount: 20);
     }

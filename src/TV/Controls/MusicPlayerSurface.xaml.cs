@@ -24,11 +24,8 @@ public sealed partial class MusicPlayerSurface : UserControl, IDisposable
 {
     public void Dispose()
     {
-        _lyricWork?.Cancel();
-        _lyricWork = null;
-        StopCapture();
-        _solarField?.Dispose();
-        _solarField = null;
+        _capture?.Dispose();
+        _capture = null;
         var track = Interlocked.Exchange(ref _track, null);
         if (track is not null)
         {
@@ -58,7 +55,6 @@ public sealed partial class MusicPlayerSurface : UserControl, IDisposable
     private long _nextLightAt;
     private int _volumeBeforeMute = 85;
     private SolarFieldVisuals? _solarField;
-    private int _audioEpoch;
 
     private static readonly LinearGradientBrush ActiveLyricBgBrush = new()
     {
@@ -317,11 +313,7 @@ public sealed partial class MusicPlayerSurface : UserControl, IDisposable
         if (_capture is null && OperatingSystem.IsWindowsVersionAtLeast(10, 0, 20348))
         {
             _bass = _average = _beat = _smoothedBeat = 0;
-            var epoch = Interlocked.Increment(ref _audioEpoch);
-            _capture = new ProcessAudioLoopbackCapture(samples =>
-            {
-                if (Volatile.Read(ref _audioEpoch) == epoch) OnAudio(samples);
-            }, processOnly: true);
+            _capture = new ProcessAudioLoopbackCapture(OnAudio, processOnly: true);
             _capture.Start();
         }
 
@@ -655,7 +647,6 @@ public sealed partial class MusicPlayerSurface : UserControl, IDisposable
     {
         if (_capture is not { } capture) return;
         _capture = null;
-        Interlocked.Increment(ref _audioEpoch);
         _ = Task.Run(() =>
         {
             try { capture.Dispose(); }
@@ -728,7 +719,7 @@ public sealed partial class MusicPlayerSurface : UserControl, IDisposable
         }, XamlRoot, ActualTheme, maxWidth: 440);
         try
         {
-            if (await DialogKit.ShowAsync(dialog) != ContentDialogResult.Primary || token.IsCancellationRequested ||
+            if (await dialog.ShowAsync() != ContentDialogResult.Primary || token.IsCancellationRequested ||
                 string.IsNullOrWhiteSpace(title.Text)) return;
             SetMetadataStatus("正在匹配…");
             var query = current with { Title = title.Text.Trim() };

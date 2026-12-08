@@ -140,7 +140,6 @@ final class PortableDexUnpacker {
                     directory.getInt((int)localOffset) != 0x04034b50)
                 throw new IOException("Invalid portable ZIP directory entry");
             String name = new String(bytes, offset + 46, nameSize, java.nio.charset.StandardCharsets.UTF_8);
-            ArchiveSafety.validateEntryName(name);
             if (checksums.putIfAbsent(name, Integer.toUnsignedLong(directory.getInt(offset + 16))) != null)
                 throw new IOException("Duplicate portable ZIP directory entry");
             offset = (int)next;
@@ -155,8 +154,9 @@ final class PortableDexUnpacker {
             for (ZipEntry nested; (nested = stream.getNextEntry()) != null;) {
                 if (++actualCount > 512) throw new IOException("Too many portable ZIP entries");
                 String name = nested.getName();
-                ArchiveSafety.validateEntryName(name);
-                if (!names.add(name)) throw new IOException("Duplicate portable ZIP resource name");
+                if (name.isEmpty() || name.startsWith("/") || name.indexOf('\\') >= 0 || name.indexOf('\0') >= 0 ||
+                        Arrays.asList(name.split("/", -1)).contains("..") || !names.add(name))
+                    throw new IOException("Invalid or duplicate portable ZIP resource name");
                 byte[] content = stream.readNBytes(LIMIT + 1);
                 expanded += content.length;
                 if (content.length > LIMIT || expanded > 96L * 1024 * 1024) throw new IOException("Portable ZIP exceeds expansion limit");
@@ -221,6 +221,11 @@ final class PortableDexUnpacker {
     }
 
     private static byte[] read(ZipFile archive, ZipEntry entry, int limit) throws IOException {
-        return ArchiveSafety.readEntry(archive, entry, limit);
+        if (entry.getSize() < 0 || entry.getSize() > limit) throw new IOException("Packed DEX resource exceeds limit");
+        try (InputStream input = archive.getInputStream(entry)) {
+            byte[] bytes = input.readNBytes(limit + 1);
+            if (bytes.length > limit) throw new IOException("Packed DEX resource exceeds limit");
+            return bytes;
+        }
     }
 }

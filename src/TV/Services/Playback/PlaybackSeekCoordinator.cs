@@ -69,7 +69,6 @@ internal sealed class PlaybackSeekCoordinator
     {
         _manualPaused = paused;
         _pauseOverrideActive = false;
-        if (!paused) _lastProgressAtMs = NowMs();
     }
 
     public void BeginDrag() => _isDragging = true;

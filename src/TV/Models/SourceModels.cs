@@ -222,19 +222,16 @@ public sealed class ParseSource
 
 public static class HeaderValueParser
 {
-    public static IReadOnlyDictionary<string, string> Parse(JsonElement element) => Parse(element, 0);
-
-    private static IReadOnlyDictionary<string, string> Parse(JsonElement element, int depth)
+    public static IReadOnlyDictionary<string, string> Parse(JsonElement element)
     {
-        if (depth > 16) return new Dictionary<string, string>();
         try
         {
             if (element.ValueKind == JsonValueKind.String)
             {
                 var text = element.GetString();
-                if (string.IsNullOrWhiteSpace(text) || text.Length > 1024 * 1024) return new Dictionary<string, string>();
+                if (string.IsNullOrWhiteSpace(text)) return new Dictionary<string, string>();
                 using var document = JsonDocument.Parse(text);
-                return Parse(document.RootElement, depth + 1);
+                return Parse(document.RootElement);
             }
 
             if (element.ValueKind != JsonValueKind.Object) return new Dictionary<string, string>();

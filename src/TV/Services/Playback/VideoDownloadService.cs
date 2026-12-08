@@ -9,8 +9,6 @@ namespace TV.Services.Playback;
 public sealed partial class VideoDownloadService : IDisposable
 {
     private readonly HttpClient _client;
-    private readonly System.Collections.Concurrent.ConcurrentDictionary<Uri, SemaphoreSlim> _resourceLocks = new();
-    private long _fileSequence;
 
     public VideoDownloadService(DnsResolverService dns) => _client = new HttpClient(new SocketsHttpHandler
     {
@@ -209,46 +207,46 @@ public sealed partial class VideoDownloadService : IDisposable
         IReadOnlyDictionary<string, string> headers, IProgress<double> progress, int depth, CancellationToken token)
     {
         var uri = new Uri(baseUri, value);
-        var resourceLock = _resourceLocks.GetOrAdd(uri, _ => new SemaphoreSlim(1, 1));
-        await resourceLock.WaitAsync(token).ConfigureAwait(false);
-        try
+        lock (files)
         {
-            lock (files)
-            {
-                if (files.TryGetValue(uri, out var cached)) return cached;
-                if (files.Count >= 20_000) throw new InvalidDataException("播放列表包含过多文件。");
-            }
-            using var response = await OpenAsync(uri, headers, token, origin).ConfigureAwait(false);
-            var effective = response.RequestMessage!.RequestUri!;
-            var playlist = defaultExtension == ".m3u8" || HlsManifest.IsPlaylist(effective.AbsoluteUri, response.Content.Headers.ContentType?.MediaType);
-            var extension = playlist ? ".m3u8" : Path.GetExtension(effective.AbsolutePath);
-            if (extension.Length is 0 or > 8 || extension.Any(c => !char.IsAsciiLetterOrDigit(c) && c != '.')) extension = defaultExtension;
-            var filename = $"{Interlocked.Increment(ref _fileSequence) - 1:D6}{extension}";
-            var path = Path.Combine(assets, filename);
-            if (playlist)
-            {
-                var lines = await ReadPlaylistAsync(response, token).ConfigureAwait(false);
-                var updated = await MaterializeAsync(lines, effective, origin, assets, files, headers, progress, depth + 1, false, token).ConfigureAwait(false);
-                await File.WriteAllLinesAsync(path, updated, new UTF8Encoding(false), token).ConfigureAwait(false);
-            }
-            else
-            {
-                var partPath = path + "." + Guid.NewGuid().ToString("N")[..8] + ".tmp";
-                try
-                {
-                    await CopyAsync(response, partPath, null, token).ConfigureAwait(false);
-                    File.Move(partPath, path, overwrite: true);
-                }
-                catch
-                {
-                    try { if (File.Exists(partPath)) File.Delete(partPath); } catch { }
-                    throw;
-                }
-            }
-            lock (files) files[uri] = filename;
-            return filename;
+            if (files.TryGetValue(uri, out var cached)) return cached;
+            if (files.Count >= 20_000) throw new InvalidDataException("播放列表包含过多文件。");
         }
-        finally { resourceLock.Release(); }
+        using var response = await OpenAsync(uri, headers, token, origin).ConfigureAwait(false);
+        var effective = response.RequestMessage!.RequestUri!;
+        var playlist = defaultExtension == ".m3u8" || HlsManifest.IsPlaylist(effective.AbsoluteUri, response.Content.Headers.ContentType?.MediaType);
+        var extension = playlist ? ".m3u8" : Path.GetExtension(effective.AbsolutePath);
+        if (extension.Length is 0 or > 8 || extension.Any(c => !char.IsAsciiLetterOrDigit(c) && c != '.')) extension = defaultExtension;
+        string filename;
+        lock (files)
+        {
+            if (files.TryGetValue(uri, out var raced)) return raced;
+            filename = $"{files.Count:D6}{extension}";
+            files.Add(uri, filename);
+        }
+        var path = Path.Combine(assets, filename);
+        if (playlist)
+        {
+            var lines = await ReadPlaylistAsync(response, token).ConfigureAwait(false);
+            var updated = await MaterializeAsync(lines, effective, origin, assets, files, headers, progress, depth + 1, false, token).ConfigureAwait(false);
+            await File.WriteAllLinesAsync(path, updated, new UTF8Encoding(false), token).ConfigureAwait(false);
+        }
+        else
+        {
+            var partPath = path + "." + Guid.NewGuid().ToString("N")[..8] + ".tmp";
+            try
+            {
+                await CopyAsync(response, partPath, null, token).ConfigureAwait(false);
+                File.Move(partPath, path, overwrite: true);
+            }
+            catch
+            {
+                try { if (File.Exists(partPath)) File.Delete(partPath); } catch { }
+                lock (files) { files.Remove(uri); }
+                throw;
+            }
+        }
+        return filename;
     }
 
     private static List<string> FindReferencedHlsAssetDirectories(string m3u8Path)
@@ -365,7 +363,7 @@ public sealed partial class VideoDownloadService : IDisposable
         if (output.Length == 0 || expected is > 0 && output.Length != expected.Value) throw new EndOfStreamException("媒体文件下载不完整。");
     }
 
-    [GeneratedRegex("(?:^|,|:)\\s*URI=\"([^\"]+)\"")]
+    [GeneratedRegex("URI=\"([^\"]+)\"")]
     private static partial Regex UriAttribute();
 
     public void Dispose() => _client.Dispose();

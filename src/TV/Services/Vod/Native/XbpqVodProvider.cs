@@ -33,14 +33,6 @@ public sealed partial class XbpqVodProvider(SourceHttpClient http, CloudDriveSer
         string CategoriesRaw,
         string SearchUrl,
         string SearchPattern,
-        string SecondCutRule,
-        string SearchSecondCutRule,
-        string SearchArrayRule,
-        string SearchTitleRule,
-        string SearchPictureRule,
-        string SearchSubtitleRule,
-        string SearchLinkRule,
-        string SearchLinkSuffix,
         string ArrayRule,
         string TitleRule,
         string PictureRule,
@@ -87,7 +79,7 @@ public sealed partial class XbpqVodProvider(SourceHttpClient http, CloudDriveSer
         if (string.IsNullOrWhiteSpace(targetUrl))
             throw new InvalidDataException("XBPQ 规则缺少主页或分类地址。");
 
-        var (html, finalUri) = await FetchHtmlAsync(targetUrl, rule, site, cancellationToken).ConfigureAwait(false);
+        var (html, finalUri) = await FetchHtmlAsync(targetUrl, rule, cancellationToken).ConfigureAwait(false);
         if (categories.Count == 0)
             categories = ExtractFallbackCategories(html);
 
@@ -97,7 +89,7 @@ public sealed partial class XbpqVodProvider(SourceHttpClient http, CloudDriveSer
             var firstCatUrl = BuildCategoryUrl(rule.CategoryUrl, categories[0].Id, 1);
             if (!string.Equals(firstCatUrl, targetUrl, StringComparison.OrdinalIgnoreCase))
             {
-                var (catHtml, catUri) = await FetchHtmlAsync(firstCatUrl, rule, site, cancellationToken).ConfigureAwait(false);
+                var (catHtml, catUri) = await FetchHtmlAsync(firstCatUrl, rule, cancellationToken).ConfigureAwait(false);
                 items = ExtractCards(catHtml, catUri, rule, site);
             }
         }
@@ -122,7 +114,7 @@ public sealed partial class XbpqVodProvider(SourceHttpClient http, CloudDriveSer
             throw new InvalidDataException("XBPQ 规则未配置分类地址。");
 
         var url = BuildCategoryUrl(template, categoryId, page);
-        var (html, finalUri) = await FetchHtmlAsync(url, rule, site, cancellationToken).ConfigureAwait(false);
+        var (html, finalUri) = await FetchHtmlAsync(url, rule, cancellationToken).ConfigureAwait(false);
         var items = ExtractCards(html, finalUri, rule, site);
         return new CmsResponse
         {
@@ -141,14 +133,12 @@ public sealed partial class XbpqVodProvider(SourceHttpClient http, CloudDriveSer
         page = Math.Max(1, page);
 
         var origin = ResolveOrigin(rule);
-        var (searchUrl, postFields) = BuildSearchRequest(rule, origin, keyword, page);
+        var searchUrl = BuildSearchUrl(rule, origin, keyword, page);
         if (string.IsNullOrWhiteSpace(searchUrl))
             return new CmsResponse { Page = page, PageCount = 1 };
 
-        var (html, finalUri) = postFields is not null
-            ? await PostHtmlAsync(searchUrl, postFields, rule, site, cancellationToken).ConfigureAwait(false)
-            : await FetchHtmlAsync(searchUrl, rule, site, cancellationToken).ConfigureAwait(false);
-        var items = ExtractCards(html, finalUri, rule, site, isSearch: true);
+        var (html, finalUri) = await FetchHtmlAsync(searchUrl, rule, cancellationToken).ConfigureAwait(false);
+        var items = ExtractCards(html, finalUri, rule, site);
         return new CmsResponse
         {
             List = items,
@@ -166,16 +156,15 @@ public sealed partial class XbpqVodProvider(SourceHttpClient http, CloudDriveSer
         if (string.IsNullOrWhiteSpace(detailUrl))
             throw new InvalidDataException("无效的 XBPQ 详情地址。");
 
-        var (html, finalUri) = await FetchHtmlAsync(detailUrl, rule, site, cancellationToken).ConfigureAwait(false);
+        var (html, finalUri) = await FetchHtmlAsync(detailUrl, rule, cancellationToken).ConfigureAwait(false);
         using var doc = await SharedParser.ParseDocumentAsync(html, cancellationToken).ConfigureAwait(false);
 
         var title = NativeSiteToolkit.FirstNonEmpty(
             ExtractFirst(html, rule.TitleRule),
             doc.QuerySelector("h1.title, .stui-content__detail h1, .module-info-heading h1, h1")?.TextContent,
             doc.Title);
-        var pic = NativeSiteToolkit.FirstNonEmpty(
-            NativeSiteToolkit.ResolveUrl(finalUri, ExtractFirst(html, rule.PictureRule)),
-            NativeSiteToolkit.ExtractImageUrl(doc.QuerySelector(".stui-content__thumb img, .module-item-pic img, .lazyload"), finalUri));
+        var pic = NativeSiteToolkit.ResolveUrl(finalUri, ExtractFirst(html, rule.PictureRule)) ??
+                  NativeSiteToolkit.ExtractImageUrl(doc.QuerySelector(".stui-content__thumb img, .module-item-pic img, .lazyload"), finalUri);
         var desc = NativeSiteToolkit.CollapseSpaces(NativeSiteToolkit.FirstNonEmpty(
             PlaybackParsing.StripHtml(ExtractFirst(html, rule.DescriptionRule)),
             doc.QuerySelector(".detail-content, .stui-content__desc, .module-info-introduction-content, .vod_content")?.TextContent));
@@ -209,7 +198,7 @@ public sealed partial class XbpqVodProvider(SourceHttpClient http, CloudDriveSer
         if (PlayUrlResolver.IsDirectMediaUrl(playUrl))
             return new SpiderPlayResult(playUrl, headers, 0, 0) { ReplaceHeaders = true };
 
-        var (html, finalUri) = await FetchHtmlAsync(playUrl, rule, site, token).ConfigureAwait(false);
+        var (html, finalUri) = await FetchHtmlAsync(playUrl, rule, token).ConfigureAwait(false);
 
         if (!string.IsNullOrWhiteSpace(rule.RedirectPlayRule))
         {
@@ -224,7 +213,7 @@ public sealed partial class XbpqVodProvider(SourceHttpClient http, CloudDriveSer
 
         if (NativeSiteToolkit.TryParsePlayerAaaa(html, out var playerInfo) && !string.IsNullOrWhiteSpace(playerInfo.DecodedUrl))
         {
-            var resolved = NativeSiteToolkit.FirstNonEmpty(NativeSiteToolkit.ResolveUrl(finalUri, playerInfo.DecodedUrl), playerInfo.DecodedUrl);
+            var resolved = NativeSiteToolkit.ResolveUrl(finalUri, playerInfo.DecodedUrl) ?? playerInfo.DecodedUrl;
             headers["Referer"] = finalUri.AbsoluteUri;
             if (PlayUrlResolver.IsDirectMediaUrl(resolved))
                 return new SpiderPlayResult(resolved, headers, 0, 0) { ReplaceHeaders = true };
@@ -260,21 +249,18 @@ public sealed partial class XbpqVodProvider(SourceHttpClient http, CloudDriveSer
                 {
                     jsonText = raw;
                 }
-                else if (Uri.TryCreate(raw, UriKind.Absolute, out var uri) && uri.IsFile)
+                else if (Uri.TryCreate(raw, UriKind.Absolute, out var uri) && uri.IsFile && File.Exists(uri.LocalPath))
                 {
-                    var bytes = await Configuration.LocalRepositoryStorage.ReadAsync(uri, 1024 * 1024, token).ConfigureAwait(false);
-                    jsonText = SourceHttpClient.DecodeText(bytes);
+                    jsonText = await File.ReadAllTextAsync(uri.LocalPath, token).ConfigureAwait(false);
                 }
                 else if (Uri.TryCreate(raw, UriKind.Absolute, out var httpUri) && httpUri.Scheme is "http" or "https")
                 {
-                    if (!SourceHttpClient.IsPublicHttpAddress(httpUri)) throw new InvalidDataException("XBPQ 规则地址未通过公网安全校验。");
-                    var payload = await http.GetTrustedBytesAsync(httpUri, null, 1024 * 1024,
-                        destination => SourceHttpClient.IsPublicHttpAddress(destination), token).ConfigureAwait(false);
+                    var payload = await http.GetBytesAsync(httpUri.AbsoluteUri, null, maxBytes: 1024 * 1024, cancellationToken: token).ConfigureAwait(false);
                     jsonText = SourceHttpClient.DecodeText(payload.Content);
                 }
-                else if (raw.Contains("://", StringComparison.Ordinal) || Path.IsPathRooted(raw) || raw.StartsWith(@"\\", StringComparison.Ordinal))
+                else if (File.Exists(raw))
                 {
-                    throw new InvalidDataException("XBPQ 规则仅允许已导入仓库内的文件。");
+                    jsonText = await File.ReadAllTextAsync(raw, token).ConfigureAwait(false);
                 }
                 else
                 {
@@ -299,14 +285,6 @@ public sealed partial class XbpqVodProvider(SourceHttpClient http, CloudDriveSer
                 CategoriesRaw: ReadStr(root, "分类"),
                 SearchUrl: ReadStr(root, "搜索url"),
                 SearchPattern: ReadStr(root, "搜索模式"),
-                SecondCutRule: ReadStr(root, "二次截取"),
-                SearchSecondCutRule: ReadStr(root, "搜索二次截取"),
-                SearchArrayRule: ReadStr(root, "搜索数组"),
-                SearchTitleRule: ReadStr(root, "搜索标题"),
-                SearchPictureRule: ReadStr(root, "搜索图片"),
-                SearchSubtitleRule: ReadStr(root, "搜索副标题"),
-                SearchLinkRule: ReadStr(root, "搜索链接"),
-                SearchLinkSuffix: ReadStr(root, "搜索后缀"),
                 ArrayRule: ReadStr(root, "数组"),
                 TitleRule: ReadStr(root, "标题"),
                 PictureRule: ReadStr(root, "图片"),
@@ -334,90 +312,47 @@ public sealed partial class XbpqVodProvider(SourceHttpClient http, CloudDriveSer
         }
     }
 
-    private async Task<(string Html, Uri FinalUri)> FetchHtmlAsync(string url, XbpqRule rule, SourceSite site, CancellationToken token)
+    private async Task<(string Html, Uri FinalUri)> FetchHtmlAsync(string url, XbpqRule rule, CancellationToken token)
     {
         var headers = new Dictionary<string, string>(rule.Headers, StringComparer.OrdinalIgnoreCase);
         if (!headers.ContainsKey("User-Agent")) headers["User-Agent"] = NativeSiteToolkit.BrowserUserAgent;
         if (!headers.ContainsKey("Accept")) headers["Accept"] = "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8";
-        var exchange = await http.GetExchangeAsync(url, headers, maxBytes: 4 * 1024 * 1024, cancellationToken: token).ConfigureAwait(false);
-        return DecodeAndValidateExchange(exchange, rule, site);
-    }
-
-    private async Task<(string Html, Uri FinalUri)> PostHtmlAsync(
-        string url,
-        IEnumerable<KeyValuePair<string, string>> fields,
-        XbpqRule rule,
-        SourceSite site,
-        CancellationToken token)
-    {
-        var headers = new Dictionary<string, string>(rule.Headers, StringComparer.OrdinalIgnoreCase);
-        if (!headers.ContainsKey("User-Agent")) headers["User-Agent"] = NativeSiteToolkit.BrowserUserAgent;
-        if (!headers.ContainsKey("Accept")) headers["Accept"] = "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8";
-        var exchange = await http.PostFormAsync(url, fields, headers, maxBytes: 4 * 1024 * 1024, followRedirects: true, cancellationToken: token).ConfigureAwait(false);
-        return DecodeAndValidateExchange(exchange, rule, site);
-    }
-
-    private static (string Html, Uri FinalUri) DecodeAndValidateExchange(HttpExchangeResult exchange, XbpqRule rule, SourceSite site)
-    {
+        var payload = await http.GetBytesAsync(url, headers, maxBytes: 4 * 1024 * 1024, cancellationToken: token).ConfigureAwait(false);
         string text;
         if (rule.EncodingName.Contains("gb", StringComparison.OrdinalIgnoreCase))
         {
             Encoding.RegisterProvider(CodePagesEncodingProvider.Instance);
-            text = Encoding.GetEncoding("GB18030").GetString(exchange.Payload.Content);
+            text = Encoding.GetEncoding("GB18030").GetString(payload.Content);
         }
         else
         {
-            text = SourceHttpClient.DecodeText(exchange.Payload.Content);
+            text = SourceHttpClient.DecodeText(payload.Content);
         }
-
-        if (NativeSiteToolkit.IsBrowserChallenge(exchange, text))
-            throw new SiteVerificationRequiredException(
-                site.Key,
-                site.Name,
-                exchange.Payload.FinalUri,
-                SiteVerificationKind.BrowserChallenge,
-                "站点启用了安全验证，请先完成浏览器验证。");
-        if ((int)exchange.StatusCode is < 200 or >= 300)
-            throw new HttpRequestException($"站点返回 HTTP {(int)exchange.StatusCode}。", null, exchange.StatusCode);
-        return (text, exchange.Payload.FinalUri);
+        return (text, payload.FinalUri);
     }
 
-    private static List<VodItem> ExtractCards(string html, Uri baseUri, XbpqRule rule, SourceSite site, bool isSearch = false)
+    private static List<VodItem> ExtractCards(string html, Uri baseUri, XbpqRule rule, SourceSite site)
     {
         var items = new List<VodItem>();
         var seen = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
 
-        var secondCut = isSearch
-            ? NativeSiteToolkit.FirstNonEmpty(rule.SearchSecondCutRule, rule.SecondCutRule)
-            : rule.SecondCutRule;
-        var scopeHtml = !string.IsNullOrWhiteSpace(secondCut)
-            ? NativeSiteToolkit.FirstNonEmpty(ExtractFirst(html, secondCut), html)
-            : html;
-
-        var arrayRule = isSearch ? NativeSiteToolkit.FirstNonEmpty(rule.SearchArrayRule, rule.ArrayRule) : rule.ArrayRule;
-        var titleRule = isSearch ? NativeSiteToolkit.FirstNonEmpty(rule.SearchTitleRule, rule.TitleRule) : rule.TitleRule;
-        var pictureRule = isSearch ? NativeSiteToolkit.FirstNonEmpty(rule.SearchPictureRule, rule.PictureRule) : rule.PictureRule;
-        var subtitleRule = isSearch ? NativeSiteToolkit.FirstNonEmpty(rule.SearchSubtitleRule, rule.SubtitleRule) : rule.SubtitleRule;
-        var linkRule = isSearch ? NativeSiteToolkit.FirstNonEmpty(rule.SearchLinkRule, rule.LinkRule) : rule.LinkRule;
-        var linkSuffix = isSearch ? NativeSiteToolkit.FirstNonEmpty(rule.SearchLinkSuffix, rule.LinkSuffix) : rule.LinkSuffix;
-
-        if (!string.IsNullOrWhiteSpace(arrayRule))
+        if (!string.IsNullOrWhiteSpace(rule.ArrayRule))
         {
-            foreach (var block in ExtractAll(scopeHtml, arrayRule))
+            foreach (var block in ExtractAll(html, rule.ArrayRule))
             {
-                var rawLink = ExtractFirst(block, linkRule);
+                var rawLink = ExtractFirst(block, rule.LinkRule);
                 if (string.IsNullOrWhiteSpace(rawLink))
                     rawLink = HrefRegex().Match(block).Groups[1].Value;
-                var link = ResolveUrl(rawLink, baseUri, rule.LinkPrefix, linkSuffix);
+                var link = ResolveUrl(rawLink, baseUri, rule.LinkPrefix, rule.LinkSuffix);
                 if (string.IsNullOrWhiteSpace(link) || !seen.Add(link)) continue;
 
-                var title = CleanText(ExtractFirst(block, titleRule));
+                var title = CleanText(ExtractFirst(block, rule.TitleRule));
                 if (string.IsNullOrWhiteSpace(title))
                     title = CleanText(TitleAttrRegex().Match(block).Groups[1].Value);
                 if (string.IsNullOrWhiteSpace(title)) continue;
 
-                var pic = NativeSiteToolkit.ResolveUrl(baseUri, ExtractFirst(block, pictureRule));
-                var sub = CleanText(ExtractFirst(block, subtitleRule));
+                var pic = NativeSiteToolkit.ResolveUrl(baseUri, ExtractFirst(block, rule.PictureRule)) ?? string.Empty;
+                var sub = CleanText(ExtractFirst(block, rule.SubtitleRule));
                 items.Add(new VodItem
                 {
                     Id = link,
@@ -585,47 +520,19 @@ public sealed partial class XbpqVodProvider(SourceHttpClient http, CloudDriveSer
         return PlaceholderRegex().Replace(url, string.Empty);
     }
 
-    private static (string Url, List<KeyValuePair<string, string>>? PostFields) BuildSearchRequest(XbpqRule rule, Uri? origin, string keyword, int page)
+    private static string BuildSearchUrl(XbpqRule rule, Uri? origin, string keyword, int page)
     {
         var encoded = Uri.EscapeDataString(keyword);
-        var pg = page.ToString(CultureInfo.InvariantCulture);
         if (!string.IsNullOrWhiteSpace(rule.SearchUrl))
         {
-            var segments = rule.SearchUrl.Split(';', StringSplitOptions.TrimEntries);
-            var isPost = segments.Length >= 2 && segments[1].Equals("post", StringComparison.OrdinalIgnoreCase);
-            var rawUrl = segments[0]
-                .Replace("{wd}", isPost ? keyword : encoded, StringComparison.OrdinalIgnoreCase)
-                .Replace("{pg}", pg, StringComparison.OrdinalIgnoreCase)
-                .Replace("**", isPost ? keyword : encoded, StringComparison.Ordinal);
-            if (isPost)
-            {
-                var bodyTemplate = segments.Length >= 3 ? segments[2] : string.Empty;
-                var fields = new List<KeyValuePair<string, string>>();
-                var actionRaw = rawUrl;
-                if (string.IsNullOrWhiteSpace(bodyTemplate) && rawUrl.Contains('?'))
-                {
-                    var qIdx = rawUrl.IndexOf('?');
-                    actionRaw = rawUrl[..qIdx];
-                    bodyTemplate = rawUrl[(qIdx + 1)..];
-                }
-                bodyTemplate = bodyTemplate
-                    .Replace("{wd}", keyword, StringComparison.OrdinalIgnoreCase)
-                    .Replace("{pg}", pg, StringComparison.OrdinalIgnoreCase)
-                    .Replace("**", keyword, StringComparison.Ordinal);
-                foreach (var pair in bodyTemplate.Split('&', StringSplitOptions.RemoveEmptyEntries))
-                {
-                    var eq = pair.IndexOf('=');
-                    if (eq > 0)
-                        fields.Add(KeyValuePair.Create(Uri.UnescapeDataString(pair[..eq]), Uri.UnescapeDataString(pair[(eq + 1)..])));
-                }
-                if (fields.Count == 0)
-                    fields.Add(KeyValuePair.Create("wd", keyword));
-                return (ResolveUrl(actionRaw, origin, string.Empty, string.Empty), fields);
-            }
-            return (ResolveUrl(rawUrl, origin, string.Empty, string.Empty), null);
+            var url = rule.SearchUrl.Split(';', 2)[0].Trim()
+                .Replace("{wd}", encoded, StringComparison.OrdinalIgnoreCase)
+                .Replace("{pg}", page.ToString(CultureInfo.InvariantCulture), StringComparison.OrdinalIgnoreCase)
+                .Replace("**", encoded, StringComparison.Ordinal);
+            return ResolveUrl(url, origin, string.Empty, string.Empty);
         }
-        if (origin is null) return (string.Empty, null);
-        return (new Uri(origin, $"/index.php/vod/search/page/{page}/wd/{encoded}.html").AbsoluteUri, null);
+        if (origin is null) return string.Empty;
+        return new Uri(origin, $"/index.php/vod/search/page/{page}/wd/{encoded}.html").AbsoluteUri;
     }
 
     private static string ResolveUrl(string raw, Uri? baseUri, string prefix, string suffix)

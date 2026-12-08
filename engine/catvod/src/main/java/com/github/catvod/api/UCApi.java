@@ -26,7 +26,6 @@ import org.apache.commons.lang3.StringUtils;
 import java.io.File;
 import java.lang.reflect.Type;
 import java.util.*;
-import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.Executors;
 import java.util.concurrent.ScheduledExecutorService;
 import java.util.concurrent.TimeUnit;
@@ -34,21 +33,20 @@ import java.util.regex.Matcher;
 import java.util.regex.Pattern;
 
 public class UCApi {
-    private final String apiUrl = "https://pc-api.uc.cn/1/clouddrive/";
-    private volatile String cookie = "";
-    private volatile String ckey = "";
-    private final Map<String, Map<String, Object>> shareTokenCache = new ConcurrentHashMap<>();
-    private final String pr = "pr=ucpro&fr=pc";
-    private final List<String> subtitleExts = Arrays.asList(".srt", ".ass", ".scc", ".stl", ".ttml");
-    private final Map<String, String> saveFileIdCaches = new ConcurrentHashMap<>();
-    private final Object[] saveLocks = new Object[32];
-    private volatile String saveDirId;
-    private final String saveDirName = "TV";
-    private volatile boolean isVip;
+    private String apiUrl = "https://pc-api.uc.cn/1/clouddrive/";
+    private String cookie = "";
+    private String ckey = "";
+    private Map<String, Map<String, Object>> shareTokenCache = new HashMap<>();
+    private String pr = "pr=ucpro&fr=pc";
+    private List<String> subtitleExts = Arrays.asList(".srt", ".ass", ".scc", ".stl", ".ttml");
+    private Map<String, String> saveFileIdCaches = new HashMap<>();
+    private String saveDirId = null;
+    private String saveDirName = "TV";
+    private boolean isVip = false;
     private final Cache cache;
-    private volatile ScheduledExecutorService service;
+    private ScheduledExecutorService service;
     private AlertDialog dialog;
-    private volatile String serviceTicket;
+    private String serviceTicket;
 
     private static class Loader {
         static volatile UCApi INSTANCE = new UCApi();
@@ -80,7 +78,7 @@ public class UCApi {
         return headers;
     }
 
-    public synchronized void initQuark(String cookie) throws Exception {
+    public void initQuark(String cookie) throws Exception {
         this.ckey = Util.MD5(cookie);
         this.cookie = cookie;
         this.isVip = getVip();
@@ -88,7 +86,7 @@ public class UCApi {
 
     private UCApi() {
         Init.checkPermission();
-        for (int i = 0; i < saveLocks.length; i++) saveLocks[i] = new Object();
+
         cache = Cache.objectFrom(Path.read(getCache()));
     }
 
@@ -181,7 +179,7 @@ public class UCApi {
         return okResult.getBody();
     }
 
-    private synchronized boolean refreshAccessToken() {
+    private boolean refreshAccessToken() {
         try {
             SpiderDebug.log("refreshCookie...");
             if (cookie.isEmpty()) {
@@ -192,13 +190,15 @@ public class UCApi {
             OkResult result = OkHttp.get("https://drive.uc.cn/account/info?st=" + token + "&lw=scan", new HashMap<>(), getWebHeaders());
             AccountInfo json = Json.parseSafe(result.getBody(), AccountInfo.class);
             if (json.isSuccess()) {
-                List<String> cookies = headerValues(result.getResp(), "set-cookie");
+                List<String> cookies = result.getResp().get("set-Cookie");
                 List<String> cookieList = new ArrayList<>();
-                for (String cookie : cookies) cookieList.add(cookie.split(";", 2)[0]);
-                if (!cookieList.isEmpty()) this.cookie = mergeCookies(this.cookie, TextUtils.join(";", cookieList));
+                for (String cookie : cookies) {
+                    cookieList.add(cookie.split(";")[0]);
+                }
+                this.cookie += TextUtils.join(";", cookieList);
 
                 cache.setUser(User.objectFrom(this.cookie));
-                if (cache.getUser().getCookie().isEmpty()) throw new Exception("UC cookie refresh returned no usable credential");
+                if (cache.getUser().getCookie().isEmpty()) throw new Exception(this.cookie);
                 initQuark(this.cookie);
                 return true;
             }
@@ -210,28 +210,6 @@ public class UCApi {
             stopService();
             return false;
         }
-    }
-
-    private static List<String> headerValues(Map<String, List<String>> headers, String name) {
-        if (headers == null) return List.of();
-        List<String> result = new ArrayList<>();
-        for (Map.Entry<String, List<String>> entry : headers.entrySet()) {
-            if (entry.getKey() != null && entry.getKey().equalsIgnoreCase(name) && entry.getValue() != null) result.addAll(entry.getValue());
-        }
-        return result;
-    }
-
-    private static String mergeCookies(String current, String refreshed) {
-        Map<String, String> values = new LinkedHashMap<>();
-        for (String group : new String[]{current == null ? "" : current, refreshed == null ? "" : refreshed}) {
-            for (String part : group.split(";")) {
-                int equals = part.indexOf('=');
-                if (equals > 0) values.put(part.substring(0, equals).trim(), part.substring(equals + 1).trim());
-            }
-        }
-        List<String> pairs = new ArrayList<>();
-        for (Map.Entry<String, String> entry : values.entrySet()) pairs.add(entry.getKey() + "=" + entry.getValue());
-        return TextUtils.join(";", pairs);
     }
 
     /**
@@ -246,9 +224,11 @@ public class UCApi {
         params.put("request_id", UUID.randomUUID().toString());
         OkResult res = OkHttp.get("https://uop.quark.cn/cas/ajax/getTokenForQrcodeLogin", params, new HashMap<>());
         if (this.cookie.isEmpty()) {
-            List<String> cookies = headerValues(res.getResp(), "set-cookie");
+            List<String> cookies = res.getResp().get("set-Cookie");
             List<String> cookieList = new ArrayList<>();
-            for (String cookie : cookies) cookieList.add(cookie.split(";", 2)[0]);
+            for (String cookie : cookies) {
+                cookieList.add(cookie.split(";")[0]);
+            }
             this.cookie = TextUtils.join(";", cookieList);
         }
         WebApiResponse json = Json.parseSafe(res.getBody(), WebApiResponse.class);
@@ -285,8 +265,7 @@ public class UCApi {
 
     private boolean getVip() throws Exception {
         Map<String, Object> listData = Json.parseSafe(api("member?pr=ucpro&fr=pc&uc_param_str=&fetch_subscribe=true&_ch=home&fetch_identity=true", null, null, 0, "GET"), Map.class);
-        Object data = listData.get("data");
-        return data instanceof Map<?, ?> map && "EXP_SVIP".equals(map.get("member_type"));
+        return "EXP_SVIP".equals(((Map<String, String>) listData.get("data")).get("member_type"));
     }
 
     public List<String> getPlayFormatList() {
@@ -305,12 +284,14 @@ public class UCApi {
         }
     }
 
-    private synchronized void getShareToken(ShareData shareData) throws Exception {
-        if (this.shareTokenCache.containsKey(shareData.getShareId())) return;
-        Map<String, Object> shareToken = Json.parseSafe(api("share/sharepage/token?" + this.pr, Collections.emptyMap(), Map.of("pwd_id", shareData.getShareId(), "passcode", shareData.getSharePwd() == null ? "" : shareData.getSharePwd()), 0, "POST"), Map.class);
-        Object data = shareToken.get("data");
-        if (data instanceof Map<?, ?> map && map.get("stoken") instanceof String token && !token.isEmpty()) {
-            this.shareTokenCache.put(shareData.getShareId(), new ConcurrentHashMap<>((Map<String, Object>) data));
+    private void getShareToken(ShareData shareData) throws Exception {
+        if (!this.shareTokenCache.containsKey(shareData.getShareId())) {
+            this.shareTokenCache.remove(shareData.getShareId());
+            Map<String, Object> shareToken = Json.parseSafe(api("share/sharepage/token?" + this.pr, Collections.emptyMap(), Map.of("pwd_id", shareData.getShareId(), "passcode", shareData.getSharePwd() == null ? "" : shareData.getSharePwd()), 0, "POST"), Map.class);
+            SpiderDebug.log("UC share token response: " + shareToken);
+            if (shareToken.containsKey("data") && ((Map<String, Object>) shareToken.get("data")).containsKey("stoken")) {
+                this.shareTokenCache.put(shareData.getShareId(), (Map<String, Object>) shareToken.get("data"));
+            }
         }
     }
 
@@ -355,7 +336,7 @@ public class UCApi {
             result.put("target", targetItems.get(i));
             result.put("lcs", currentLCS);
             results.add(result);
-            if (currentLCS.length > ((Util.LCSResult) results.get(bestMatchIndex).get("lcs")).length) {
+            if (currentLCS.length > results.get(bestMatchIndex).get("lcs").toString().length()) {
                 bestMatchIndex = i;
             }
         }
@@ -376,8 +357,8 @@ public class UCApi {
         if (!subtitles.isEmpty()) {
             for (Item video : videos) {
                 Map<String, Object> matchSubtitle = findBestLCS(video, subtitles);
-                if (matchSubtitle.get("bestMatch") instanceof Map<?, ?> bestMatch && bestMatch.get("target") instanceof Item subtitle) {
-                    video.setSubtitle(subtitle.getFid());
+                if (matchSubtitle.get("bestMatch") != null) {
+                    video.setSubtitle((String) ((Map<String, Object>) matchSubtitle.get("bestMatch")).get("target"));
                 }
             }
         }
@@ -400,7 +381,7 @@ public class UCApi {
         }
     }
 
-    private synchronized void createSaveDir(boolean clean) throws Exception {
+    private void createSaveDir(boolean clean) throws Exception {
         if (this.saveDirId != null) {
             if (clean) clearSaveDir();
             return;
@@ -425,7 +406,7 @@ public class UCApi {
         }
     }
 
-    private synchronized String save(String shareId, String stoken, String fileId, String fileToken, boolean clean) throws Exception {
+    private String save(String shareId, String stoken, String fileId, String fileToken, boolean clean) throws Exception {
         createSaveDir(clean);
         if (clean) {
             clean();
@@ -455,24 +436,15 @@ public class UCApi {
         return null;
     }
 
-    private String savedFileId(String shareId, String stoken, String fileId, String fileToken, boolean clean) throws Exception {
-        String cached = saveFileIdCaches.get(fileId);
-        if (cached != null) return cached;
-        synchronized (saveLocks[(fileId.hashCode() & Integer.MAX_VALUE) % saveLocks.length]) {
-            cached = saveFileIdCaches.get(fileId);
-            if (cached != null) return cached;
-            String saved = save(shareId, stoken, fileId, fileToken, clean);
-            if (saved != null) saveFileIdCaches.put(fileId, saved);
-            return saved;
-        }
-    }
-
     private String getLiveTranscoding(String shareId, String stoken, String fileId, String fileToken, String flag) throws Exception {
-        String savedFileId = savedFileId(shareId, stoken, fileId, fileToken, true);
-        if (savedFileId == null) return null;
+        if (!this.saveFileIdCaches.containsKey(fileId)) {
+            String saveFileId = save(shareId, stoken, fileId, fileToken, true);
+            if (saveFileId == null) return null;
+            this.saveFileIdCaches.put(fileId, saveFileId);
+        }
         Type type2 = new TypeToken<ApiResponse<HashMap<String, Object>>>() {
         }.getType();
-        ApiResponse<Map<String, Object>> transcoding = Json.parseSafe(api("file/v2/play?" + this.pr, Collections.emptyMap(), Map.of("fid", savedFileId, "resolutions", "normal,low,high,super,2k,4k", "supports", "fmp4"), 0, "POST"), type2);
+        ApiResponse<Map<String, Object>> transcoding = Json.parseSafe(api("file/v2/play?" + this.pr, Collections.emptyMap(), Map.of("fid", this.saveFileIdCaches.get(fileId), "resolutions", "normal,low,high,super,2k,4k", "supports", "fmp4"), 0, "POST"), type2);
         if (transcoding.getData() != null && (transcoding.getData()).get("video_list") != null) {
             String flagId = flag.split("-")[flag.split("-").length - 1];
             int index = Util.findAllIndexes(getPlayFormatList(), flagId);
@@ -488,15 +460,14 @@ public class UCApi {
     }
 
     private String getDownload(String shareId, String stoken, String fileId, String fileToken, boolean clean) throws Exception {
-        String savedFileId = savedFileId(shareId, stoken, fileId, fileToken, clean);
-        if (savedFileId == null) return null;
-        Map<String, Object> down = Json.parseSafe(api("file/download?" + this.pr + "&uc_param_str=", Collections.emptyMap(), Map.of("fids", List.of(savedFileId)), 0, "POST"), Map.class);
-        if (down.get("data") instanceof List<?> results && !results.isEmpty()) {
-            Object first = results.get(0);
-            if (first instanceof String url) return url;
-            if (first instanceof Map<?, ?> item) {
-                for (String key : new String[]{"download_url", "url"}) if (item.get(key) instanceof String url && !url.isEmpty()) return url;
-            }
+        if (!this.saveFileIdCaches.containsKey(fileId)) {
+            String saveFileId = save(shareId, stoken, fileId, fileToken, clean);
+            if (saveFileId == null) return null;
+            this.saveFileIdCaches.put(fileId, saveFileId);
+        }
+        Map<String, Object> down = Json.parseSafe(api("file/download?" + this.pr + "&uc_param_str=", Collections.emptyMap(), Map.of("fids", this.saveFileIdCaches.get(fileId)), 0, "POST"), Map.class);
+        if (down.get("data") != null) {
+            return ((List<String>) down.get("data")).get(0);
         }
         return null;
     }
@@ -512,7 +483,11 @@ public class UCApi {
 
     // Encoding helper method
     private String encodeURIComponent(String value) {
-        return java.net.URLEncoder.encode(value == null ? "" : value, java.nio.charset.StandardCharsets.UTF_8);
+        try {
+            return java.net.URLEncoder.encode(value, "UTF-8");
+        } catch (Exception e) {
+            return value;
+        }
     }
 
     private void startFlow() {
@@ -583,40 +558,33 @@ public class UCApi {
         }
     }
 
-    private synchronized void startService(Map<String, String> params) {
+    private void startService(Map<String, String> params) {
         params.put("client_id", "532");
         params.put("v", "1.2");
         params.put("request_id", UUID.randomUUID().toString());
-        if (service != null) service.shutdownNow();
-        service = Executors.newSingleThreadScheduledExecutor(runnable -> {
-            Thread thread = new Thread(runnable, "uc-login-poll");
-            thread.setDaemon(true);
-            return thread;
-        });
+        service = Executors.newScheduledThreadPool(1);
         service.scheduleWithFixedDelay(() -> {
-            try {
-                String result = OkHttp.string("https://uop.quark.cn/cas/ajax/getServiceTicketByQrcodeToken", params, getWebHeaders());
-                WebApiResponse json = Json.parseSafe(result, WebApiResponse.class);
-                if (json.getStatus() == 2000000) setToken(json.getData().getMembers().getServiceTicket());
-            } catch (RuntimeException error) {
-                SpiderDebug.log("UC login polling failed: " + error.getClass().getSimpleName());
+            String result = OkHttp.string("https://uop.quark.cn/cas/ajax/getServiceTicketByQrcodeToken", params, getWebHeaders());
+
+            WebApiResponse json = Json.parseSafe(result, WebApiResponse.class);
+            if (json.getStatus() == 2000000) {
+
+                setToken(json.getData().getMembers().getServiceTicket());
             }
+
         }, 1, 1, TimeUnit.SECONDS);
     }
 
     private void setToken(String value) {
         this.serviceTicket = value;
-        SpiderDebug.log("UC login credential updated");
-        Notify.show("UC 登录凭据已更新");
+        SpiderDebug.log("ServiceTicket:" + value);
+        Notify.show("ServiceTicket:" + value);
         refreshAccessToken();
         stopService();
     }
 
-    private synchronized void stopService() {
-        if (service != null) {
-            service.shutdownNow();
-            service = null;
-        }
+    private void stopService() {
+        if (service != null) service.shutdownNow();
         Init.run(this::dismiss);
     }
 

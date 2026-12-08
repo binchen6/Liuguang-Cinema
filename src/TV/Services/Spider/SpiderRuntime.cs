@@ -73,22 +73,21 @@ public sealed class SpiderRuntime : IDisposable
             if (reportsPreparation) request["reportPreparation"] = true;
             var json = JsonSerializer.Serialize(request, JsonUtil.Options);
             await _writeLock.WaitAsync(timeout.Token).ConfigureAwait(false);
-            var restart = false;
+            var writeStarted = false;
+            var writeCompleted = false;
             try
             {
+                writeStarted = true;
                 await process.StandardInput.WriteLineAsync(json.AsMemory(), timeout.Token).ConfigureAwait(false);
                 await process.StandardInput.FlushAsync(timeout.Token).ConfigureAwait(false);
+                writeCompleted = true;
             }
-            catch
+            catch when (writeStarted && !writeCompleted)
             {
-                restart = true;
+                Restart(process);
                 throw;
             }
-            finally
-            {
-                _writeLock.Release();
-                if (restart) Restart(process);
-            }
+            finally { _writeLock.Release(); }
             if (reportsPreparation)
             {
                 var ready = await Task.WhenAny(completion.Task, prepared.Task).WaitAsync(timeout.Token).ConfigureAwait(false);
@@ -114,47 +113,11 @@ public sealed class SpiderRuntime : IDisposable
         finally { _pending.TryRemove(id, out _); }
     }
 
-    private sealed class BoundedLineReader(StreamReader reader)
-    {
-        private readonly char[] _buffer = new char[8192];
-        private readonly StringBuilder _line = new();
-        private int _offset;
-        private int _count;
-
-        public async Task<string?> ReadLineAsync()
-        {
-            _line.Clear();
-            while (true)
-            {
-                if (_offset >= _count)
-                {
-                    _count = await reader.ReadAsync(_buffer.AsMemory(0, _buffer.Length)).ConfigureAwait(false);
-                    _offset = 0;
-                    if (_count == 0) return _line.Length == 0 ? null : _line.ToString();
-                }
-                var start = _offset;
-                while (_offset < _count && _buffer[_offset] != '\n') _offset++;
-                if (_offset > start)
-                {
-                    _line.Append(_buffer, start, _offset - start);
-                    if (_line.Length > 16 * 1024 * 1024) throw new InvalidDataException("爬虫响应超过大小限制。");
-                }
-                if (_offset < _count && _buffer[_offset] == '\n')
-                {
-                    _offset++;
-                    if (_line.Length > 0 && _line[^1] == '\r') _line.Length--;
-                    return _line.ToString();
-                }
-            }
-        }
-    }
-
     private async Task ReadResponsesAsync(Process process)
     {
         try
         {
-            var lines = new BoundedLineReader(process.StandardOutput);
-            while (await lines.ReadLineAsync().ConfigureAwait(false) is { } line)
+            while (await process.StandardOutput.ReadLineAsync().ConfigureAwait(false) is { } line)
             {
                 if (line.Length > 16 * 1024 * 1024) throw new InvalidDataException("爬虫响应超过大小限制。");
                 JsonDocument document;
@@ -352,9 +315,9 @@ public sealed class SpiderRuntime : IDisposable
             if (process is null) return -1;
             var errTask = process.StandardError.ReadToEndAsync();
             var outTask = process.StandardOutput.ReadToEndAsync();
-            if (!process.WaitForExit(3000)) { try { process.Kill(); } catch { } }
-            Task.WhenAll(errTask, outTask).GetAwaiter().GetResult();
-            var text = errTask.Result + outTask.Result;
+            if (!process.WaitForExit(3000)) { try { process.Kill(); } catch { } return -1; }
+            var text = (errTask.IsCompletedSuccessfully ? errTask.Result : string.Empty) +
+                       (outTask.IsCompletedSuccessfully ? outTask.Result : string.Empty);
             var match = Regex.Match(text, "version \"(\\d+)(?:\\.(\\d+))?");
             if (!match.Success) return -1;
             var major = int.Parse(match.Groups[1].Value, System.Globalization.CultureInfo.InvariantCulture);
@@ -379,18 +342,13 @@ public sealed class SpiderRuntime : IDisposable
 
     private void Restart(Process? expected = null)
     {
-        _writeLock.Wait();
-        try
+        lock (_sync)
         {
-            lock (_sync)
-            {
-                if (expected is not null && !ReferenceEquals(_process, expected)) return;
-                try { if (_process is { HasExited: false }) _process.Kill(true); } catch { }
-                _process?.Dispose();
-                _process = null;
-            }
+            if (expected is not null && !ReferenceEquals(_process, expected)) return;
+            try { if (_process is { HasExited: false }) _process.Kill(true); } catch { }
+            _process?.Dispose();
+            _process = null;
         }
-        finally { _writeLock.Release(); }
     }
 
     public void Dispose()

@@ -101,14 +101,9 @@ internal static class VideoColorMath
 
         var luma = Math.Max(1e-6, 0.2126 * r709 + 0.7152 * g709 + 0.0722 * b709);
         var minC = Math.Min(r709, Math.Min(g709, b709));
-        const double gamutKnee = 0.92;
-        var dGamut = (luma - minC) / luma;
-        if (dGamut > gamutKnee)
+        if (minC < 0)
         {
-            var ex = dGamut - gamutKnee;
-            var span = 1.0 - gamutKnee;
-            var dMapped = gamutKnee + span * (ex / (ex + span));
-            var scale = dMapped / Math.Max(1e-6, dGamut);
+            var scale = luma / Math.Max(1e-6, luma - minC);
             r709 = luma + (r709 - luma) * scale;
             g709 = luma + (g709 - luma) * scale;
             b709 = luma + (b709 - luma) * scale;
@@ -125,16 +120,10 @@ internal static class VideoColorMath
         var mb = b709 * gain;
 
         var maxC = Math.Max(mr, Math.Max(mg, mb));
-        var mL = Math.Clamp(0.2126 * mr + 0.7152 * mg + 0.0722 * mb, 0, 1);
-        var headroom = Math.Max(1e-5, 1.0 - mL);
-        var dHi = (maxC - mL) / headroom;
-        const double hiKnee = 0.92;
-        if (dHi > hiKnee)
+        if (maxC > 1)
         {
-            var ex = dHi - hiKnee;
-            var span = 1.0 - hiKnee;
-            var dMapped = hiKnee + span * (ex / (ex + span));
-            var desat = dMapped / Math.Max(1e-6, dHi);
+            var mL = Math.Clamp(0.2126 * mr + 0.7152 * mg + 0.0722 * mb, 0, 1);
+            var desat = (1 - mL) / Math.Max(1e-6, maxC - mL);
             mr = mL + (mr - mL) * desat;
             mg = mL + (mg - mL) * desat;
             mb = mL + (mb - mL) * desat;
@@ -221,40 +210,10 @@ internal sealed class VideoColorRestorer
         var useFullRange = effectiveKnownFullRange ?? _detectedFullRange;
         var logScale = (Bins - 1) / Math.Log2(10_001);
 
-        var blackCeiling = useFullRange ? 8 : 68;
         unsafe
         {
             var basePtr = (byte*)pixels;
-            // Detect top/bottom cinemascope letterbox bars (entire row at/below black level)
-            // so 2.39:1 black bars never depress average luminance or skew 99.5th-percentile peaks.
-            Span<bool> rowIsBlack = stackalloc bool[rows];
-            var activeStart = 0;
-            var activeEnd = rows - 1;
             for (var row = 0; row < rows; row++)
-            {
-                var y = (row + 1) * height / (rows + 1);
-                var rowPtr = (ushort*)(basePtr + (nint)y * pitchBytes);
-                var allBlack = true;
-                for (var column = 0; column < columns; column++)
-                {
-                    var x = (column + 1) * width / (columns + 1);
-                    if ((rowPtr[x] >> 6) > blackCeiling)
-                    {
-                        allBlack = false;
-                        break;
-                    }
-                }
-                rowIsBlack[row] = allBlack;
-            }
-            while (activeStart < rows && rowIsBlack[activeStart]) activeStart++;
-            while (activeEnd > activeStart && rowIsBlack[activeEnd]) activeEnd--;
-            if (activeStart > activeEnd)
-            {
-                activeStart = 0;
-                activeEnd = rows - 1;
-            }
-
-            for (var row = activeStart; row <= activeEnd; row++)
             {
                 var y = (row + 1) * height / (rows + 1);
                 var rowPtr = (ushort*)(basePtr + (nint)y * pitchBytes);

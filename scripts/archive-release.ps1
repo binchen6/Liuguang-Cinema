@@ -1,7 +1,7 @@
 [CmdletBinding()]
 param(
     [Parameter(Mandatory)]
-    [ValidatePattern('^v\d+\.\d+\.\d+(?:-[0-9A-Za-z][0-9A-Za-z.-]*)?$')]
+    [ValidatePattern('^v\d+\.\d+\.\d+$')]
     [string]$Tag,
     [string]$Repository = 'binchen6/Liuguang-Cinema',
     [string]$Destination = (Join-Path $PSScriptRoot '../artifacts/installers'),
@@ -9,8 +9,7 @@ param(
 )
 
 $ErrorActionPreference = 'Stop'
-$releaseVersion = $Tag.Substring(1)
-$version = $releaseVersion.Split('-', 2)[0]
+$version = $Tag.Substring(1)
 $releaseJson = gh release view $Tag --repo $Repository --json assets,body
 if ($LASTEXITCODE -ne 0) { throw "Could not read the assets for $Tag." }
 $release = $releaseJson | ConvertFrom-Json
@@ -23,7 +22,7 @@ $packages = @(foreach ($name in "TV-$version-win-x64-portable.zip", "TV-Setup-$v
 if (!$BaselineOnly) {
     $pattern = '^TV-Update-{0}-from-\d+\.\d+\.\d+-x64\.exe$' -f [regex]::Escape($version)
     $incrementals = @($assets | Where-Object { $_.name -match $pattern })
-    $notesPath = Join-Path $PSScriptRoot "../docs/releases/release-$releaseVersion.md"
+    $notesPath = Join-Path $PSScriptRoot "../docs/releases/release-$version.md"
     $fullOnly = ($release.body -match '\[FORCE-FULL-UPDATE\]') -or
         ((Test-Path -LiteralPath $notesPath) -and ((Get-Content -LiteralPath $notesPath -Raw) -match '\[FORCE-FULL-UPDATE\]'))
     if ($fullOnly) {

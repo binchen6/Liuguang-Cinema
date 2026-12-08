@@ -195,8 +195,10 @@ internal sealed class CloudBlockCache : IDisposable
     private int _prefetchCancellations;
     private int _inflightPrefetches;
 
-    private sealed record UpstreamState(Uri Origin, Uri Resolved, IReadOnlyDictionary<string, string> Headers, EntityTagHeaderValue? EntityTag);
-    private volatile UpstreamState _upstream;
+    private Uri _originUri;
+    private Uri _resolvedUri;
+    private IReadOnlyDictionary<string, string> _headers;
+    private EntityTagHeaderValue? _entityTag;
     private long _totalLength;
     private string _contentType;
     private readonly int _blockSize;
@@ -233,9 +235,12 @@ internal sealed class CloudBlockCache : IDisposable
         int maxCacheBytes = DefaultMaxCacheBytes)
     {
         _http = http;
-        _upstream = new UpstreamState(originUri, resolvedUri, headers, entityTag);
+        _originUri = originUri;
+        _resolvedUri = resolvedUri;
+        _headers = headers;
         _totalLength = totalLength;
         _contentType = contentType;
+        _entityTag = entityTag;
         _blockSize = Math.Clamp(blockSize, 512 * 1024, 4 * 1024 * 1024);
         _maxBlocks = Math.Clamp(maxCacheBytes / _blockSize, 4, 128);
         _maxThreads = Math.Clamp(maxThreads, 1, 6);
@@ -252,7 +257,7 @@ internal sealed class CloudBlockCache : IDisposable
 
     public long TotalLength => _totalLength;
     public string ContentType => _contentType;
-    public EntityTagHeaderValue? EntityTag => _upstream.EntityTag;
+    public EntityTagHeaderValue? EntityTag => _entityTag;
     public int BlockSize => _blockSize;
     internal int PrefetchCancellations => Volatile.Read(ref _prefetchCancellations);
     internal bool IsDisposed => Volatile.Read(ref _disposed) != 0;
@@ -589,15 +594,13 @@ internal sealed class CloudBlockCache : IDisposable
     {
         var limit = Volatile.Read(ref _maxBlocks);
         if (_blocks.Count <= limit) return;
-        var protectedAhead = Math.Clamp(_maxBlocks / 4, 1, 16);
         var lastBlockIndex = (_totalLength - 1) / _blockSize;
         var candidates = _blocks.Values
             .Where(b => b.IsCompleted
                 && b.BlockIndex != protectedBlockIndex
                 && b.BlockIndex != 0
                 && b.BlockIndex != lastBlockIndex
-                && b.BlockIndex != protectedBlockIndex + 1
-                && (b.BlockIndex < protectedBlockIndex || b.BlockIndex > protectedBlockIndex + protectedAhead))
+                && (b.BlockIndex < protectedBlockIndex || b.BlockIndex > protectedBlockIndex + 16))
             .OrderBy(b => b.LastAccessTick)
             .Take(_blocks.Count - limit + 2)
             .ToArray();
@@ -617,7 +620,6 @@ internal sealed class CloudBlockCache : IDisposable
         try
         {
             var maxAttempts = isDemand ? 4 : 3;
-        var redirectCount = 0;
             for (var attempt = 0; attempt < maxAttempts; attempt++)
             {
                 if (!acquired)
@@ -629,9 +631,8 @@ internal sealed class CloudBlockCache : IDisposable
                 {
                     token.ThrowIfCancellationRequested();
                     var sw = Stopwatch.StartNew();
-                    var upstream = _upstream;
-                    var currentUri = upstream.Resolved;
-                    var currentHeaders = upstream.Headers;
+                    var currentUri = _resolvedUri;
+                    var currentHeaders = _headers;
                     var offset = block.Written;
                     if (offset >= block.ExpectedLength)
                     {
@@ -647,25 +648,22 @@ internal sealed class CloudBlockCache : IDisposable
                         if (!name.Equals("Host", StringComparison.OrdinalIgnoreCase) && !name.Equals("Range", StringComparison.OrdinalIgnoreCase))
                             request.Headers.TryAddWithoutValidation(name, value);
                     request.Headers.Range = new RangeHeaderValue(blockStart + offset, blockEnd);
-                    if (upstream.EntityTag is { IsWeak: false })
-                        request.Headers.IfRange = new RangeConditionHeaderValue(upstream.EntityTag);
+                    if (_entityTag is { IsWeak: false })
+                        request.Headers.IfRange = new RangeConditionHeaderValue(_entityTag);
 
                     using var response = await _http.SendAsync(request, HttpCompletionOption.ResponseHeadersRead, headerDeadline.Token).ConfigureAwait(false);
                     _throughput?.RecordLatency(sw.Elapsed);
 
                     if ((int)response.StatusCode is 301 or 302 or 303 or 307 or 308 && response.Headers.Location is { } location)
                     {
-                        if (Uri.TryCreate(currentUri, location, out var nextUri) && nextUri.Scheme is "http" or "https" && nextUri.UserInfo.Length == 0 &&
-                            !(currentUri.Scheme == Uri.UriSchemeHttps && nextUri.Scheme != Uri.UriSchemeHttps) && redirectCount < 7)
+                        if (Uri.TryCreate(currentUri, location, out var nextUri) && nextUri.Scheme is "http" or "https" && nextUri.UserInfo.Length == 0)
                         {
-                            redirectCount++;
-                            var scoped = MediaRequestHeaders.ForTarget(currentHeaders, upstream.Origin, nextUri);
-                            _upstream = new UpstreamState(upstream.Origin, nextUri, scoped, upstream.EntityTag);
+                            var scoped = MediaRequestHeaders.ForTarget(currentHeaders, _originUri, nextUri);
+                            _resolvedUri = nextUri;
+                            _headers = scoped;
                             _onUpstreamUpdated?.Invoke(nextUri, scoped, null);
-                            attempt--;
                             continue;
                         }
-                        throw new InvalidDataException("网盘重定向地址无效、发生 HTTPS 降级或超过 7 跳。");
                     }
 
                     if (_refresh is not null && (int)response.StatusCode is 401 or 403 or 412)
@@ -788,12 +786,15 @@ internal sealed class CloudBlockCache : IDisposable
         await _refreshLock.WaitAsync(token).ConfigureAwait(false);
         try
         {
-            if (_upstream.Resolved != failedUri) return;
+            if (_resolvedUri != failedUri) return;
             var refreshed = await _refresh!(token).ConfigureAwait(false);
             token.ThrowIfCancellationRequested();
             ObjectDisposedException.ThrowIf(IsDisposed, this);
             var nextUri = new Uri(refreshed.Url);
-            _upstream = new UpstreamState(nextUri, nextUri, refreshed.Headers, null);
+            _originUri = nextUri;
+            _resolvedUri = nextUri;
+            _headers = refreshed.Headers;
+            _entityTag = null;
             _onUpstreamUpdated?.Invoke(nextUri, refreshed.Headers, refreshed);
         }
         finally

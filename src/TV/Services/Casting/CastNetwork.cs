@@ -301,13 +301,7 @@ internal sealed class CastNetwork : IAsyncDisposable
             context.Response.StatusCode = 400;
             return;
         }
-        string filename;
-        try { filename = Path.GetFileName(Uri.UnescapeDataString(header)); }
-        catch (UriFormatException)
-        {
-            context.Response.StatusCode = 400;
-            return;
-        }
+        var filename = Path.GetFileName(Uri.UnescapeDataString(header));
         var extension = Path.GetExtension(filename);
         var isMusic = AudioMedia.IsAudio(filename);
         if ((!VideoExtensions.Contains(extension) && !isMusic) || context.Request.ContentLength is 0 or > MaximumVideoBytes)

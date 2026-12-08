@@ -8,53 +8,38 @@ const encoder = new TextEncoder();
 // (Tencent EdgeOne Pages, Alibaba ESA Pages, Laf, Sealos, FC/SCF, Node.js).
 const memoryBuckets = new Map();
 const MAX_TRACKED_CLIENTS = 4096;
-let serviceBucket;
 
 function memoryAllow(key, maxRequests, windowMs, now = Date.now()) {
-  for (const [candidate, entry] of memoryBuckets) {
-    if (now - entry.windowStart >= windowMs) memoryBuckets.delete(candidate);
-  }
-  let entry = memoryBuckets.get(key);
-  if (entry && now - entry.windowStart < windowMs) {
-    // Refresh insertion order so the bounded map evicts the least recently used client, never the global bucket.
-    memoryBuckets.delete(key);
-    memoryBuckets.set(key, entry);
-  } else {
-    while (memoryBuckets.size >= MAX_TRACKED_CLIENTS) {
-      memoryBuckets.delete(memoryBuckets.keys().next().value);
+  if (memoryBuckets.size > MAX_TRACKED_CLIENTS) {
+    for (const [k, entry] of memoryBuckets) {
+      if (now - entry.windowStart >= windowMs) memoryBuckets.delete(k);
     }
-    entry = { windowStart: now, count: 0 };
-    memoryBuckets.set(key, entry);
+    if (memoryBuckets.size > MAX_TRACKED_CLIENTS) memoryBuckets.clear();
+  }
+  const entry = memoryBuckets.get(key);
+  if (!entry || now - entry.windowStart >= windowMs) {
+    memoryBuckets.set(key, { windowStart: now, count: 1 });
+    return true;
   }
   if (entry.count >= maxRequests) return false;
   entry.count++;
   return true;
 }
 
-function serviceAllow(maxRequests, windowMs, now = Date.now()) {
-  if (!serviceBucket || now - serviceBucket.windowStart >= windowMs)
-    serviceBucket = { windowStart: now, count: 0 };
-  if (serviceBucket.count >= maxRequests) return false;
-  serviceBucket.count++;
-  return true;
-}
-
 export function resetMemoryRateLimits() {
   memoryBuckets.clear();
-  serviceBucket = undefined;
 }
 
 function createTimeoutSignal(ms) {
   if (typeof AbortSignal !== "undefined" && typeof AbortSignal.timeout === "function") {
-    return { signal: AbortSignal.timeout(ms), dispose() {} };
+    return AbortSignal.timeout(ms);
   }
   if (typeof AbortController !== "undefined") {
     const controller = new AbortController();
-    const timer = setTimeout(() => controller.abort(), ms);
-    timer?.unref?.();
-    return { signal: controller.signal, dispose() { clearTimeout(timer); } };
+    setTimeout(() => controller.abort(), ms);
+    return controller.signal;
   }
-  return { signal: undefined, dispose() {} };
+  return undefined;
 }
 
 function reply(status, message, headers = {}) {
@@ -185,13 +170,7 @@ function extractClientIp(request, options) {
   for (const headerName of trustedHeaders) {
     const raw = request.headers.get(headerName);
     if (!raw) continue;
-    let picked = raw;
-    if (headerName.toLowerCase() === "x-forwarded-for") {
-      const hops = Math.min(32, Math.max(1, Math.floor(Number(options.trustedProxyHops) || 1)));
-      const chain = raw.split(",").map((part) => part.trim()).filter(Boolean);
-      // Only the right-most trusted-proxy hops are authoritative; the client controls everything to their left.
-      picked = chain.length >= hops ? chain[chain.length - hops] : "";
-    }
+    const picked = headerName.toLowerCase() === "x-forwarded-for" ? raw.split(",")[0] : raw;
     const trimmed = picked.trim();
     if (trimmed.length > 0) {
       direct = trimmed;
@@ -215,7 +194,7 @@ async function checkRateLimits(env, clientIp, requireNativeBindings) {
   }
   const perClientMax = parsePositiveLimit(env.CLIENT_RATE_LIMIT, 60);
   const serviceMax = parsePositiveLimit(env.SERVICE_RATE_LIMIT, 600);
-  return memoryAllow("c:" + clientIp, perClientMax, 60_000) && serviceAllow(serviceMax, 60_000);
+  return memoryAllow("c:" + clientIp, perClientMax, 60_000) && memoryAllow("svc", serviceMax, 60_000);
 }
 
 /**
@@ -255,9 +234,8 @@ export async function handleRelayRequest(request, env = {}, options = {}) {
     catch (error) { return reply(error instanceof RangeError ? 413 : 400, "文件匹配请求无效。"); }
   }
 
-  const timeout = createTimeoutSignal(target.pathname.startsWith("/api/v2/comment/") ? 22_000 : 12_000);
   try {
-    const signal = timeout.signal;
+    const signal = createTimeoutSignal(target.pathname.startsWith("/api/v2/comment/") ? 22_000 : 12_000);
     let response = await signedRequest(request.method, target, body, appId, secret, signal);
     const backup = trimEnv(env.DANDANPLAY_BACKUP_SECRET) || trimEnv(env.DANDANPLAY_APP_SECRET2);
     if ((response.status === 401 || response.status === 403) && backup && backup !== secret) {
@@ -313,7 +291,5 @@ export async function handleRelayRequest(request, env = {}, options = {}) {
     return reply(502, "弹弹play 服务暂不可用。", {
       "X-Relay-Outcome": error?.name === "TimeoutError" ? "timeout" : "upstream-unreachable",
     });
-  } finally {
-    timeout.dispose();
   }
 }

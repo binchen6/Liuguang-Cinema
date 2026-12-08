@@ -873,11 +873,8 @@ public sealed class CleanupService(DatabaseService database)
         if (!Directory.Exists(root)) return;
         try
         {
-            foreach (var dir in Directory.EnumerateDirectories(root, "*", new EnumerationOptions
-                     {
-                         RecurseSubdirectories = true,
-                         AttributesToSkip = FileAttributes.ReparsePoint | FileAttributes.System
-                     }).OrderByDescending(static d => d.Length))
+            foreach (var dir in Directory.EnumerateDirectories(root, "*", SearchOption.AllDirectories)
+                         .OrderByDescending(static d => d.Length))
             {
                 try
                 {
@@ -897,7 +894,7 @@ public sealed class CleanupService(DatabaseService database)
     private static async Task<HashSet<string>> CollectM3u8AssetDirectoriesAsync(string manifest, CancellationToken token = default)
     {
         var assets = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
-        if (!manifest.EndsWith(".m3u8", StringComparison.OrdinalIgnoreCase) || !File.Exists(manifest) || new FileInfo(manifest).Length > 16 * 1024 * 1024) return assets;
+        if (!manifest.EndsWith(".m3u8", StringComparison.OrdinalIgnoreCase) || !File.Exists(manifest)) return assets;
         var folder = Path.GetDirectoryName(manifest);
         if (folder is null) return assets;
         string[] lines;
@@ -905,17 +902,7 @@ public sealed class CleanupService(DatabaseService database)
         catch (Exception ex) when (ex is IOException or UnauthorizedAccessException) { return assets; }
         foreach (var line in lines)
         {
-            var trimmed = line.Trim();
-            string[] candidates;
-            if (trimmed.StartsWith("#EXT-X-KEY:", StringComparison.OrdinalIgnoreCase) || trimmed.StartsWith("#EXT-X-MAP:", StringComparison.OrdinalIgnoreCase))
-            {
-                var match = System.Text.RegularExpressions.Regex.Match(trimmed, "(?:^|,|:)\\s*URI=\"([^\"]+)\"",
-                    System.Text.RegularExpressions.RegexOptions.None, TimeSpan.FromMilliseconds(100));
-                if (!match.Success) continue;
-                candidates = [match.Groups[1].Value];
-            }
-            else if (trimmed.StartsWith('#')) continue;
-            else candidates = [trimmed];
+            var candidates = line.StartsWith('#') ? new[] { line } : [line.Trim()];
             foreach (var candidate in candidates)
             {
                 var start = candidate.IndexOf("media-", StringComparison.OrdinalIgnoreCase);

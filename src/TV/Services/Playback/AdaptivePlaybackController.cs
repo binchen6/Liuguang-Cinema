@@ -48,19 +48,7 @@ internal static class AdaptiveQualityLadder
                 }
             }
         }
-        if (currentIndex < 0)
-        {
-            var lowerIndex = -1;
-            for (var i = 0; i < ladder.Count; i++)
-            {
-                if (ladder[i].Height >= fallbackHeight) continue;
-                lowerIndex = i;
-                break;
-            }
-            if (lowerIndex < 0) return default;
-            var lower = ladder[lowerIndex];
-            return (lower, lowerIndex > 0 && lower.Height == ladder[lowerIndex - 1].Height);
-        }
+        if (currentIndex < 0) currentIndex = 0;
         if (currentIndex + 1 >= ladder.Count) return default;
         var next = ladder[currentIndex + 1];
         return (next, next.Height == ladder[currentIndex].Height);
@@ -148,16 +136,16 @@ internal sealed class NetworkThroughputMeter
                 return;
             }
 
-            // Byte-weighted asymmetric winsorized EWMA: full weight for media chunks (>= 256 KB),
-            // damped for tiny API/manifest probes so small transfers or cache bursts cannot distort EWMA or stability.
-            var sizeFactor = Math.Clamp(bytes / (256.0 * 1024.0), 0.15, 1.0);
-            var alpha = (sample < _ewmaBytesPerSecond ? 0.28 : 0.16) * sizeFactor;
+            // Asymmetric winsorized EWMA: react immediately to genuine bandwidth drops (0.28),
+            // while bounding single-sample upward spikes (<= 3x current estimate, alpha 0.16)
+            // so a 10ms local/CDN cache hit cannot fabricate false multi-MB/s bandwidth.
+            var alpha = sample < _ewmaBytesPerSecond ? 0.28 : 0.16;
             var boundedSample = sample > _ewmaBytesPerSecond ? Math.Min(sample, _ewmaBytesPerSecond * 3.0) : sample;
             var difference = boundedSample - _ewmaBytesPerSecond;
             _ewmaBytesPerSecond = Math.Max(1, _ewmaBytesPerSecond + difference * alpha);
 
-            var relative = Math.Clamp((boundedSample - _ewmaBytesPerSecond) / Math.Max(1, _ewmaBytesPerSecond), -3.0, 3.0);
-            _variance += (relative * relative - _variance) * (0.18 * sizeFactor);
+            var relative = Math.Clamp((sample - _ewmaBytesPerSecond) / Math.Max(1, _ewmaBytesPerSecond), -3.0, 3.0);
+            _variance += (relative * relative - _variance) * 0.18;
         }
     }
 
@@ -325,12 +313,10 @@ internal sealed class AdaptivePlaybackController
         var pressureBonus = sample.IsBuffering ? 5.0 : (_bufferDrainVelocity < -0.25 ? 3.5 : 0.0);
         var targetBuffer = Math.Clamp(8.0 + jitterBonus + rttBonus + pressureBonus - bufferHealth * 2.0, 8.0, 34.0);
 
-        // 2. Stepless target bitrate budget (BOLA-lite safety factor modulated by buffer health, stability, drain velocity & RTT).
-        var drainPenalty = _bufferDrainVelocity < -0.15 ? Math.Clamp(-_bufferDrainVelocity * 0.08, 0, 0.14) : 0;
-        var rttPenalty = rttMs > 250 ? Math.Clamp((rttMs - 250) / 3000.0, 0, 0.08) : 0;
-        var safetyFactor = 0.66 + bufferHealth * 0.20 + stability * 0.06 - drainPenalty - rttPenalty;
+        // 2. Stepless target bitrate budget (BOLA-lite safety factor modulated by buffer health & network stability).
+        var safetyFactor = 0.66 + bufferHealth * 0.20 + stability * 0.06;
         if (sample.IsBuffering) safetyFactor *= 0.85;
-        var targetBytes = throughput > 0 ? throughput * Math.Clamp(safetyFactor, 0.50, 0.92) : 0;
+        var targetBytes = throughput > 0 ? throughput * Math.Clamp(safetyFactor, 0.55, 0.92) : 0;
 
         // 3. Recommended proxy prefetch concurrency:
         //    - Weak / jittery / draining network: 1 lane (strict sequential priority so N+1 gets 100% of link!)
@@ -404,9 +390,6 @@ internal sealed class AdaptivePlaybackController
                 (_bufferingSinceMs >= 0 && sample.NowMs - _bufferingSinceMs >= 8_000) ||
                 microStallBurst ||
                 (_deficitSinceMs >= 0 && sample.NowMs - _deficitSinceMs >= 10_000);
-
-            if (sample.NowMs < _downgradeCooldownUntilMs)
-                _lastProcessedStallCount = Math.Max(_lastProcessedStallCount, sample.StallEventsInWindow);
 
             if (shouldStepDown && hasAnyLower && sample.NowMs >= _downgradeCooldownUntilMs)
             {

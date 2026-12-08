@@ -162,18 +162,16 @@ public sealed partial class CloudDrivePage : Page
         _loginDialog = dialog;
         coordinator.Succeeded += OnCloudLoginSucceeded;
         panel.CloseRequested += (_, _) => dialog.Hide();
-        dialog.Opened += async (_, _) =>
+        try
         {
-            try { await coordinator.StartAsync(provider); }
-            catch (Exception ex)
-            {
-                ViewModel.StatusMessage = "登录面板无法打开：" + ex.Message;
-                dialog.Hide();
-            }
-        };
-        dialog.Closing += (_, _) => coordinator.Close();
-        try { await DialogKit.ShowAsync(dialog); }
-        catch (Exception ex) { ViewModel.StatusMessage = "登录面板无法打开：" + ex.Message; }
+            var showing = dialog.ShowAsync();
+            await coordinator.StartAsync(provider);
+            await showing;
+        }
+        catch (Exception ex)
+        {
+            ViewModel.StatusMessage = "登录面板无法打开：" + ex.Message;
+        }
         finally
         {
             coordinator.Succeeded -= OnCloudLoginSucceeded;

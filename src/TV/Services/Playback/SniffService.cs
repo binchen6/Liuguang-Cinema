@@ -39,11 +39,6 @@ public sealed partial class SniffService : IDisposable
 
     public void Detach()
     {
-        if (_dispatcher is { HasThreadAccess: false } dispatcher)
-        {
-            dispatcher.TryEnqueue(Detach);
-            return;
-        }
         var host = _host;
         _host = null;
         _ready = null;
@@ -160,13 +155,13 @@ public sealed partial class SniffService : IDisposable
             core.NavigationStarting -= Starting;
             core.DOMContentLoaded -= Loaded;
             try { core.Stop(); core.Navigate("about:blank"); }
-            catch (Exception ex) when (ex is System.Runtime.InteropServices.COMException or ObjectDisposedException or InvalidOperationException) { }
+            catch (System.Runtime.InteropServices.COMException) { }
         }
     }
 
     private Task<bool> EnsureReadyAsync()
     {
-        if (_ready is { IsFaulted: true } or { IsCanceled: true } or { IsCompletedSuccessfully: true, Result: false }) _ready = null;
+        if (_ready is { IsCompletedSuccessfully: true, Result: false }) _ready = null;
         return _ready ??= RunOnUi<bool>(async _ =>
         {
             if (_host is not { } host) return false;
@@ -245,7 +240,7 @@ public sealed partial class SniffService : IDisposable
                     bestAudio = media;
                 if (firstAudioAt == 0) firstAudioAt = Environment.TickCount64;
             }
-            catch (Exception ex) when (ex is System.Runtime.InteropServices.COMException or ObjectDisposedException or InvalidOperationException) { }
+            catch (System.Runtime.InteropServices.COMException) { }
         }
 
         void OnNavigation(CoreWebView2 sender, CoreWebView2NavigationStartingEventArgs args)
@@ -323,7 +318,7 @@ public sealed partial class SniffService : IDisposable
                     if (await Task.WhenAny(found.Task, scriptTask) == found.Task) break;
                     await scriptTask;
                 }
-                catch (Exception ex) when (ex is System.Runtime.InteropServices.COMException or ObjectDisposedException or InvalidOperationException) { }
+                catch (System.Runtime.InteropServices.COMException) { }
             }
             return await found.Task;
         }
@@ -337,7 +332,7 @@ public sealed partial class SniffService : IDisposable
                 if (!string.IsNullOrWhiteSpace(userAgent)) core.Settings.UserAgent = previousUserAgent;
                 core.Navigate("about:blank");
             }
-            catch (Exception ex) when (ex is System.Runtime.InteropServices.COMException or ObjectDisposedException or InvalidOperationException) { }
+            catch (System.Runtime.InteropServices.COMException) { }
         }
     }
 

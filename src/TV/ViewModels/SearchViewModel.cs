@@ -245,9 +245,7 @@ public sealed partial class SearchViewModel(AppServices services, Action<VodCard
                     deadline.CancelAfter(TimeSpan.FromSeconds(Math.Clamp(group.Site.Timeout, 5, 35)));
                     var response = await services.Vod.SearchAsync(group.Site, ServerKeyword(query), 1, deadline.Token);
                     token.ThrowIfCancellationRequested();
-                    var items = response.List.Where(item => !string.IsNullOrWhiteSpace(item.Id) &&
-                            !string.IsNullOrWhiteSpace(item.Name) &&
-                            !Services.Spider.SpiderVodClient.IsLoadingPlaceholderItem(item))
+                    var items = response.List.Where(item => !string.IsNullOrWhiteSpace(item.Id) && !string.IsNullOrWhiteSpace(item.Name))
                         .DistinctBy(item => item.Id, StringComparer.Ordinal).Take(80);
                     group.Hits = items.Select(item => new VodCardViewModel(item, services)
                     {

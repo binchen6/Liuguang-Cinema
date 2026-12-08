@@ -661,7 +661,7 @@ public sealed partial class PlayerPage : Page, IDisposable
             defaultPrimary: true);
         AutomationProperties.SetName(dialog, "启用智能色彩还原");
         _colorPromptDialog = dialog;
-        try { return await DialogKit.ShowAsync(dialog) == ContentDialogResult.Primary; }
+        try { return await dialog.ShowAsync() == ContentDialogResult.Primary; }
         finally
         {
             _colorPromptDialog = null;
@@ -858,7 +858,7 @@ public sealed partial class PlayerPage : Page, IDisposable
         _bilibiliLoginDialog = dialog;
         try
         {
-            await DialogKit.ShowAsync(dialog);
+            await dialog.ShowAsync();
             if (dialog.AccountChanged && IsLoaded) await ViewModel.RefreshBilibiliQualityAsync();
         }
         catch (Exception) { ViewModel.QualityMessage = "B 站账号面板无法打开，请重试。"; }
@@ -1075,7 +1075,7 @@ public sealed partial class PlayerPage : Page, IDisposable
                 DefaultButton = ContentDialogButton.Primary
             }, root, ElementTheme.Dark, maxWidth: 460);
 
-            if (await DialogKit.ShowAsync(dialog) != ContentDialogResult.Primary) return;
+            if (await dialog.ShowAsync() != ContentDialogResult.Primary) return;
 
             var prevClarity = await PlaybackFeatures.IsEnabledAsync(db, PlaybackFeatures.ClarityEnhancementKey, CancellationToken.None);
             var prevRestore = await PlaybackFeatures.IsEnabledAsync(db, PlaybackFeatures.ColorRestorationKey, CancellationToken.None);
@@ -1297,7 +1297,7 @@ public sealed partial class PlayerPage : Page, IDisposable
         }, XamlRoot, ElementTheme.Dark, maxWidth: 480);
         try
         {
-            var result = await DialogKit.ShowAsync(dialog);
+            var result = await dialog.ShowAsync();
             if (result == ContentDialogResult.Primary)
             {
                 if (!App.PlayerOnly) App.Window.OpenAiSettings();
@@ -1351,7 +1351,7 @@ public sealed partial class PlayerPage : Page, IDisposable
             DefaultButton = ContentDialogButton.Primary
         }, root, ElementTheme.Dark, maxWidth: 460);
 
-        var res = await DialogKit.ShowAsync(dialog);
+        var res = await dialog.ShowAsync();
         if (res == ContentDialogResult.Secondary)
         {
             await Windows.System.Launcher.LaunchUriAsync(new Uri(AiSubtitleModels.BailianApiKeyConsoleUrl));
@@ -1756,7 +1756,7 @@ public sealed partial class PlayerPage : Page, IDisposable
             _onlineSubtitleDialog = dialog;
             try
             {
-                if (await DialogKit.ShowAsync(dialog) == ContentDialogResult.Primary && choices.SelectedItem is OnlineSubtitleTrack track)
+                if (await dialog.ShowAsync() == ContentDialogResult.Primary && choices.SelectedItem is OnlineSubtitleTrack track)
                     await ViewModel.SelectOnlineSubtitleAsync(track);
             }
             finally { _onlineSubtitleDialog = null; }
@@ -2208,7 +2208,7 @@ public sealed partial class PlayerPage : Page, IDisposable
                 Children = { list, input, regex, new StackPanel { Orientation = Orientation.Horizontal, Spacing = 8, Children = { add, remove } }, new StackPanel { Orientation = Orientation.Horizontal, Spacing = 8, Children = { import, export } }, error }
             }
         }, root, ElementTheme.Dark, maxWidth: 500);
-        if (await DialogKit.ShowAsync(dialog) != ContentDialogResult.Primary) return;
+        if (await dialog.ShowAsync() != ContentDialogResult.Primary) return;
         var revised = _danmaku with { BlockedWords = DanmakuBlockList.Words(rules), BlockedPatterns = DanmakuBlockList.Patterns(rules) };
         if (!DanmakuFilter.TryCreate(revised, out var configured, out _)) return;
         _danmaku = revised;
@@ -2383,7 +2383,7 @@ public sealed partial class PlayerPage : Page, IDisposable
         _ = DoSearchAsync();
         try
         {
-            if (await DialogKit.ShowAsync(dialog) == ContentDialogResult.Primary && IsLoaded && revision == _danmakuEpisodeRevision &&
+            if (await dialog.ShowAsync() == ContentDialogResult.Primary && IsLoaded && revision == _danmakuEpisodeRevision &&
                 resultList.SelectedItem is DanDanPlayEpisode picked)
             {
                 _localDanmakuOverride = null;
@@ -2834,7 +2834,7 @@ public sealed partial class PlayerPage : Page, IDisposable
         MotionService.SetFloatingVisible(CenterPlayHost, show, offsetY: 0, hiddenScale: 0.86f);
     }
 
-    private bool AnyFlyoutOpen() => DialogKit.HasActiveDialog || _openMenus.Any(menu => menu.IsOpen) ||
+    private bool AnyFlyoutOpen() => _openMenus.Any(menu => menu.IsOpen) ||
         _danmakuFlyout is { IsOpen: true } || _subtitleFlyout is { IsOpen: true } || _timingFlyout is { IsOpen: true } ||
         _sourceDialog is not null || _onlineSubtitleDialog is not null || _danmakuSearchDialog is not null ||
         _bilibiliLoginDialog is not null || _cloudLoginDialog is not null || _colorPromptDialog is not null || _liveGuide is not null;
@@ -2933,17 +2933,12 @@ public sealed partial class PlayerPage : Page, IDisposable
         _cloudLoginDialog = dialog;
         coordinator.Succeeded += OnCloudLoginSucceeded;
         panel.CloseRequested += (_, _) => dialog.Hide();
-        dialog.Opened += async (_, _) =>
+        try
         {
-            try { await coordinator.StartAsync(provider); }
-            catch (Exception ex)
-            {
-                ViewModel.QualityMessage = "登录面板无法打开：" + ex.Message;
-                dialog.Hide();
-            }
-        };
-        dialog.Closing += (_, _) => coordinator.Close();
-        try { await DialogKit.ShowAsync(dialog); }
+            var showing = dialog.ShowAsync();
+            await coordinator.StartAsync(provider);
+            await showing;
+        }
         catch (Exception ex) { ViewModel.QualityMessage = "登录面板无法打开：" + ex.Message; }
         finally
         {
@@ -2987,7 +2982,7 @@ public sealed partial class PlayerPage : Page, IDisposable
         _sourceDialog = dialog;
         try
         {
-            if (await DialogKit.ShowAsync(dialog) == ContentDialogResult.Primary && choices.SelectedItem is VodItem source)
+            if (await dialog.ShowAsync() == ContentDialogResult.Primary && choices.SelectedItem is VodItem source)
                 await ViewModel.SwitchSourceAsync(source);
         }
         catch (Exception ex) { ViewModel.StatusMessage = "来源切换失败：" + ex.Message; }

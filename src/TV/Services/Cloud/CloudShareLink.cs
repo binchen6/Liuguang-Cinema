@@ -49,9 +49,7 @@ internal sealed record CloudShareLink(CloudProviderKind Provider, string ShareId
         {
             var separator = pair.IndexOf('=');
             if (separator < 0 || !names.Contains(pair[..separator], StringComparer.OrdinalIgnoreCase)) continue;
-            string value;
-            try { value = Uri.UnescapeDataString(pair[(separator + 1)..]); }
-            catch (UriFormatException) { continue; }
+            var value = Uri.UnescapeDataString(pair[(separator + 1)..]);
             if (value.Length > 0) return value;
         }
         return string.Empty;

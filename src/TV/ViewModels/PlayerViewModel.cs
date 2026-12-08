@@ -250,7 +250,7 @@ public sealed partial class PlayerViewModel : ObservableObject, IDisposable
         !IsLivePlayback && !IsCasting && _services.Player.LastSnapshot.CanControlTimeline;
 
     internal bool IsSeekThumbnailDecodeDeferred() =>
-        !IsSeekThumbnailEligible() || _resolvedMedia is not { } media || !_services.Thumbnails.IsLiveDecodeAllowed(media, userInitiated: true);
+        !IsSeekThumbnailEligible() || _resolvedMedia is not { } media || !_services.Thumbnails.IsLiveDecodeAllowed(media);
 
     internal int GetSeekThumbnailDwellMs()
     {
@@ -328,7 +328,6 @@ public sealed partial class PlayerViewModel : ObservableObject, IDisposable
         // may still hold a reference to previous.Token and would otherwise throw ObjectDisposedException.
         try { previous.Cancel(); } catch (ObjectDisposedException) { }
         try { Interlocked.Exchange(ref _qualityCts, null)?.Cancel(); } catch (ObjectDisposedException) { }
-        _settingQuality = false;
         return (generation, cancellation);
     }
 
@@ -449,14 +448,11 @@ public sealed partial class PlayerViewModel : ObservableObject, IDisposable
             Lines.Clear();
             Episodes.Clear();
             _suppressSelection = true;
-            try
-            {
             foreach (var line in request.Lines) Lines.Add(line);
             SelectedLine = request.Lines.ElementAtOrDefault(request.LineIndex) ?? request.Lines.FirstOrDefault();
             if (SelectedLine is not null) foreach (var episode in SelectedLine.Episodes) Episodes.Add(episode);
             SelectedEpisode = SelectedLine?.Episodes.ElementAtOrDefault(request.EpisodeIndex) ?? SelectedLine?.Episodes.FirstOrDefault();
-            }
-            finally { _suppressSelection = false; }
+            _suppressSelection = false;
             UpdateNavigationState();
             _introSkipped = Timing.SkipIntroEnabled && Timing.IntroEndMs > 0 && request.StartPositionMs >= Math.Max(0, Timing.IntroEndMs - 750);
             var initialOutroMs = Timing.ResolveOutroStartMs(request.KnownDurationMs);
@@ -661,17 +657,11 @@ public sealed partial class PlayerViewModel : ObservableObject, IDisposable
     }
 
     /// <summary>离开播放器页面前调用：停播并等解码线程退出，避免交换链被销毁后 VLC 写帧导致进程崩溃。</summary>
-    public Task PrepareLeaveAsync() => PrepareLeaveAsync(forExit: false);
-
-    internal async Task PrepareLeaveAsync(bool forExit)
+    public async Task PrepareLeaveAsync()
     {
         var (generation, _) = BeginLoadOperation();
         _clockEpoch++;
         _timer.Stop();
-        _services.Thumbnails.CancelPrefetch();
-        _services.Thumbnails.MainPlaybackActive = false;
-        _services.Thumbnails.ReleaseSession();
-        _nextThumbnailPreparationMs = 0;
         await StopCastingAsync(resume: false);
         ResetVideoReady();
         ResetCloudSubtitles();
@@ -679,23 +669,7 @@ public sealed partial class PlayerViewModel : ObservableObject, IDisposable
         await StopRealtimeSubtitleAsync();
         SeekPreviewResetRequested?.Invoke(this, EventArgs.Empty);
         DanmakuCleared?.Invoke(this, EventArgs.Empty);
-        var entered = false;
-        if (forExit)
-        {
-            entered = await _loadGate.WaitAsync(TimeSpan.FromSeconds(2));
-            if (!entered)
-            {
-                // A stuck recovery/load is holding _loadGate; still stop playback within a strict bound so exit never hangs.
-                await _services.Player.StopAsync(TimeSpan.FromSeconds(3))
-                    .ConfigureAwait(ConfigureAwaitOptions.SuppressThrowing | ConfigureAwaitOptions.ContinueOnCapturedContext);
-                return;
-            }
-        }
-        else
-        {
-            await _loadGate.WaitAsync();
-            entered = true;
-        }
+        await _loadGate.WaitAsync();
         try
         {
             if (generation != _loadGeneration) return;
@@ -709,15 +683,15 @@ public sealed partial class PlayerViewModel : ObservableObject, IDisposable
                 OnPropertyChanged(nameof(HasMedia));
                 _hasPlayedMedia = false;
                 // Stop native decode threads BEFORE detaching custom video callbacks so vmem never dereferences torn-down state.
-                var stopTask = forExit
-                    ? _services.Player.StopAsync(TimeSpan.FromSeconds(3))
-                    : _services.StopPlayerAsync();
-                await Task.WhenAll(save, saveVolume, stopTask)
+                await Task.WhenAll(save, saveVolume, _services.StopPlayerAsync())
                     .ConfigureAwait(ConfigureAwaitOptions.SuppressThrowing | ConfigureAwaitOptions.ContinueOnCapturedContext);
                 CustomVideoOutputDetached?.Invoke();
                 ReleaseMedia(_resolvedMedia);
                 _resolvedMedia = null;
             }
+            _services.Thumbnails.MainPlaybackActive = false;
+            _services.Thumbnails.ReleaseSession();
+            _nextThumbnailPreparationMs = 0;
             _seek.Reset(PlaybackSeekCoordinator.NowMs(), currentSeekGeneration: _services.Player.LastSnapshot.SeekGeneration);
             CanSeekTimeline = false;
             _subtitleSpeedDebounceCts?.Cancel();
@@ -2067,19 +2041,6 @@ public sealed partial class PlayerViewModel : ObservableObject, IDisposable
             {
                 _refreshedSource = false;
                 _lineRecoveryAttempted = false;
-            }
-            if (snapshot.VideoConverterFailed && _services.Player.HasHdrSurface && !_nativeAdvancedColorFailed &&
-                !IsCasting && !request.IsIncomingCast && !_seek.ManualPaused)
-            {
-                _nativeAdvancedColorFailed = true;
-                Diagnostics.Log("原生 HDR 表面视频转换器创建失败，自动回退标准输出表面");
-                await _services.Player.DisableHdrOutputAsync(deadline.Token);
-                var fallback = _request.Copy();
-                fallback.StartPositionMs = ResumeCurrentPositionMs();
-                fallback.PreserveRequestedPosition = true;
-                fallback.Notice = "原生 HDR 表面不支持当前解码格式，已切换兼容输出。";
-                _ = LoadAsync(fallback);
-                return;
             }
             var decoderFailed = snapshot.DecoderFailureReported && _services.Player.HardwareDecoding;
             // libvlc keeps playing in software when the hardware decoder cannot be created, but with the two

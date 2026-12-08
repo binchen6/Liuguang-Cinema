@@ -20,7 +20,6 @@ public sealed record PlayerSnapshot(VLCState State, bool IsPlaying, long TimeMs,
     // The hardware decoder module itself failed, so libvlc silently fell back to software decoding while the
     // thread budget of the hardware path is still in effect. Only a software restart can fix the resulting starvation.
     internal bool HardwareDecoderUnavailable { get; init; }
-    internal bool VideoConverterFailed { get; init; }
     internal double RawFrameRate { get; init; }
     internal string AudioInfo { get; init; } = string.Empty;
     public int Volume { get; init; }
@@ -99,7 +98,6 @@ public sealed class PlayerService : IDisposable
     private long _audioTrackLostSinceMs;
     private long _nextAudioTrackRebindMs;
     private int _audioTrackRebindAttempts;
-    private long _audioStableSinceMs;
     private long _audioRebindSuccessCount;
     private long _pausedAtTickMs;
     private long _lastResumedAtTickMs;
@@ -113,7 +111,6 @@ public sealed class PlayerService : IDisposable
     private bool _desiredPaused;
     private int _decoderFailureReported;
     private int _hardwareDecoderUnavailable;
-    private int _videoConverterFailed;
     private long _lastAudioStarvationLogMs;
     private long _lastAudioPressureTickMs;
     private long _audioLateBurstWindowStartMs;
@@ -254,12 +251,6 @@ public sealed class PlayerService : IDisposable
             _videoOutputReady = true;
             Diagnostics.Log($"LibVLC initialized with VideoView swapchain, HDR surface={HasHdrSurface}");
         }
-        catch
-        {
-            _swapChainOptions = null;
-            _videoOutputReady = false;
-            throw;
-        }
         finally
         {
             Interlocked.Decrement(ref _stopping);
@@ -309,8 +300,6 @@ public sealed class PlayerService : IDisposable
             Interlocked.Exchange(ref _decoderFailureReported, 1);
         if (IsHardwareDecoderUnavailableLog(e.Module, e.Message))
             Interlocked.Exchange(ref _hardwareDecoderUnavailable, 1);
-        if (IsVideoConverterFailureLog(e.Module, e.Message))
-            Interlocked.Exchange(ref _videoConverterFailed, 1);
     }
 
     // Audio pipeline events per playback, reported periodically instead of one throttled line at a time:
@@ -421,12 +410,10 @@ public sealed class PlayerService : IDisposable
     {
         if (string.IsNullOrEmpty(message)) return false;
         if (module is "d3d11va" or "dxva2")
-            return message.Contains("Failed to create video decoder", StringComparison.OrdinalIgnoreCase) ||
+            return message.Contains("Unsupported bitdepth 10", StringComparison.OrdinalIgnoreCase) ||
+                   message.Contains("Failed to create video decoder", StringComparison.OrdinalIgnoreCase) ||
                    message.Contains("CreateDevice failed", StringComparison.OrdinalIgnoreCase) ||
-                   message.Contains("Could not get a valid video output", StringComparison.OrdinalIgnoreCase) ||
-                   message.Contains("Failed to open", StringComparison.OrdinalIgnoreCase) ||
-                   message.Contains("Using output format", StringComparison.OrdinalIgnoreCase) &&
-                       message.Contains("failed", StringComparison.OrdinalIgnoreCase);
+                   message.Contains("Could not get a valid video output", StringComparison.OrdinalIgnoreCase);
         if (module == "direct3d11")
             return message.Contains("Display creation failed", StringComparison.OrdinalIgnoreCase) ||
                    message.Contains("Could not get a valid video output", StringComparison.OrdinalIgnoreCase);
@@ -437,22 +424,9 @@ public sealed class PlayerService : IDisposable
     {
         if (string.IsNullOrEmpty(message)) return false;
         if (module is not ("d3d11va" or "dxva2")) return false;
-        // Note: "Unsupported bitdepth 10 for HEVC Main profile" is a routine d3d11va profile-enumeration warning
-        // logged right before LibVLC continues to HEVC Main10 (DX10) and succeeds. Only treat real decoder
-        // creation/device failures as hardware-decoder unavailability.
-        return message.Contains("Failed to create video decoder", StringComparison.OrdinalIgnoreCase) ||
-               message.Contains("CreateDevice failed", StringComparison.OrdinalIgnoreCase) ||
-               message.Contains("No decoder found", StringComparison.OrdinalIgnoreCase);
-    }
-
-    internal static bool IsVideoConverterFailureLog(string? module, string? message)
-    {
-        if (string.IsNullOrEmpty(message)) return false;
-        if (module == "main")
-            return message.Contains("Failed to create video converter", StringComparison.OrdinalIgnoreCase);
-        if (module == "chain")
-            return message.Contains("Too high level of recursion", StringComparison.OrdinalIgnoreCase);
-        return false;
+        return message.Contains("Unsupported bitdepth 10", StringComparison.OrdinalIgnoreCase) ||
+               message.Contains("Failed to create video decoder", StringComparison.OrdinalIgnoreCase) ||
+               message.Contains("CreateDevice failed", StringComparison.OrdinalIgnoreCase);
     }
 
     private void DisposeLibVlcCore()
@@ -599,7 +573,7 @@ public sealed class PlayerService : IDisposable
     public Task PlayAsync(PlaybackRequest request, CancellationToken cancellationToken = default) => PlayAsync(request, null, cancellationToken);
 
     internal Task PlayAsync(PlaybackRequest request, PlaybackTrackSelection? tracks, CancellationToken cancellationToken) =>
-        RunNativeCoreAsync(() => PlayCore(request, tracks, cancellationToken), cancellationToken);
+        RunNativeCoreAsync(async () => { await PlayCore(request, tracks, cancellationToken); return true; }, cancellationToken);
 
     private async Task PlayCore(PlaybackRequest request, PlaybackTrackSelection? tracks, CancellationToken cancellationToken)
     {
@@ -640,13 +614,11 @@ public sealed class PlayerService : IDisposable
         _audioTrackLostSinceMs = 0;
         _nextAudioTrackRebindMs = 0;
         _audioTrackRebindAttempts = 0;
-        _audioStableSinceMs = 0;
         Interlocked.Exchange(ref _pausedAtTickMs, 0);
         Interlocked.Exchange(ref _lastResumedAtTickMs, 0);
         Interlocked.Exchange(ref _lastAudioDeviceErrorTickMs, 0);
         Interlocked.Exchange(ref _decoderFailureReported, 0);
         Interlocked.Exchange(ref _hardwareDecoderUnavailable, 0);
-        Interlocked.Exchange(ref _videoConverterFailed, 0);
         Interlocked.Exchange(ref _lastAudioStarvationLogMs, 0);
         Interlocked.Exchange(ref _lastAudioPressureTickMs, 0);
         Interlocked.Exchange(ref _audioLateBurstWindowStartMs, 0);
@@ -750,7 +722,7 @@ public sealed class PlayerService : IDisposable
             {
                 try
                 {
-                    if (await media.Parse(MediaParseOptions.ParseNetwork, 500, cancellationToken).ConfigureAwait(false) == MediaParsedStatus.Done &&
+                    if (await media.Parse(MediaParseOptions.ParseNetwork, 1200, cancellationToken).ConfigureAwait(false) == MediaParsedStatus.Done &&
                         media.Tracks.Any(track => track.TrackType == TrackType.Video) &&
                         media.Tracks.All(track => track.TrackType != TrackType.Audio))
                     {
@@ -824,8 +796,7 @@ public sealed class PlayerService : IDisposable
         var volume = _mediaPlayer.Volume;
 
         var refreshTrackInfo = ++_snapshotReads <= 4 || _snapshotReads % 20 == 0 || audioTrack != previous.AudioTrack;
-        var readTracks = refreshTrackInfo || state == VLCState.Playing && !_audioDisabledByUser && audioTrack < 0 &&
-            (_snapshotReads <= 6 || _snapshot.AudioTracks.Count > 0 || _lastStableAudioTrack is not null);
+        var readTracks = refreshTrackInfo || state == VLCState.Playing && !_audioDisabledByUser && audioTrack < 0 && (_snapshotReads <= 6 || _snapshot.AudioTracks.Count > 0);
         var audio = readTracks ? DescribeTracks(_mediaPlayer.AudioTrackDescription) : _snapshot.AudioTracks;
         var subtitles = readTracks ? DescribeTracks(_mediaPlayer.SpuDescription) : _snapshot.SubtitleTracks;
         var recentResumeOrDeviceErr =
@@ -835,15 +806,11 @@ public sealed class PlayerService : IDisposable
         {
             _lastStableAudioTrack = matched;
             _audioTrackLostSinceMs = 0;
-            if (_audioStableSinceMs == 0) _audioStableSinceMs = nowTick;
-            else if (_audioTrackRebindAttempts > 0 && nowTick - _audioStableSinceMs >= 15_000)
-                _audioTrackRebindAttempts = 0;
         }
         else if (ShouldRebindDroppedAudioTrack(state, _audioDisabledByUser, audioTrack, _lastStableAudioTrack,
             audio.Count, _pendingTracks is not null, _audioTrackRebindAttempts, nowTick, ref _audioTrackLostSinceMs, _nextAudioTrackRebindMs,
             fastRecovery: recentResumeOrDeviceErr))
         {
-            _audioStableSinceMs = 0;
             _audioTrackRebindAttempts++;
             _nextAudioTrackRebindMs = nowTick + 10_000;
             _audioTrackLostSinceMs = 0;
@@ -883,8 +850,7 @@ public sealed class PlayerService : IDisposable
             AudioOnly = _audioOnly, Volume = volume, MediaGeneration = _playbackGeneration, PositionPending = positionPending,
             AudioInfo = _audioInfo, RawFrameRate = _rawFrameRate,
             DecoderFailureReported = Volatile.Read(ref _decoderFailureReported) != 0,
-            HardwareDecoderUnavailable = Volatile.Read(ref _hardwareDecoderUnavailable) != 0,
-            VideoConverterFailed = Volatile.Read(ref _videoConverterFailed) != 0
+            HardwareDecoderUnavailable = Volatile.Read(ref _hardwareDecoderUnavailable) != 0
         };
         if (previous.State != state || previous.AudioTrack != audioTrack || previous.Volume != volume ||
             previous.Rate != _snapshot.Rate || previous.MediaGeneration != _playbackGeneration)
@@ -1173,7 +1139,7 @@ public sealed class PlayerService : IDisposable
     private bool StopMedia(TimeSpan? stopTimeout)
     {
         ClearPendingControls();
-        if (_currentMedia is null && _currentMagnet is null && _currentInput is null) return true;
+        if (_currentMedia is null && _currentMagnet is null) return true;
         if (_mediaPlayer is not null)
             _mediaPlayer.Buffering -= OnBuffering;
         var current = _currentMedia;
@@ -1231,40 +1197,16 @@ public sealed class PlayerService : IDisposable
             [], [], -1, -1, null, _snapshot.Rate, Stopwatch.GetTimestamp(), string.Empty, _appliedSeekGeneration);
     }
 
-    public Task StopAsync() => StopAsync(null);
-
-    internal Task StopAsync(TimeSpan? stopTimeout)
+    public Task StopAsync()
     {
         lock (_stopSync)
         {
             if (_stopTask is { IsCompleted: false } pending) return pending;
             Interlocked.Increment(ref _stopping);
             _currentMagnet?.CancelReads();
-            var task = stopTimeout is { } timeout
-                ? StopBoundedAsync(timeout)
-                : RunNativeAsync(StopCore, CancellationToken.None);
+            var task = RunNativeAsync(StopCore, CancellationToken.None);
             _stopTask = ClearStoppingAsync(task);
             return _stopTask;
-        }
-    }
-
-    private async Task StopBoundedAsync(TimeSpan timeout)
-    {
-        using var gateTimeout = new CancellationTokenSource(timeout);
-        var entered = false;
-        try
-        {
-            await _nativeGate.WaitAsync(gateTimeout.Token).ConfigureAwait(false);
-            entered = true;
-            await Task.Run(() => StopMedia(timeout)).ConfigureAwait(false);
-        }
-        catch (OperationCanceledException)
-        {
-            Diagnostics.Log($"PlayerService 停止等待原生门锁超过 {timeout.TotalSeconds:0.#} 秒，跳过阻塞");
-        }
-        finally
-        {
-            if (entered) _nativeGate.Release();
         }
     }
 
@@ -1575,18 +1517,6 @@ public sealed class PlayerService : IDisposable
             {
                 token.ThrowIfCancellationRequested();
                 return action();
-            }
-            finally { _nativeGate.Release(); }
-        }, CancellationToken.None).ConfigureAwait(false);
-
-    private async Task RunNativeCoreAsync(Func<Task> action, CancellationToken token) =>
-        await Task.Run(async () =>
-        {
-            await _nativeGate.WaitAsync(token).ConfigureAwait(false);
-            try
-            {
-                token.ThrowIfCancellationRequested();
-                await action().ConfigureAwait(false);
             }
             finally { _nativeGate.Release(); }
         }, CancellationToken.None).ConfigureAwait(false);

@@ -329,55 +329,29 @@ public sealed class SpiderVodClient
 
     private async Task<CmsResponse> SendAsync(SourceSite site, string action, Dictionary<string, object?> parameters, CancellationToken cancellationToken)
     {
-        var maxAttempts = action is "home" or "category" or "search" ? 3 : 1;
-        for (var attempt = 0; attempt < maxAttempts; attempt++)
+        JsonElement data;
+        try
         {
-            JsonElement data;
-            try
-            {
-                data = await _runtime.SendAsync(site, action, parameters, cancellationToken).ConfigureAwait(false);
-            }
-            catch (Exception ex) when (_androidFallback is not null && AndroidCompatCmsFallback.IsNativeLibraryRequirement(ex))
-            {
-                // 闭源 ARM .so 防护站点（FishGuard 系等）：桌面端无法加载原生库时，
-                // 按影视仓/OK影视的通用做法尝试站方标准 MacCMS JSON 接口
-                var fallback = await _androidFallback.TryFetchAsync(site, action, parameters, cancellationToken).ConfigureAwait(false);
-                if (fallback is not null)
-                {
-                    Diagnostics.Log($"站点 {site.Key} 通过安卓兼容 CMS 兜底恢复 ({action})");
-                    return PostProcess(site, fallback, normalizePagination: false, action);
-                }
-                throw;
-            }
-            data = ReadObject(data);
-            if (!data.TryGetProperty("list", out _) && (action != "home" || !data.TryGetProperty("class", out _)))
-                throw new InvalidDataException("站点响应格式无法识别。");
-            var response = data.Deserialize<CmsResponse>(JsonUtil.Options)!;
-            var hasOnlyPlaceholders = IsLoadingPlaceholderOnly(response);
-            if (hasOnlyPlaceholders && attempt + 1 < maxAttempts)
-            {
-                Diagnostics.Log($"站点 {site.Key} 返回爬虫加载占位 ({action})，等待重试 #{attempt + 1}");
-                await Task.Delay(attempt == 0 ? 800 : 1500, cancellationToken).ConfigureAwait(false);
-                continue;
-            }
-            return PostProcess(site, response, normalizePagination: true, action);
+            data = await _runtime.SendAsync(site, action, parameters, cancellationToken).ConfigureAwait(false);
         }
-        return new CmsResponse();
+        catch (Exception ex) when (_androidFallback is not null && AndroidCompatCmsFallback.IsNativeLibraryRequirement(ex))
+        {
+            // 闭源 ARM .so 防护站点（FishGuard 系等）：桌面端无法加载原生库时，
+            // 按影视仓/OK影视的通用做法尝试站方标准 MacCMS JSON 接口
+            var fallback = await _androidFallback.TryFetchAsync(site, action, parameters, cancellationToken).ConfigureAwait(false);
+            if (fallback is not null)
+            {
+                Diagnostics.Log($"站点 {site.Key} 通过安卓兼容 CMS 兜底恢复 ({action})");
+                return PostProcess(site, fallback);
+            }
+            throw;
+        }
+        data = ReadObject(data);
+        if (!data.TryGetProperty("list", out _) && (action != "home" || !data.TryGetProperty("class", out _)))
+            throw new InvalidDataException("站点响应格式无法识别。");
+        var response = data.Deserialize<CmsResponse>(JsonUtil.Options)!;
+        return PostProcess(site, response, normalizePagination: true, action);
     }
-
-    internal static bool IsLoadingPlaceholderItem(VodItem? item)
-    {
-        if (item is null) return false;
-        var text = $"{item.Name} {item.Remarks}";
-        return text.Contains("爬虫正在加载", StringComparison.OrdinalIgnoreCase) ||
-               text.Contains("爬虫加载中", StringComparison.OrdinalIgnoreCase) ||
-               text.Contains("正在加载爬虫", StringComparison.OrdinalIgnoreCase) ||
-               (text.Contains("请稍后刷新", StringComparison.OrdinalIgnoreCase) && text.Contains("加载", StringComparison.OrdinalIgnoreCase)) ||
-               (text.Contains("spider", StringComparison.OrdinalIgnoreCase) && text.Contains("loading", StringComparison.OrdinalIgnoreCase));
-    }
-
-    internal static bool IsLoadingPlaceholderOnly(CmsResponse? response) =>
-        response is { List.Count: > 0 } && response.List.All(IsLoadingPlaceholderItem);
 
     internal static CmsResponse PostProcess(SourceSite site, CmsResponse response, bool normalizePagination = false, string? action = null)
     {
@@ -391,10 +365,7 @@ public sealed class SpiderVodClient
         }
         response.Categories ??= [];
         response.List ??= [];
-        var rawCount = response.List.Count;
-        response.List.RemoveAll(static item => item is null || IsLoadingPlaceholderItem(item));
-        if (response.List.Count != rawCount && response.Total == rawCount)
-            response.Total = response.List.Count;
+        response.List.RemoveAll(static item => item is null);
         if (action == "category" && site.Api.Equals("csp_AppYQK", StringComparison.OrdinalIgnoreCase) &&
             response.Total == response.List.Count) response.PageCount = 1;
         response.Categories.RemoveAll(static item => item is null);

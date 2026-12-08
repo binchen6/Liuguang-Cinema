@@ -48,7 +48,6 @@ public sealed partial class CloudMediaProxy : IDisposable
         }
 
         public CloudPlayResult Result { get; set; }
-        public string? Id { get; init; }
         public CloudProviderKind? Provider { get; }
         public int Threads { get; }
         public int ChunkSize { get; }
@@ -122,7 +121,6 @@ public sealed partial class CloudMediaProxy : IDisposable
     private CloudBlockCache? _activeBlockCache;
     private readonly CancellationTokenSource _cts = new();
     private readonly HttpClient _http;
-    private readonly HttpClient _publicHttp;
     private readonly Func<bool> _cleanHls;
     private readonly Func<bool> _smartPrefetch;
     private long _nextSweepAt;
@@ -145,18 +143,6 @@ public sealed partial class CloudMediaProxy : IDisposable
         };
         if (dns is not null) handler.ConnectCallback = dns.ConnectAsync;
         _http = new HttpClient(handler) { Timeout = Timeout.InfiniteTimeSpan };
-        _publicHttp = new HttpClient(new SocketsHttpHandler
-        {
-            ConnectTimeout = TimeSpan.FromSeconds(10),
-            PooledConnectionLifetime = TimeSpan.FromMinutes(6),
-            PooledConnectionIdleTimeout = TimeSpan.FromMinutes(3),
-            MaxConnectionsPerServer = 12,
-            EnableMultipleHttp2Connections = true,
-            AutomaticDecompression = DecompressionMethods.None,
-            AllowAutoRedirect = false,
-            UseCookies = false,
-            ConnectCallback = SourceHttpClient.ConnectPublicAsync
-        }) { Timeout = Timeout.InfiniteTimeSpan };
         _listener.Start();
         _authority = $"127.0.0.1:{((IPEndPoint)_listener.LocalEndpoint).Port}";
         BaseUrl = $"http://{_authority}/";
@@ -490,7 +476,6 @@ public sealed partial class CloudMediaProxy : IDisposable
             now.AddHours(4), manifest, refresh, cleanup)
         {
             PreserveTimeline = preserveTimeline,
-            Id = id,
             IsDashBase = isDashBase,
             IsLive = isLive
         };
@@ -1095,15 +1080,13 @@ public sealed partial class CloudMediaProxy : IDisposable
     {
         lock (session.Sync)
         {
-            if (session.Released) throw new OperationCanceledException("媒体会话已释放。");
             if (session.BlockCache is not null) return session.BlockCache;
             var gate = session.Provider is { } provider ? _gates.GetOrAdd(provider, _ => new SemaphoreSlim(6)) : _mediaRangeGate;
             var isAudioTrack = contentType.StartsWith("audio/", StringComparison.OrdinalIgnoreCase);
             var maxCacheBytes = isAudioTrack
                 ? CloudBlockCache.DefaultAudioMaxCacheBytes
                 : (int)Math.Clamp(Volatile.Read(ref _dynamicMaxOwnerCacheBytes), 24L * 1024 * 1024, MaxOwnerHlsSegmentCacheBytes);
-            session.BlockCache = new CloudBlockCache(SourceHttpClient.IsPublicHttpAddress(origin) ? _publicHttp : _http,
-                origin, resolved, headers, totalLength, contentType, entityTag,
+            session.BlockCache = new CloudBlockCache(_http, origin, resolved, headers, totalLength, contentType, entityTag,
                 blockSize, session.Threads, gate, session.Refresh,
                 (nextUri, nextHeaders, refreshedResult) =>
                 {
@@ -1583,14 +1566,13 @@ public sealed partial class CloudMediaProxy : IDisposable
                 if (!name.Equals("Host", StringComparison.OrdinalIgnoreCase) && !name.Equals("Range", StringComparison.OrdinalIgnoreCase))
                     request.Headers.TryAddWithoutValidation(name, value);
             if (range is not null) request.Headers.TryAddWithoutValidation("Range", range);
-            var response = await (SourceHttpClient.IsPublicHttpAddress(origin) ? _publicHttp : _http)
-                .SendAsync(request, HttpCompletionOption.ResponseHeadersRead, deadline.Token).ConfigureAwait(false);
+            var response = await _http.SendAsync(request, HttpCompletionOption.ResponseHeadersRead, deadline.Token).ConfigureAwait(false);
             if ((int)response.StatusCode is not (301 or 302 or 303 or 307 or 308) || response.Headers.Location is null)
                 return (response, uri, scoped);
             using (response)
             {
                 if (count >= 7 || !Uri.TryCreate(uri, response.Headers.Location, out var target) || target.Scheme is not ("http" or "https") ||
-                    target.UserInfo.Length > 0 || SourceHttpClient.IsPublicHttpAddress(origin) && !SourceHttpClient.IsPublicHttpAddress(target))
+                    target.UserInfo.Length > 0)
                     throw new InvalidDataException("媒体重定向无效。");
                 if (uri.Scheme == "https" && target.Scheme == "http")
                 {
@@ -1652,9 +1634,7 @@ public sealed partial class CloudMediaProxy : IDisposable
         {
             var raw = baseUrl.Value.Trim();
             if (string.IsNullOrEmpty(raw) || raw.StartsWith(BaseUrl, StringComparison.Ordinal)) continue;
-            if (!Uri.TryCreate(baseUri, raw, out var resolved) || !MediaRequestHeaders.IsHttpAddress(resolved) ||
-                SourceHttpClient.IsPublicHttpAddress(original) && !SourceHttpClient.IsPublicHttpAddress(resolved))
-                throw new InvalidDataException("DASH 清单包含未通过公网安全校验的地址。");
+            if (!Uri.TryCreate(baseUri, raw, out var resolved) || !MediaRequestHeaders.IsHttpAddress(resolved)) continue;
             if (!Uri.TryCreate(raw, UriKind.Absolute, out _) && MediaRequestHeaders.SameOrigin(baseUri, resolved) &&
                 string.IsNullOrEmpty(resolved.Query) && !string.IsNullOrEmpty(baseUri.Query))
                 resolved = new UriBuilder(resolved) { Query = baseUri.Query }.Uri;
@@ -1684,8 +1664,7 @@ public sealed partial class CloudMediaProxy : IDisposable
         string Resolve(string value, bool isPngWrappedSegment = false, bool trackSegment = false)
         {
             if (string.IsNullOrWhiteSpace(value) || value.StartsWith("data:", StringComparison.OrdinalIgnoreCase)) return value;
-            if (!Uri.TryCreate(baseUri, value, out var uri) || !MediaRequestHeaders.IsHttpAddress(uri) ||
-                SourceHttpClient.IsPublicHttpAddress(original) && !SourceHttpClient.IsPublicHttpAddress(uri))
+            if (!Uri.TryCreate(baseUri, value, out var uri) || !MediaRequestHeaders.IsHttpAddress(uri))
                 throw new InvalidDataException("播放列表中包含无效的媒体地址。");
             if (!Uri.TryCreate(value, UriKind.Absolute, out _) && MediaRequestHeaders.SameOrigin(baseUri, uri) &&
                 string.IsNullOrEmpty(uri.Query) && !string.IsNullOrEmpty(baseUri.Query))
@@ -1771,7 +1750,7 @@ public sealed partial class CloudMediaProxy : IDisposable
 
         if (enableLookahead && segmentIds.Count > 1)
         {
-            var ownerId = session.Id ?? _sessions.FirstOrDefault(pair => ReferenceEquals(pair.Value, session)).Key;
+            var ownerId = _sessions.FirstOrDefault(pair => ReferenceEquals(pair.Value, session)).Key;
             var allLinks = new HlsSegmentLink[segmentIds.Count];
             for (var i = 0; i < segmentIds.Count; i++)
                 allLinks[i] = new(segmentIds[i], i < segmentDurations.Count ? segmentDurations[i] : 4, mediaSequence + i);
@@ -2046,7 +2025,6 @@ public sealed partial class CloudMediaProxy : IDisposable
         foreach (var id in _segmentPrefetches.Keys.ToArray()) ReleaseSegmentEntry(id);
         _segmentPrefetches.Clear();
         _http.Dispose();
-        _publicHttp.Dispose();
         _mediaRangeGate.Dispose();
         _hlsPrefetchGate.Dispose();
         _previewGate.Dispose();

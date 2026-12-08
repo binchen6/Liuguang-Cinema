@@ -32,7 +32,6 @@ public sealed class SourceRecoveryService(AppServices services)
             Native.ShortDramaVodProvider.Supports(site) ||
             Native.HtmlVodProvider.Supports(site) ||
             Native.BilibiliVodProvider.Supports(site) ||
-            Native.AndroidAppVodProvider.Supports(site) ||
             Native.UniversalProtocolVodProvider.Supports(site))
             return 0;
         if (Spider.JsSpiderClient.Supports(site) || Spider.PySpiderClient.Supports(site))

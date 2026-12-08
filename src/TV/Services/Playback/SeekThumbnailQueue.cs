@@ -56,14 +56,12 @@ internal sealed class SeekThumbnailQueue(Action<SeekThumbnail> display, Action? 
     {
         using (request)
         {
-            var lastSucceeded = false;
             try
             {
                 var fastRetriedBucket = -1L;
                 while (Provider is { } provider && mediaGeneration == _mediaGeneration &&
                     (_target != _displayed || _duration != _displayedDuration || _displayedGeneration != mediaGeneration || _visualCleared))
                 {
-                    lastSucceeded = false;
                     var bucket = _target;
                     var duration = _duration;
                     var dwellMs = DwellDelayMs?.Invoke() ?? 0;
@@ -93,7 +91,6 @@ internal sealed class SeekThumbnailQueue(Action<SeekThumbnail> display, Action? 
                         _displayed = bucket;
                         _displayedDuration = duration;
                         _displayedGeneration = mediaGeneration;
-                        lastSucceeded = true;
                         display(frame);
                     }
                     else if (frame is null && IsDecodeDeferred?.Invoke() == true)
@@ -117,7 +114,7 @@ internal sealed class SeekThumbnailQueue(Action<SeekThumbnail> display, Action? 
                 if (ReferenceEquals(_active, request))
                 {
                     _active = null;
-                    _retryAfterMs = lastSucceeded ? 0 : Environment.TickCount64 + 1500;
+                    _retryAfterMs = Environment.TickCount64 + 1500;
                 }
             }
         }

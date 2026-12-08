@@ -53,20 +53,14 @@ final class PortableNativeCryptoRewriter {
             if (!changed[0]) return false;
             replacement = writer.toByteArray();
         } catch (RuntimeException malformed) { throw new IOException("Invalid native bridge metadata", malformed); }
-        Path temporary = Files.createTempFile(source.toPath().getParent(), "crypto-", ".tmp");
+        Path temporary = Files.createTempFile(source.toPath().getParent(), "crypto-", ".jar");
         try {
             try (var input = new ZipFile(source); var output = new ZipOutputStream(Files.newOutputStream(temporary))) {
-                long[] expanded = {0};
                 for (var entry : Collections.list(input.entries())) {
-                    ArchiveSafety.validateEntryName(entry.getName());
                     if (entry.isDirectory()) continue;
                     output.putNextEntry(new ZipEntry(entry.getName()));
-                    if (entry.getName().equals(OWNER + ".class")) {
-                        ArchiveSafety.accountBytes(expanded, replacement.length);
-                        output.write(replacement);
-                    } else {
-                        ArchiveSafety.copyEntry(input, entry, output, expanded);
-                    }
+                    if (entry.getName().equals(OWNER + ".class")) output.write(replacement);
+                    else try (var stream = input.getInputStream(entry)) { stream.transferTo(output); }
                     output.closeEntry();
                 }
             }

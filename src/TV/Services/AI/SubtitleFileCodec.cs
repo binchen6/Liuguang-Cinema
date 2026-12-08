@@ -33,8 +33,6 @@ public static partial class SubtitleFileCodec
         var bytes = File.ReadAllBytes(filePath);
         if (bytes.Length >= 3 && bytes[0] == 0xEF && bytes[1] == 0xBB && bytes[2] == 0xBF)
             return Encoding.UTF8.GetString(bytes, 3, bytes.Length - 3);
-        if (bytes.Length >= 4 && bytes[0] == 0xFF && bytes[1] == 0xFE && bytes[2] == 0 && bytes[3] == 0)
-            return Encoding.UTF32.GetString(bytes, 4, bytes.Length - 4);
         if (bytes.Length >= 2 && bytes[0] == 0xFF && bytes[1] == 0xFE)
             return Encoding.Unicode.GetString(bytes, 2, bytes.Length - 2);
         if (bytes.Length >= 2 && bytes[0] == 0xFE && bytes[1] == 0xFF)
@@ -59,8 +57,7 @@ public static partial class SubtitleFileCodec
         foreach (var block in blocks)
         {
             var lines = block.Split('\n', StringSplitOptions.RemoveEmptyEntries);
-            if (lines.Length == 0 || lines[0].StartsWith("NOTE", StringComparison.OrdinalIgnoreCase) ||
-                lines[0].StartsWith("STYLE", StringComparison.OrdinalIgnoreCase) || lines[0].StartsWith("REGION", StringComparison.OrdinalIgnoreCase)) continue;
+            if (lines.Length == 0) continue;
             var timeLineIndex = -1;
             for (var i = 0; i < Math.Min(lines.Length, 3); i++)
             {
@@ -105,7 +102,7 @@ public static partial class SubtitleFileCodec
             if (parts.Length < 10) continue;
             var start = ParseAssTime(parts[1].Trim());
             var end = ParseAssTime(parts[2].Trim());
-            if (end <= start || AssDrawingPattern().IsMatch(parts[9])) continue;
+            if (end <= start) continue;
             var body = AssTagPattern().Replace(parts[9], string.Empty)
                 .Replace("\\N", "\n", StringComparison.OrdinalIgnoreCase)
                 .Replace("\\h", " ", StringComparison.OrdinalIgnoreCase)
@@ -427,17 +424,8 @@ public static partial class SubtitleFileCodec
     {
         var normalized = value.Trim().Replace(',', '.');
         var parts = normalized.Split(':');
-        if (parts.Length is 2 or 3 &&
-            int.TryParse(parts[0], NumberStyles.None, CultureInfo.InvariantCulture, out var first) &&
-            int.TryParse(parts[^2], NumberStyles.None, CultureInfo.InvariantCulture, out var minutes) &&
-            double.TryParse(parts[^1], NumberStyles.Float, CultureInfo.InvariantCulture, out var seconds))
-        {
-            var hours = parts.Length == 3 ? first : 0;
-            if (parts.Length == 2) minutes = first;
-            if (hours >= 0 && minutes >= 0 && (parts.Length == 2 || minutes < 60) && seconds is >= 0 and < 60)
-                return TimeSpan.FromHours(hours) + TimeSpan.FromMinutes(minutes) + TimeSpan.FromSeconds(seconds);
-        }
-        return TimeSpan.Zero;
+        if (parts.Length == 2) normalized = "00:" + normalized;
+        return TimeSpan.TryParse(normalized, CultureInfo.InvariantCulture, out var ts) ? ts : TimeSpan.Zero;
     }
 
     private static TimeSpan ParseAssTime(string value)
@@ -451,9 +439,6 @@ public static partial class SubtitleFileCodec
 
     [GeneratedRegex(@"<[^>]+>", RegexOptions.CultureInvariant)]
     private static partial Regex HtmlTagPattern();
-
-    [GeneratedRegex(@"\{[^}]*\\p[1-9][0-9]*[^}]*\}", RegexOptions.CultureInvariant)]
-    private static partial Regex AssDrawingPattern();
 
     [GeneratedRegex(@"\{[^}]*\}", RegexOptions.CultureInvariant)]
     private static partial Regex AssTagPattern();
