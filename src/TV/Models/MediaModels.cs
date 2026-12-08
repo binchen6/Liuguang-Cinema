@@ -41,12 +41,17 @@ public sealed class VodItem
         set => _enrichedRating = value;
     }
     [JsonIgnore] public string? CloudProvider { get; set; }
-    [JsonIgnore] public List<SourceShareEntry> SourceShares { get; } = [];
+    [JsonIgnore] public List<SourceShareEntry> SourceShares { get; private set; } = [];
     [JsonIgnore] public bool HasSourceShares => SourceShares.Count != 0;
     [JsonIgnore] public string BestPicture => string.IsNullOrWhiteSpace(Picture) ? DoubanPicture ?? string.Empty : Picture;
     [JsonIgnore] public string Description => string.IsNullOrWhiteSpace(Content) ? Blurb : Content;
 
-    public VodItem Copy() => (VodItem)MemberwiseClone();
+    public VodItem Copy()
+    {
+        var copy = (VodItem)MemberwiseClone();
+        copy.SourceShares = [.. SourceShares];
+        return copy;
+    }
 }
 
 public sealed record SourceShareEntry(string Name, Uri Address, string Status);
@@ -169,7 +174,8 @@ public sealed class PlaybackRequest
         PreviewUrl = PreviewUrl,
         PreviewHeaders = PreviewHeaders is null ? null : new(PreviewHeaders, StringComparer.OrdinalIgnoreCase),
         MainVideoHeight = MainVideoHeight,
-        MagnetApproved = MagnetApproved
+        MagnetApproved = MagnetApproved,
+        Magnet = Magnet
     };
 }
 

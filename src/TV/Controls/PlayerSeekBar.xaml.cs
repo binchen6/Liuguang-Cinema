@@ -253,7 +253,7 @@ public sealed partial class PlayerSeekBar : UserControl
         }
         catch { }
         using var stream = bitmap.PixelBuffer.AsStream();
-        stream.Write(source, 0, source.Length);
+        stream.Write(source, 0, (int)Math.Min((long)bitmap.PixelBuffer.Capacity, source.LongLength));
     }
 
     private void ClearDisplayedThumbnail()

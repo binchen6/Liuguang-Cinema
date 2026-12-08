@@ -128,15 +128,17 @@ internal sealed class SeekThumbnailService : IDisposable
     internal volatile bool AudioPipelineUnderPressure;
     internal volatile int ActiveMainVideoHeight;
 
-    private sealed class Capture(long targetMs, long toleranceMs, int mediaEpoch)
+    private sealed class Capture(long targetMs, long toleranceMs, int mediaEpoch, long fallbackSegmentStartMs = -1)
     {
         internal long TargetMs { get; } = targetMs;
         internal long ToleranceMs { get; } = toleranceMs;
         internal int MediaEpoch { get; } = mediaEpoch;
+        internal long FallbackSegmentStartMs { get; } = fallbackSegmentStartMs;
         internal long StartedTick { get; } = Stopwatch.GetTimestamp();
         internal long FirstDecodedMs = -1;
         internal long LastDecodedMs = -1;
         internal int DecodedFrames;
+        internal byte[]? PendingFallbackPixels;
         internal volatile bool SeekIssued;
         internal TaskCompletionSource<SeekThumbnail> Result { get; } = new(TaskCreationOptions.RunContinuationsAsynchronously);
     }
@@ -163,9 +165,8 @@ internal sealed class SeekThumbnailService : IDisposable
     private readonly SemaphoreSlim _gate = new(1, 1);
     private readonly SourceHttpClient _http;
     private readonly bool _ownsHttp;
-    private string? _previewPlaylistUrl;
-    private string? _previewPlaylistText;
-    private Uri? _previewPlaylistUri;
+    private sealed record PreviewPlaylist(string CaptureUrl, string Text, Uri FinalUri);
+    private volatile PreviewPlaylist? _previewPlaylist;
     private readonly object _cacheSync = new();
     private readonly Dictionary<string, LinkedListNode<(string Key, string Url, SeekThumbnail Frame)>> _cache = new(StringComparer.Ordinal);
     private readonly LinkedList<(string Key, string Url, SeekThumbnail Frame)> _lru = [];
@@ -222,7 +223,8 @@ internal sealed class SeekThumbnailService : IDisposable
         if (_disposed || !IsSupported(request) || positionMs < 0) return false;
         var bucketMs = QuantizeBucketMs(positionMs, durationMs);
         if (TryGetCached(BuildKey(request.Url, bucketMs), out frame) &&
-            IsFrameTimestampUsable(frame!.TimestampMs, positionMs, ToleranceMs(durationMs))) return true;
+            (IsFrameTimestampUsable(frame!.TimestampMs, positionMs, ToleranceMs(durationMs)) ||
+             QuantizeBucketMs(frame.TimestampMs, durationMs) == bucketMs)) return true;
         frame = null;
         return false;
     }
@@ -308,7 +310,9 @@ internal sealed class SeekThumbnailService : IDisposable
         var neighborGeneration = CancelNeighborPrefetch();
         var bucketMs = QuantizeBucketMs(positionMs, durationMs);
         var key = BuildKey(request.Url, bucketMs);
-        if (TryGetCached(key, out var cached) && IsFrameTimestampUsable(cached!.TimestampMs, positionMs, ToleranceMs(durationMs)))
+        if (TryGetCached(key, out var cached) &&
+            (IsFrameTimestampUsable(cached!.TimestampMs, positionMs, ToleranceMs(durationMs)) ||
+             QuantizeBucketMs(cached.TimestampMs, durationMs) == bucketMs))
         {
             ScheduleNeighborPrefetch(request, bucketMs, durationMs, neighborGeneration);
             return cached;
@@ -331,7 +335,9 @@ internal sealed class SeekThumbnailService : IDisposable
         try
         {
             if (_disposed) return null;
-            if (TryGetCached(key, out cached) && IsFrameTimestampUsable(cached!.TimestampMs, positionMs, ToleranceMs(durationMs)))
+            if (TryGetCached(key, out cached) &&
+                (IsFrameTimestampUsable(cached!.TimestampMs, positionMs, ToleranceMs(durationMs)) ||
+                 QuantizeBucketMs(cached.TimestampMs, durationMs) == bucketMs))
             {
                 completed = true;
                 return cached;
@@ -383,6 +389,10 @@ internal sealed class SeekThumbnailService : IDisposable
     {
         if (_disposed || _disabled || durationMs <= 0 || generation != Volatile.Read(ref _neighborGeneration) ||
             !IsLiveDecodeAllowed(request)) return;
+        // Avoid background neighbor downloads on heavy single-rendition online streams during active playback.
+        var captureUrl = ResolveCaptureUrl(request);
+        var isLocal = Uri.TryCreate(captureUrl, UriKind.Absolute, out var uri) && uri.IsFile;
+        if (!isLocal && MainPlaybackActive && IsHeavySingleRendition(request)) return;
         var owner = CancellationTokenSource.CreateLinkedTokenSource(_lifetimeToken);
         CancellationTokenSource? previous;
         lock (_neighborPrefetchSync)
@@ -474,9 +484,7 @@ internal sealed class SeekThumbnailService : IDisposable
     {
         if (_disposed) return;
         CancelNeighborPrefetch();
-        _previewPlaylistUrl = null;
-        _previewPlaylistText = null;
-        _previewPlaylistUri = null;
+        _previewPlaylist = null;
         lock (_cacheSync)
         {
             _cacheVersion++;
@@ -546,17 +554,29 @@ internal sealed class SeekThumbnailService : IDisposable
     private async Task<HlsPreviewSegment?> ResolveHlsPreviewSegmentAsync(PlaybackRequest request, string captureUrl,
         IReadOnlyDictionary<string, string> headers, long targetMs, CancellationToken token)
     {
-        if (!Uri.TryCreate(captureUrl, UriKind.Absolute, out var playlistUri) || playlistUri.Scheme is not ("http" or "https") ||
-            string.IsNullOrWhiteSpace(request.PreviewUrl) && !HlsManifest.IsPlaylist(captureUrl, null)) return null;
+        if (!Uri.TryCreate(captureUrl, UriKind.Absolute, out var playlistUri) || playlistUri.Scheme is not ("http" or "https")) return null;
+        var mayBeHls = !string.IsNullOrWhiteSpace(request.PreviewUrl) ||
+            HlsManifest.IsPlaylist(captureUrl, null) ||
+            request.HlsVodTimelineProvider is not null;
+        if (!mayBeHls) return null;
         try
         {
-            if (!string.Equals(_previewPlaylistUrl, captureUrl, StringComparison.Ordinal) ||
-                _previewPlaylistText is null || _previewPlaylistUri is null)
+            var preview = _previewPlaylist;
+            if (preview is null || !string.Equals(preview.CaptureUrl, captureUrl, StringComparison.Ordinal))
             {
                 async Task<HttpPayload?> ReadPlaylistAsync(string url, IReadOnlyDictionary<string, string> requestHeaders)
                 {
-                    var payload = await _http.GetBytesAsync(url, requestHeaders, maxBytes: 1024 * 1024,
-                        cancellationToken: token, scopeRedirectHeaders: true, requestTimeout: TimeSpan.FromMilliseconds(1500)).ConfigureAwait(false);
+                    IReadOnlyDictionary<string, string> effectiveHeaders = requestHeaders;
+                    if (Uri.TryCreate(url, UriKind.Absolute, out var targetUri) && targetUri.IsLoopback)
+                    {
+                        var copy = new Dictionary<string, string>(requestHeaders, StringComparer.OrdinalIgnoreCase)
+                        {
+                            ["User-Agent"] = PreviewUserAgent
+                        };
+                        effectiveHeaders = copy;
+                    }
+                    var payload = await _http.GetBytesAsync(url, effectiveHeaders, maxBytes: 1024 * 1024,
+                        cancellationToken: token, scopeRedirectHeaders: true, requestTimeout: TimeSpan.FromMilliseconds(2000)).ConfigureAwait(false);
                     var text = Encoding.UTF8.GetString(payload.Content);
                     return HlsManifest.IsManifest(text) ? payload : null;
                 }
@@ -575,11 +595,10 @@ internal sealed class SeekThumbnailService : IDisposable
                 }
                 var selected = HlsManifest.FindPreviewSegment(text, payload.FinalUri, targetMs);
                 if (selected is null) return null;
-                _previewPlaylistUrl = captureUrl;
-                _previewPlaylistText = text;
-                _previewPlaylistUri = payload.FinalUri;
+                _previewPlaylist = new PreviewPlaylist(captureUrl, text, payload.FinalUri);
+                preview = _previewPlaylist;
             }
-            return HlsManifest.FindPreviewSegment(_previewPlaylistText, _previewPlaylistUri, targetMs);
+            return preview is null ? null : HlsManifest.FindPreviewSegment(preview.Text, preview.FinalUri, targetMs);
         }
         catch (Exception ex) when (ex is HttpRequestException or IOException or OperationCanceledException or
             TimeoutException or InvalidDataException or ObjectDisposedException)
@@ -602,12 +621,8 @@ internal sealed class SeekThumbnailService : IDisposable
         var captureUrl = ResolveCaptureUrl(request);
         IReadOnlyDictionary<string, string> captureHeaders = ResolveCaptureHeaders(request);
         var isLocal = Uri.TryCreate(captureUrl, UriKind.Absolute, out var uri) && uri.IsFile;
-        var reuseWarm = allowWarmRetry && isLocal &&
-            string.Equals(_activeCaptureUrl, captureUrl, StringComparison.Ordinal) &&
-            core.ActiveMedia is not null &&
-            player.State is VLCState.Playing or VLCState.Paused;
         HlsPreviewSegment? segment = null;
-        if (!reuseWarm)
+        if (!isLocal)
         {
             segment = await ResolveHlsPreviewSegmentAsync(request, captureUrl, captureHeaders, targetMs, token).ConfigureAwait(false);
             if (segment is not null && Uri.TryCreate(segment.Url, UriKind.Absolute, out var segmentUri))
@@ -616,6 +631,11 @@ internal sealed class SeekThumbnailService : IDisposable
                 captureUrl = segment.Url;
             }
         }
+        var reuseWarm = allowWarmRetry && segment is null &&
+            string.Equals(_activeCaptureUrl, captureUrl, StringComparison.Ordinal) &&
+            core.ActiveMedia is not null &&
+            player.State is VLCState.Playing or VLCState.Paused &&
+            (isLocal || player.IsSeekable);
 
         if (!reuseWarm && !await StopActiveMediaAsync().ConfigureAwait(false)) return null;
         if (_core is not { } active) return null;
@@ -627,7 +647,8 @@ internal sealed class SeekThumbnailService : IDisposable
         var localTargetMs = Math.Max(0, targetMs - (segment?.StartMs ?? 0));
         Volatile.Write(ref core.TimelineOffsetMs, segment?.StartMs ?? 0);
         if (!reuseWarm) Volatile.Write(ref core.TimeMs, -1);
-        var capture = new Capture(targetMs, toleranceMs, mediaEpoch);
+        var fallbackSegStart = segment is not null && IsFrameTimestampUsable(segment.StartMs, targetMs, toleranceMs) ? segment.StartMs : -1L;
+        var capture = new Capture(targetMs, toleranceMs, mediaEpoch, fallbackSegStart);
         _capture = capture;
         var retryColdAfterWarmFailure = false;
         try
@@ -651,8 +672,9 @@ internal sealed class SeekThumbnailService : IDisposable
             media.AddOption(":no-spu");
             media.AddOption(":no-osd");
             media.AddOption(":no-video-title-show");
+            var isHlsPlaylist = HlsManifest.IsPlaylist(captureUrl, null) || (segment is null && request.HlsVodTimelineProvider is not null);
             var useHardware = Math.Max(request.MainVideoHeight, ActiveMainVideoHeight) >= 1440 && segment is null &&
-                !HlsManifest.IsPlaylist(captureUrl, null) &&
+                !isHlsPlaylist && !VideoColorCompatibility.IsTenBitColor(request.ColorKind) &&
                 (Path.GetExtension(uri?.AbsolutePath) ?? string.Empty).ToLowerInvariant() is not ".ts" and not ".m2ts";
             player.EnableHardwareDecoding = useHardware;
             media.AddOption(useHardware ? ":avcodec-hw=any" : ":avcodec-hw=none");
@@ -669,7 +691,7 @@ internal sealed class SeekThumbnailService : IDisposable
             media.AddOption(":swscale-mode=0");
             media.AddOption(":network-caching=450");
             media.AddOption(":file-caching=250");
-            var deferSeek = !isLocal && segment is null && localTargetMs > 0 && !HlsManifest.IsPlaylist(captureUrl, null);
+            var deferSeek = !isLocal && segment is null && localTargetMs > 0 && !isHlsPlaylist;
             if (localTargetMs > 0 && !deferSeek)
                 media.AddOption(":start-time=" + (localTargetMs / 1000d).ToString("F3", CultureInfo.InvariantCulture));
             var isLoopback = Uri.TryCreate(captureUrl, UriKind.Absolute, out var playbackUri) && playbackUri.IsLoopback;
@@ -700,8 +722,24 @@ internal sealed class SeekThumbnailService : IDisposable
                         throw new TimeoutException("预览输入未能进入可定位状态。");
                     await Task.Delay(15, token).ConfigureAwait(false);
                 }
+                Volatile.Write(ref core.TimeMs, -1);
+                SetCaptureRate(player, CatchUpRate);
                 player.Time = targetMs;
                 capture.SeekIssued = true;
+            }
+            else if (segment is null && localTargetMs > 500 && !isLocal)
+            {
+                // HLS/non-deferred remote inputs may land at the segment/keyframe start several seconds before targetMs;
+                // apply catch-up rate once Playing so the decoder crosses into the target window quickly.
+                var catchupStarted = Environment.TickCount64;
+                while (!capture.Result.Task.IsCompleted && player.State != VLCState.Playing &&
+                       player.State is not (VLCState.Error or VLCState.Ended) &&
+                       Environment.TickCount64 - catchupStarted < Math.Min(3000, coldTimeoutMs))
+                {
+                    await Task.Delay(15, token).ConfigureAwait(false);
+                }
+                if (!capture.Result.Task.IsCompleted && player.State == VLCState.Playing)
+                    SetCaptureRate(player, CatchUpRate);
             }
             var remainingMs = Math.Max(1, coldTimeoutMs - Stopwatch.GetElapsedTime(capture.StartedTick).TotalMilliseconds);
             return await capture.Result.Task.WaitAsync(TimeSpan.FromMilliseconds(remainingMs), token).ConfigureAwait(false);
@@ -724,6 +762,7 @@ internal sealed class SeekThumbnailService : IDisposable
         finally
         {
             _capture = null;
+            if (Interlocked.Exchange(ref capture.PendingFallbackPixels, null) is { } leftover) ReturnFrameBuffer(leftover);
             // Display callbacks can precede IsPlaying becoming true. Pausing
             // unconditionally also prevents the warm decoder running unseen.
             if (!retryColdAfterWarmFailure && ReferenceEquals(_core, core))
@@ -861,18 +900,35 @@ internal sealed class SeekThumbnailService : IDisposable
         player.SetVideoCallbacks(core.Lock, null, core.Display);
         player.TimeChanged += (_, e) =>
         {
+            var offset = Volatile.Read(ref core.TimelineOffsetMs);
             if (Volatile.Read(ref core.TimeMs) < 0)
-                Diagnostics.Log($"缩略图首个时钟: native={e.Time}ms, offset={Volatile.Read(ref core.TimelineOffsetMs)}ms");
-            Volatile.Write(ref core.TimeMs, Volatile.Read(ref core.TimelineOffsetMs) + e.Time);
+                Diagnostics.Log($"缩略图首个时钟: native={e.Time}ms, offset={offset}ms");
+            // Some standalone MPEG-TS segments preserve original stream PTS instead of rebasing to 0.
+            // Avoid double-adding TimelineOffsetMs when e.Time is already in absolute timeline coordinates.
+            var effectiveMs = offset > 0 && e.Time >= Math.Max(30_000, offset - 30_000) ? e.Time : offset + e.Time;
+            Volatile.Write(ref core.TimeMs, effectiveMs);
         };
-        player.EncounteredError += (_, _) => FailCapture(core);
-        player.EndReached += (_, _) => FailCapture(core);
+        player.EncounteredError += (_, _) => FailCapture(core, ended: false);
+        player.EndReached += (_, _) => FailCapture(core, ended: true);
         _core = core;
     }
 
-    private void FailCapture(DecoderCore core)
+    private void FailCapture(DecoderCore core, bool ended)
     {
-        if (ReferenceEquals(_core, core)) _capture?.Result.TrySetException(new IOException("无法读取目标时间的视频帧。"));
+        if (!ReferenceEquals(_core, core) || _capture is not { } capture) return;
+        if (ended && capture.FallbackSegmentStartMs >= 0 && Interlocked.Exchange(ref capture.PendingFallbackPixels, null) is { } fallbackPixels)
+        {
+            if (capture.Result.TrySetResult(new SeekThumbnail(Width, Height, fallbackPixels, capture.FallbackSegmentStartMs)))
+            {
+                var elapsedMs = Stopwatch.GetElapsedTime(capture.StartedTick).TotalMilliseconds;
+                Diagnostics.Log($"缩略图捕获成功(分片首帧): {Width}x{Height}, target={capture.TargetMs}ms, decoded={capture.FallbackSegmentStartMs}ms, elapsed={elapsedMs:0}ms, frames={capture.DecodedFrames}");
+                return;
+            }
+            ReturnFrameBuffer(fallbackPixels);
+            return;
+        }
+        if (Interlocked.Exchange(ref capture.PendingFallbackPixels, null) is { } unused) ReturnFrameBuffer(unused);
+        capture.Result.TrySetException(new IOException("无法读取目标时间的视频帧。"));
     }
 
     private byte[] RentFrameBuffer() => _framePool.TryPop(out var buffer) ? buffer : new byte[FrameBytes];
@@ -898,11 +954,25 @@ internal sealed class SeekThumbnailService : IDisposable
 
         capture.DecodedFrames++;
         var decodedMs = Volatile.Read(ref core.TimeMs);
-        if (decodedMs < 0) return;
+        if (decodedMs < 0)
+        {
+            // Short standalone HLS segments can deliver their first frame before TimeChanged fires.
+            // Retain the first frame only when the segment's exact timeline start already falls inside the target window.
+            if (capture.FallbackSegmentStartMs >= 0 && capture.PendingFallbackPixels is null)
+            {
+                var stash = RentFrameBuffer();
+                Marshal.Copy(picture, stash, 0, stash.Length);
+                SetOpaqueAlpha(stash);
+                capture.PendingFallbackPixels = stash;
+            }
+            return;
+        }
         if (capture.FirstDecodedMs < 0) capture.FirstDecodedMs = decodedMs;
         capture.LastDecodedMs = decodedMs;
 
         if (!IsFrameTimestampUsable(decodedMs, capture.TargetMs, capture.ToleranceMs)) return;
+
+        if (Interlocked.Exchange(ref capture.PendingFallbackPixels, null) is { } staleFallback) ReturnFrameBuffer(staleFallback);
 
         var bytes = RentFrameBuffer();
         Marshal.Copy(picture, bytes, 0, bytes.Length);
@@ -944,11 +1014,7 @@ internal sealed class SeekThumbnailService : IDisposable
     {
         lock (_cacheSync)
         {
-            if (version != _cacheVersion)
-            {
-                ReturnFrameBuffer(frame.Bgra);
-                return;
-            }
+            if (version != _cacheVersion) return;
             if (_cache.Remove(key, out var existing)) _lru.Remove(existing);
             var node = new LinkedListNode<(string Key, string Url, SeekThumbnail Frame)>((key, url, frame));
             _lru.AddFirst(node);
@@ -967,6 +1033,7 @@ internal sealed class SeekThumbnailService : IDisposable
         _disposed = true;
         CancelNeighborPrefetch();
         _lifetime.Cancel();
+        _idleTimer.Dispose();
         if (_ownsHttp) _http.Dispose();
         // A capture parked inside a stalled native call must never keep the application from exiting.
         if (!_gate.Wait(TimeSpan.FromSeconds(2)))
@@ -977,7 +1044,6 @@ internal sealed class SeekThumbnailService : IDisposable
         }
         try
         {
-            _idleTimer.Dispose();
             var core = _core;
             _core = null;
             _activeCaptureUrl = null;

@@ -18,7 +18,7 @@ namespace TV.Services.Vod;
 ///   5. RepoPack Dedicated Rules (`_repoPack` for repo-specific dedicated adaptation)
 ///   6. Java CatVod Engine / External JAR (`_spider`) or Standard CMS (`_cms`)
 /// </summary>
-public sealed class VodClientRouter
+public sealed class VodClientRouter : IDisposable
 {
     private readonly CmsClient _cms;
     private readonly SpiderVodClient _spider;
@@ -56,8 +56,20 @@ public sealed class VodClientRouter
         _java = new JavaProvider(spider);
     }
 
+    public void Dispose()
+    {
+        _js?.Dispose();
+        _py?.Dispose();
+    }
+
     private bool TryResolveProvider(SourceSite site, out INativeVodProvider provider)
     {
+        if (_packFallbacks.TryGetValue(site, out var previousFallback) && previousFallback.CanHandle(site))
+        {
+            provider = ReferenceEquals(previousFallback, _java) && _repoPack?.CanHandle(site) == true && !_repoPack.IsInfoOnly(site)
+                ? _repoPack : previousFallback;
+            return true;
+        }
         // Priority 1: Native C# & Universal Protocol Providers (except when a RepoPack explicitly overrides a dead endpoint)
         if (_native.TryGet(site, out var native))
         {
@@ -81,12 +93,6 @@ public sealed class VodClientRouter
             provider = _repoPack;
             return true;
         }
-        if (_packFallbacks.TryGetValue(site, out var previousFallback) && previousFallback.CanHandle(site))
-        {
-            provider = ReferenceEquals(previousFallback, _java) && _repoPack?.CanHandle(site) == true && !_repoPack.IsInfoOnly(site)
-                ? _repoPack : previousFallback;
-            return true;
-        }
         // Priority 4: Universal Auto-HTML / MacCMS adapter (works across all repos without any pack)
         if (_autoHtml is not null && _autoHtml.CanHandle(site))
         {
@@ -108,7 +114,8 @@ public sealed class VodClientRouter
         Func<INativeVodProvider, Task<T>> operation, CancellationToken token)
     {
         try { return await operation(provider).ConfigureAwait(false); }
-        catch (SiteAdapterMismatchException) when (!token.IsCancellationRequested && ReferenceEquals(provider, _autoHtml) &&
+        catch (SiteAdapterMismatchException) when (!token.IsCancellationRequested &&
+            (ReferenceEquals(provider, _autoHtml) || provider is UniversalProtocolVodProvider or AndroidAppVodProvider) &&
             (_repoPack?.CanHandle(site) == true || site.Type == 3 && site.EffectiveJar.Length > 0))
         {
             var fallback = _repoPack is not null && _repoPack.CanHandle(site) &&
@@ -146,23 +153,35 @@ public sealed class VodClientRouter
         return ReadCatalogAsync(site, key, ReadAsync, cancellationToken);
     }
 
+    private static CmsResponse CloneResponse(CmsResponse response) => new()
+    {
+        Categories = response.Categories.Select(category => new VodCategory { Id = category.Id, Name = category.Name }).ToList(),
+        List = response.List.Select(item => item.Copy()).ToList(),
+        HomeCategoryName = response.HomeCategoryName,
+        Page = response.Page,
+        PageCount = response.PageCount,
+        Total = response.Total,
+        Limit = response.Limit,
+        Filters = response.Filters.ValueKind == JsonValueKind.Undefined ? default : response.Filters.Clone()
+    };
+
     private async Task<CmsResponse> ReadCatalogAsync(SourceSite site, string key, Func<CancellationToken, Task<CmsResponse>> read, CancellationToken token)
     {
         token.ThrowIfCancellationRequested();
         if (site.Tool != SourceTool.None) return await read(token).ConfigureAwait(false);
         var entries = _catalogs.GetOrCreateValue(site);
         var now = DateTimeOffset.UtcNow;
-        if (entries.TryGetValue(key, out var cached) && cached.Expires > now) return cached.Result;
+        if (entries.TryGetValue(key, out var cached) && cached.Expires > now) return CloneResponse(cached.Result);
         var pendingReads = _catalogReads.GetOrCreateValue(site);
         var result = await SharedRequests.ReadAsync(pendingReads, key, () => ReadSharedAsync(site, read), token).ConfigureAwait(false);
         token.ThrowIfCancellationRequested();
-        if (result.List.Count is > 0 and <= 240)
+        if (result.List.Count is > 0 and <= 240 && !SpiderVodClient.IsLoadingPlaceholderOnly(result))
         {
             if (entries.Count >= 24)
                 foreach (var item in entries.OrderBy(entry => entry.Value.Expires).Take(6)) entries.TryRemove(item.Key, out _);
-            entries[key] = (DateTimeOffset.UtcNow.AddSeconds(60), result);
+            entries[key] = (DateTimeOffset.UtcNow.AddSeconds(60), CloneResponse(result));
         }
-        return result;
+        return CloneResponse(result);
     }
 
     internal bool CanFilterCategory(SourceSite site) => TryResolveProvider(site, out var native)
@@ -188,17 +207,25 @@ public sealed class VodClientRouter
         token.ThrowIfCancellationRequested();
         var key = $"{page}|{keyword}";
         var entries = _searches.GetOrCreateValue(site);
-        if (entries.TryGetValue(key, out var cached) && cached.Expires > DateTimeOffset.UtcNow) return cached.Result;
+        if (entries.TryGetValue(key, out var cached) && cached.Expires > DateTimeOffset.UtcNow) return CloneResponse(cached.Result);
         var pendingReads = _searchReads.GetOrCreateValue(site);
         var result = await SharedRequests.ReadAsync(pendingReads, key, () => ReadSharedAsync(site, read), token).ConfigureAwait(false);
         token.ThrowIfCancellationRequested();
-        if (result.List.Count > 0)
+        if (result.List.Count > 0 && !SpiderVodClient.IsLoadingPlaceholderOnly(result))
         {
             if (entries.Count >= 32)
                 foreach (var item in entries.OrderBy(entry => entry.Value.Expires).Take(8)) entries.TryRemove(item.Key, out _);
-            entries[key] = (DateTimeOffset.UtcNow.AddSeconds(45), result);
+            entries[key] = (DateTimeOffset.UtcNow.AddSeconds(45), CloneResponse(result));
         }
-        return result;
+        return CloneResponse(result);
+    }
+
+    public void InvalidateSiteCache(SourceSite? site)
+    {
+        if (site is null) return;
+        if (_catalogs.TryGetValue(site, out var catalogs)) catalogs.Clear();
+        if (_searches.TryGetValue(site, out var searches)) searches.Clear();
+        if (_details.TryGetValue(site, out var details)) details.Clear();
     }
 
     public void SeedDetailCache(SourceSite site, VodItem detail)
@@ -265,8 +292,10 @@ public sealed class VodClientRouter
     }
 
     public Task<SpiderPlayResult> ResolvePlayAsync(SourceSite site, string flag, string id, string? cloudProvider = null, CancellationToken cancellationToken = default) =>
-        TryResolveProvider(site, out var native) && native is INativePlaybackProvider playback
-            ? playback.ResolvePlayAsync(site, flag, id, cancellationToken)
+        TryResolveProvider(site, out var native) && native is INativePlaybackProvider
+            ? DispatchAsync(site, native, provider => provider is INativePlaybackProvider playback
+                ? playback.ResolvePlayAsync(site, flag, id, cancellationToken)
+                : _spider.ResolvePlayAsync(site, flag, id, cloudProvider, cancellationToken), cancellationToken)
             : _js is not null && JsSpiderClient.Supports(site) ? _js.ResolvePlayAsync(site, flag, id, cancellationToken)
             : _py is not null && PySpiderClient.Supports(site) ? _py.ResolvePlayAsync(site, flag, id, cancellationToken)
             : _spider.ResolvePlayAsync(site, flag, id, cloudProvider, cancellationToken);

@@ -260,7 +260,7 @@ internal static partial class HlsManifest
             SelectedQuality = selected,
             ColorNotice = colorNotice,
             EnhancedColorAvailable = original.Any(item => item.Range is HlsVideoRange.Pq or HlsVideoRange.Hlg or HlsVideoRange.DolbyVision),
-            IsDolbyProfile5 = isProfile5,
+            IsDolbyProfile5 = isProfile5 && (rewrite || variantCount == originalVariantCount),
             SelectedBandwidthBps = selectedBandwidth,
             SameResolutionBitratesBps = sameResBitrates,
             PreviewVariantUri = previewVariantUri,
@@ -272,8 +272,7 @@ internal static partial class HlsManifest
     {
         if (!IsClosedVodPlaylist(playlist) || playlist.Contains("#EXT-X-KEY:", StringComparison.OrdinalIgnoreCase) ||
             playlist.Contains("#EXT-X-MAP:", StringComparison.OrdinalIgnoreCase) ||
-            playlist.Contains("#EXT-X-BYTERANGE:", StringComparison.OrdinalIgnoreCase) ||
-            playlist.Contains("#EXT-X-DISCONTINUITY", StringComparison.OrdinalIgnoreCase)) return null;
+            playlist.Contains("#EXT-X-BYTERANGE:", StringComparison.OrdinalIgnoreCase)) return null;
         HlsPreviewSegment? containing = null;
         var startSeconds = 0d;
         var durationSeconds = 0d;
