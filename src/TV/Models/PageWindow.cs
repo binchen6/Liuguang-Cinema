@@ -2,6 +2,12 @@ namespace TV.Models;
 
 internal static class PageWindow
 {
+    internal static bool ShowTop(double viewport, double extent, double offset)
+    {
+        if (!double.IsFinite(viewport + extent + offset) || viewport <= 0 || extent <= viewport) return false;
+        return offset >= Math.Min(Math.Max(100, viewport * .65), Math.Max(48, (extent - viewport) * .8));
+    }
+
     // Start near the last screen. A short first page can be followed without a wheel gesture.
     internal static bool NeedsPage(double viewport, double extent, double offset)
     {

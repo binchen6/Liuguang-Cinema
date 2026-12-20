@@ -10,6 +10,7 @@ using TV.Services.Cloud;
 using TV.Services;
 using TV.Services.AI;
 using TV.Services.Casting;
+using TV.Services.Http;
 using TV.Services.Playback;
 using TV.Services.Persistence;
 using TV.Services.Vod.Native;
@@ -44,6 +45,7 @@ public sealed partial class PlayerViewModel : ObservableObject, IDisposable
     {
         if (_disposed) return;
         _disposed = true;
+        ForgetBilibiliPlayback();
         Interlocked.Increment(ref _realtimeEpoch);
         if (_services.HasRealtimeSubtitle)
         {
@@ -86,6 +88,7 @@ public sealed partial class PlayerViewModel : ObservableObject, IDisposable
     private SmartPlaybackPlan _activeSmartPlan;
     private readonly PlaybackSeekCoordinator _seek = new();
     private readonly PlaybackHistoryWriter _historyWriter;
+    private readonly BilibiliProgressClock _biliProgress = new();
     private bool _refreshedSource;
     private bool _customRenderingFailed;
     private bool _customRenderingActive;
@@ -115,7 +118,14 @@ public sealed partial class PlayerViewModel : ObservableObject, IDisposable
     {
         _services = services;
         _dispatcher = dispatcher;
-        _historyWriter = new(services.Database);
+        _historyWriter = new(services.Database)
+        {
+            OnConflict = generation => dispatcher.TryEnqueue(() =>
+            {
+                if (!_disposed && generation == _loadGeneration)
+                    QualityMessage = "历史记录的来源不明确，已保留原进度。本次进度未保存。";
+            })
+        };
         _timer = dispatcher.CreateTimer();
         _timer.Interval = TimeSpan.FromMilliseconds(150);
         _timer.IsRepeating = true;
@@ -165,6 +175,47 @@ public sealed partial class PlayerViewModel : ObservableObject, IDisposable
     [ObservableProperty] private bool _canPrevious;
     [ObservableProperty, NotifyPropertyChangedFor(nameof(HasRequiredLogin))] private CloudProviderKind? _requiredLoginProvider;
     public bool HasRequiredLogin => RequiredLoginProvider.HasValue;
+    private sealed record VerificationAttempt(SiteVerificationRequiredException Challenge, SourceSite Site, long Generation,
+        object? Phone, bool Paused, QualityOption? Quality);
+    private VerificationAttempt? _verification;
+    public SiteVerificationRequiredException? RequiredVerification => _verification?.Challenge;
+    public bool HasRequiredVerification => _verification is { Quality: null };
+    internal SiteVerificationRequiredException? QualityVerification => _verification is { Quality: not null } item ? item.Challenge : null;
+
+    private SourceSite? VerificationSite()
+    {
+        if (_services.PlayerOnly || _request is not { IsIncomingCast: false } request || request.Item?.FromLinkedDevice == true)
+            return null;
+        var digest = request.LinkedSiteDigest ?? request.Item?.LinkedSiteDigest ?? request.Item?.LibrarySiteDigest;
+        return digest == null ? _services.Config.FindSite(request.SiteKey) :
+            Services.Link.LinkSync.BoundSite(_services, request.SiteKey, digest);
+    }
+
+    private void SetVerification(SiteVerificationRequiredException? challenge, bool paused = false, QualityOption? quality = null)
+    {
+        _verification = challenge != null && VerificationSite() is { } site && site.Key == challenge.SiteKey &&
+            (challenge.BilibiliPermission == null || ReferenceEquals(challenge.BilibiliPermission.Site, site))
+            ? new(challenge, site, _loadGeneration, _services.Vod.PhoneSession(site), paused, quality) : null;
+        OnPropertyChanged(nameof(RequiredVerification));
+        OnPropertyChanged(nameof(HasRequiredVerification));
+    }
+
+    internal bool CanVerifyPlayback(SiteVerificationRequiredException challenge) =>
+        !_disposed && !_loadCts.IsCancellationRequested && _verification is { } pending &&
+        ReferenceEquals(challenge, pending.Challenge) && pending.Generation == _loadGeneration &&
+        ReferenceEquals(pending.Site, VerificationSite()) && ReferenceEquals(pending.Phone, _services.Vod.PhoneSession(pending.Site));
+
+    internal Task ResumeAfterVerificationAsync(SiteVerificationRequiredException challenge)
+    {
+        if (!CanVerifyPlayback(challenge) || _verification is not { } pending || _request == null) return Task.CompletedTask;
+        _services.Vod.InvalidateSiteCache(pending.Site);
+        SetVerification(null);
+        if (pending.Quality is { } quality) return ApplyQualityAsync(quality, refresh: true);
+        var request = _request.Copy();
+        request.StartPositionMs = Math.Max(request.StartPositionMs, ResumeCurrentPositionMs());
+        request.PreserveRequestedPosition = true;
+        return LoadWithIntentAsync(request, pending.Paused);
+    }
     [ObservableProperty, NotifyPropertyChangedFor(nameof(QualityButtonText))] private QualityOption _selectedQuality = new("自动", 0);
     public string QualityButtonText => SelectedQuality.RequestsOriginal ? "原画" : SelectedQuality.ProviderId switch
     {
@@ -178,8 +229,23 @@ public sealed partial class PlayerViewModel : ObservableObject, IDisposable
             ? DefaultQualityOptions.Take(2).Concat(heights.OrderDescending().Select(height => new QualityOption($"{height}p", height))).ToArray()
             : _request?.Kind == PlaybackKind.Live ? [DefaultQualityOptions[0]] : [DefaultQualityOptions[0], DefaultQualityOptions[1]];
     internal bool IsPersonalBilibili => _request?.SiteKey == BilibiliVodProvider.LibraryKey;
+    internal SourceSite? OfficialPageSite
+    {
+        get
+        {
+            if (_request is not { Kind: PlaybackKind.Vod } request || VerificationSite() is not { } site ||
+                !_services.Vod.CanOpenBilibiliPage(site)) return null;
+            if (_resolvedMedia?.OfficialBilibiliPage == true || _verification?.Challenge.BilibiliPermission != null) return site;
+            try { return BilibiliPage.Parse(request.Url) == null ? null : site; }
+            catch (InvalidDataException) { return null; }
+        }
+    }
+    internal bool CanManageBilibiliAccount => _request is { Kind: PlaybackKind.Vod } &&
+        VerificationSite() is { } site && (_services.Vod.UsesBilibiliAccount(site) ||
+            OfficialPageSite != null && !_services.BilibiliAccount.PrivateMode);
     internal bool IsBilibiliPlayback => !_services.PlayerOnly && _request is { Kind: PlaybackKind.Vod } request &&
-        _services.Config.FindSite(request.SiteKey) is { } site && BilibiliVodProvider.Supports(site);
+        ((_services.Config.FindSite(request.SiteKey) is { } site && BilibiliVodProvider.Supports(site)) ||
+         CanManageBilibiliAccount || _resolvedMedia?.OfficialBilibiliPage == true);
     [ObservableProperty] private string _qualityMessage = string.Empty;
     private CancellationTokenSource? _qualityCts;
     private bool _settingQuality;
@@ -343,7 +409,8 @@ public sealed partial class PlayerViewModel : ObservableObject, IDisposable
     internal Task LoadReceivedAsync(PlaybackRequest request, Func<CastLaunch?> readLaunch) =>
         LoadWithIntentAsync(request, startPaused: false, readLaunch);
 
-    private async Task LoadWithIntentAsync(PlaybackRequest request, bool startPaused, Func<CastLaunch?>? readLaunch = null)
+    private async Task LoadWithIntentAsync(PlaybackRequest request, bool startPaused, Func<CastLaunch?>? readLaunch = null,
+        bool accessChanged = false)
     {
         if (_disposed) return;
         var (generation, cancellation) = BeginLoadOperation();
@@ -352,7 +419,7 @@ public sealed partial class PlayerViewModel : ObservableObject, IDisposable
         try
         {
             if (_disposed || generation != _loadGeneration) return;
-            await LoadCoreAsync(request, generation, startPaused, readLaunch, cancellation.Token);
+            await LoadCoreAsync(request, generation, startPaused, readLaunch, accessChanged, cancellation.Token);
         }
         catch (OperationCanceledException) when (cancellation.IsCancellationRequested) { }
         finally { _loadGate.Release(); }
@@ -360,6 +427,7 @@ public sealed partial class PlayerViewModel : ObservableObject, IDisposable
 
     private (long Generation, CancellationTokenSource Cancellation) BeginLoadOperation()
     {
+        ForgetBilibiliPlayback();
         var generation = Interlocked.Increment(ref _loadGeneration);
         var cancellation = new CancellationTokenSource();
         var previous = Interlocked.Exchange(ref _loadCts, cancellation);
@@ -374,7 +442,8 @@ public sealed partial class PlayerViewModel : ObservableObject, IDisposable
     private bool IsCurrentLoad(long generation, CancellationToken token) =>
         generation == _loadGeneration && !token.IsCancellationRequested;
 
-    private async Task LoadCoreAsync(PlaybackRequest request, long generation, bool startPaused, Func<CastLaunch?>? readLaunch, CancellationToken token)
+    private async Task LoadCoreAsync(PlaybackRequest request, long generation, bool startPaused, Func<CastLaunch?>? readLaunch,
+        bool accessChanged, CancellationToken token)
     {
         ResetCloudSubtitles();
         CancelAiSubtitle();
@@ -383,6 +452,7 @@ public sealed partial class PlayerViewModel : ObservableObject, IDisposable
         _lastGeneratedAiSubtitlePath = null;
         SubtitleSpeed = 1.0;
         RequiredLoginProvider = null;
+        SetVerification(null);
         OfficialTrackAddress = null;
         QualityMessage = string.Empty;
         _hlsCleanupShown = false;
@@ -390,7 +460,7 @@ public sealed partial class PlayerViewModel : ObservableObject, IDisposable
         DanmakuCleared?.Invoke(this, EventArgs.Empty);
         try
         {
-            if (request.IsIncomingCast && _outgoingCast != null)
+            if ((request.IsIncomingCast || accessChanged) && _outgoingCast != null)
             {
                 await StopCastingAsync(resume: false);
                 if (!IsCurrentLoad(generation, token)) return;
@@ -411,6 +481,7 @@ public sealed partial class PlayerViewModel : ObservableObject, IDisposable
         if (token.IsCancellationRequested) return;
         request = request.Copy();
         _request = request;
+        _biliProgress.Reset();
         _recovery.Reset(PlaybackSeekCoordinator.NowMs());
         _audioClock.Reset();
         _endHandled = false;
@@ -451,7 +522,23 @@ public sealed partial class PlayerViewModel : ObservableObject, IDisposable
         PlaybackRequest? pendingMedia = null;
         try
         {
-            if (request.LinkedSiteDigest != null)
+            if (!_services.PlayerOnly && request.Kind == PlaybackKind.Vod && request.RecoverMissingSource)
+            {
+                if (_services.Config.Current == null && !RepositorySiteKeyConverter.HostKey(request.SiteKey))
+                    await _services.Config.LoadAsync(cancellationToken:token);
+                if (!IsCurrentLoad(generation,token)) return;
+                var digest = request.LinkedSiteDigest ?? request.Item?.LinkedSiteDigest ?? request.Item?.LibrarySiteDigest;
+                if (!BilibiliVodProvider.ValidLibraryPlayback(request) ||
+                    !Services.Link.LinkSync.CanOpenSaved(_services,request.SiteKey,digest) ||
+                    request.Item?.LinkedSiteDigest is { } origin && origin != digest)
+                {
+                    StatusMessage = "无法唯一确认历史记录的原仓库，请从原站重新打开作品。";
+                    return;
+                }
+                if (request.Item is { } saved)
+                    saved.AmbiguousLibraryKey = Services.Link.LinkSync.AmbiguousLibraryKey(_services,request.SiteKey);
+            }
+            if (!_services.PlayerOnly && Services.Link.LinkSync.NeedsResume(request,_services.SiteLink.CurrentSession?.CatalogStamp))
             {
                 StatusMessage = "正在读取联动记录的分集…";
                 await TV.Services.Link.LinkSync.ResolveResumeAsync(_services, request, token);
@@ -468,7 +555,7 @@ public sealed partial class PlayerViewModel : ObservableObject, IDisposable
             var defaultQuality = request.Kind == PlaybackKind.Vod
                 ? DefaultQualityOptions[Math.Clamp(await ReadIntAsync("playback.defaultQuality", 0, 0, 4), 0, DefaultQualityOptions.Count - 1)]
                 : DefaultQualityOptions[0];
-            if (IsBilibiliPlayback && !request.IsIncomingCast)
+            if ((accessChanged || IsBilibiliPlayback) && !request.IsIncomingCast)
                 defaultQuality=BilibiliPlayback.PreferredVideo(settings,defaultQuality);
             _settingQuality = true;
             SelectedQuality = defaultQuality;
@@ -524,6 +611,9 @@ public sealed partial class PlayerViewModel : ObservableObject, IDisposable
             finally { _suppressSelection = false; }
             UpdateNavigationState();
             PlaybackRequest media;
+            var localVod = !_services.PlayerOnly && request.Kind == PlaybackKind.Vod && !request.IsIncomingCast &&
+                request.Item?.FromLinkedDevice != true && !request.HasLocalAccess && !RepositorySiteKeyConverter.ServerKey(request.SiteKey);
+            var accountRevision = localVod ? _services.BilibiliAccount.AccountRevision : 0;
 #if WINUI_PLAYBACK_QA
             Diagnostics.Log("QA open before resolve");
 #endif
@@ -538,6 +628,16 @@ public sealed partial class PlayerViewModel : ObservableObject, IDisposable
             }
             pendingMedia = media;
             if (!IsCurrentLoad(generation, token)) return;
+            if (localVod && (media.OfficialBilibiliPage || CanManageBilibiliAccount))
+            {
+                WatchBilibiliPlayback(accountRevision, media.OfficialBilibiliPage ? VerificationSite() : null, startPaused);
+                if (BilibiliAccessChanged)
+                {
+                    ForgetBilibiliPlayback();
+                    StatusMessage = "B 站账号已更改，请重新打开当前分集。";
+                    return;
+                }
+            }
             // A splice after the saved position still changes the duration and outro.
             if (media.KnownDurationMs != request.KnownDurationMs && media.HlsVodTimelineProvider != null &&
                 !request.PreserveRequestedPosition)
@@ -661,6 +761,12 @@ public sealed partial class PlayerViewModel : ObservableObject, IDisposable
             }
         }
         catch (OperationCanceledException) when (token.IsCancellationRequested) { }
+        catch (SiteVerificationRequiredException ex) when (IsCurrentLoad(generation, token))
+        {
+            SetVerification(ex, startPaused);
+            IsBuffering = false;
+            StatusMessage = HasRequiredVerification ? ex.Message : "此来源需要验证，请返回原站重新打开。";
+        }
         catch (CloudAuthenticationException ex) when (IsCurrentLoad(generation, token))
         {
             RequiredLoginProvider = ex.Provider;
@@ -676,7 +782,7 @@ public sealed partial class PlayerViewModel : ObservableObject, IDisposable
             StatusMessage = ex.Message;
             OfficialTrackAddress = ex.SourceAddress;
         }
-        catch (Exception ex) when (IsCurrentLoad(generation, token) && IsPreconditionFailure(ex))
+        catch (Exception ex) when (!accessChanged && IsCurrentLoad(generation, token) && IsPreconditionFailure(ex))
         {
             if (!_autoSwitchLine || !TryNextLine())
                 StatusMessage = "上游拒绝了当前播放线路（412）。请检查站点登录状态或切换线路。";
@@ -686,9 +792,9 @@ public sealed partial class PlayerViewModel : ObservableObject, IDisposable
             if (token.IsCancellationRequested) return;
             Diagnostics.Log("Play failed: " + ex);
             var isLocalRequest = _isLocalFile ||
-                string.Equals(request.SiteKey, "local", StringComparison.OrdinalIgnoreCase) ||
+                RepositorySiteKeyConverter.HostKey(request.SiteKey) ||
                 (Uri.TryCreate(request.Url, UriKind.Absolute, out var failedUri) && failedUri.IsFile);
-            if (!isLocalRequest && ex is not NotSupportedException && request.Item is not null)
+            if (!accessChanged && !isLocalRequest && ex is not NotSupportedException && request.Item is not null)
             {
                 StatusMessage = "当前来源打开失败，正在尝试恢复…";
                 _ = RecoverPlaybackAsync(PlaybackRecoveryReason.OpenFailure);
@@ -698,6 +804,7 @@ public sealed partial class PlayerViewModel : ObservableObject, IDisposable
         finally
         {
             if (!ReferenceEquals(_resolvedMedia, pendingMedia)) ReleaseMedia(pendingMedia, _resolvedMedia);
+            if (generation == _loadGeneration && _resolvedMedia == null) ForgetBilibiliPlayback();
         }
     }
 
@@ -890,6 +997,7 @@ public sealed partial class PlayerViewModel : ObservableObject, IDisposable
             PlayPauseGlyph = "\uE768";
             IsBuffering = false;
             RequiredLoginProvider = null;
+            SetVerification(null);
             OfficialTrackAddress = null;
             StatusMessage = string.Empty;
             _customRenderingFailed = false;
@@ -1117,8 +1225,14 @@ public sealed partial class PlayerViewModel : ObservableObject, IDisposable
             next.Danmaku = null;
         }
         next.Url = episode.Url;
-        if (next.SiteKey == "local" && Uri.TryCreate(episode.Url, UriKind.Absolute, out var localEpUri) && localEpUri.IsFile)
+        if (next.SiteKey == "local")
         {
+            if (!next.HasLocalAccess || !Uri.TryCreate(episode.Url, UriKind.Absolute, out var localEpUri) || !localEpUri.IsFile)
+            {
+                _pendingLineIndex = _pendingEpisodeIndex = -1;
+                StatusMessage = "此文件不在本次选择的播放列表中，请从本地媒体重新打开。";
+                return;
+            }
             var filePath = localEpUri.LocalPath;
             next.Title = episode.Name;
             next.VodId = filePath;
@@ -1160,9 +1274,66 @@ public sealed partial class PlayerViewModel : ObservableObject, IDisposable
         catch (Exception error) { Diagnostics.Log("首选音质保存失败 "+error.GetType().Name); QualityMessage="未能保存首选音质。"; }
     }
 
+    // A signed media URL can outlive the account that obtained it. Ordinary quality
+    // switches may keep the previous stream on failure. A changed grant never can.
+    private sealed record BilibiliPlaybackAccess(int Revision, SourceSite? Page, bool? Choice, bool StartPaused);
+    private BilibiliPlaybackAccess? _bilibiliPlayback;
+
+    private void WatchBilibiliPlayback(int revision, SourceSite? page, bool startPaused)
+    {
+        ForgetBilibiliPlayback();
+        _bilibiliPlayback = new(revision, page, page == null ? null : _services.Bilibili.PageAccountChoice(page), startPaused);
+        _services.BilibiliAccount.SessionChanged += OnBilibiliSessionChanged;
+    }
+
+    private void ForgetBilibiliPlayback()
+    {
+        if (_bilibiliPlayback == null) return;
+        _bilibiliPlayback = null;
+        _services.BilibiliAccount.SessionChanged -= OnBilibiliSessionChanged;
+    }
+
+    private bool BilibiliAccessChanged => _bilibiliPlayback is { } access &&
+        (access.Revision != _services.BilibiliAccount.AccountRevision ||
+            access.Page != null && access.Choice != _services.Bilibili.PageAccountChoice(access.Page));
+
+    private void OnBilibiliSessionChanged(object? sender, EventArgs args)
+    {
+        var owner = Volatile.Read(ref _bilibiliPlayback);
+        if (owner == null) return;
+        _dispatcher.TryEnqueue(async () =>
+        {
+            if (_disposed || !ReferenceEquals(owner, _bilibiliPlayback) || !BilibiliAccessChanged) return;
+            try { await ReloadBilibiliAccessAsync(); }
+            catch (Exception ex) { Diagnostics.Log("B 站播放授权更新失败 " + ex.GetType().Name); }
+        });
+    }
+
+    private Task ReloadBilibiliAccessAsync()
+    {
+        if (_disposed || _request == null || _bilibiliPlayback is not { } access) return Task.CompletedTask;
+        var (next, paused) = BilibiliReloadIntent(_request, access);
+        return LoadWithIntentAsync(next, paused, accessChanged: true);
+    }
+
+    private (PlaybackRequest Request, bool Paused) BilibiliReloadIntent(PlaybackRequest current, BilibiliPlaybackAccess access)
+    {
+        var next = current.Copy();
+        var paused = access.StartPaused;
+        if (_resolvedMedia != null)
+        {
+            next.StartPositionMs = ResumeCurrentPositionMs();
+            paused = _seek.ManualPaused || CurrentTransportSnapshot().State == VLCState.Paused;
+        }
+        next.PreserveRequestedPosition = true;
+        next.TargetMaxBandwidthBps = null;
+        return (next, paused);
+    }
+
     internal Task RefreshBilibiliQualityAsync()
     {
-        if (!IsBilibiliPlayback || _request is null) return Task.CompletedTask;
+        if (BilibiliAccessChanged) return ReloadBilibiliAccessAsync();
+        if (!CanManageBilibiliAccount || _request is null) return Task.CompletedTask;
         _activeMaxBandwidthBps = null;
         var preferred=BilibiliPlayback.PreferredVideo(_services.Database,DefaultQualityOptions[0]);
         return _resolvedMedia is null ? LoadAsync(_request) : ApplyQualityAsync(preferred, refresh: true);
@@ -1176,10 +1347,16 @@ public sealed partial class PlayerViewModel : ObservableObject, IDisposable
     private async Task ApplyQualityAsync(QualityOption quality, bool refresh, long? targetMaxBandwidthBps = null,
         AdaptiveNoticeKind? automaticNotice = null)
     {
+        if (BilibiliAccessChanged)
+        {
+            await ReloadBilibiliAccessAsync();
+            return;
+        }
         var bandwidthChanged = targetMaxBandwidthBps != _activeMaxBandwidthBps;
         if (_settingQuality || _request is not { } current || !refresh && !bandwidthChanged &&
             (SelectedQuality == quality || !CanSelectQuality(quality))) return;
         if (_resolvedMedia?.Magnet is not null) return;
+        if (automaticNotice is null && QualityVerification != null) SetVerification(null);
         if (_resolvedMedia?.HasFixedVideoTrack == true && _services.Player.CurrentVideoHeight > 0 && !bandwidthChanged)
         {
             QualityMessage = string.Empty;
@@ -1291,10 +1468,18 @@ public sealed partial class PlayerViewModel : ObservableObject, IDisposable
             _timer.Start();
         }
         catch (OperationCanceledException) when (token.IsCancellationRequested) { }
+        catch (SiteVerificationRequiredException ex) when (!interrupted && !token.IsCancellationRequested)
+        {
+            if (automaticNotice is null && ReferenceEquals(current, _request))
+            {
+                SetVerification(ex, quality: quality);
+                QualityMessage = QualityVerification != null ? "请在清晰度菜单中" + ex.ActionText + "后重试。" : ex.Message;
+            }
+        }
         catch (Exception ex)
         {
             if (token.IsCancellationRequested) return;
-            if (interrupted && previous is not null && media is not null && !IsCasting)
+            if (interrupted && previous is not null && media is not null && !IsCasting && !BilibiliAccessChanged)
             {
                 try
                 {
@@ -2368,6 +2553,15 @@ public sealed partial class PlayerViewModel : ObservableObject, IDisposable
             if (request.Kind == PlaybackKind.Vod && decision.ShouldUpdatePosition && !positionPending &&
                 snapshot.State is VLCState.Playing or VLCState.Paused && (snapshot.TimeMs > 0 || _lastConfirmedPositionMs == 0))
                 _lastConfirmedPositionMs = snapshot.TimeMs;
+            if (request.Item?.BilibiliDetailRevision != null)
+            {
+                var unsettled = positionPending || _seek.IsDragging || IsCasting;
+                if (snapshot.State is not (VLCState.Playing or VLCState.Paused))
+                    _biliProgress.Reset();
+                else if ((unsettled || decision.ShouldUpdatePosition || snapshot.State == VLCState.Paused) &&
+                         _biliProgress.Observe(snapshot.TimeMs, nowMs, snapshot.State == VLCState.Paused, unsettled) is { } confirmed)
+                    _services.BilibiliAccount.ObservePlayback(request, confirmed, _lastConfirmedDurationMs, snapshot.State == VLCState.Paused);
+            }
 
             if (snapshot.AudioOnly && !IsMusicMode && !_isLive && _resolvedMedia is { } audio)
             {
@@ -2915,7 +3109,8 @@ public sealed partial class PlayerViewModel : ObservableObject, IDisposable
                 _seek.IsDragging || _seek.ManualPaused ||
                 mediaGeneration is { } expected && _services.Player.LastSnapshot.MediaGeneration != expected)
                 return;
-            if (reason is PlaybackRecoveryReason.MediaError or PlaybackRecoveryReason.PrematureEnd &&
+            var linkedFile = _resolvedMedia?.PhoneMedia;
+            if (linkedFile == null && (reason is PlaybackRecoveryReason.MediaError or PlaybackRecoveryReason.PrematureEnd) &&
                 OpeningRejection(request) is > 0 and var failure && TryNextLine())
             {
                 Diagnostics.Log($"媒体首个请求返回 HTTP {failure}，切换同一集的可用线路。");
@@ -2940,7 +3135,7 @@ public sealed partial class PlayerViewModel : ObservableObject, IDisposable
             };
             StopTimerAndSave();
             var tracks = await _services.Player.CaptureTrackSelectionAsync(token);
-            if (_resolvedMedia is { Magnet: null } direct && (decoderFallback ||
+            if (linkedFile?.Active != false && _resolvedMedia is { Magnet: null } direct && (decoderFallback ||
                 !_isLocalFile && (_recovery.Attempts == 1 || request.Item is null || _refreshedSource && _recovery.Attempts <= 3)))
             {
                 var retry = direct.Copy();
@@ -2964,21 +3159,54 @@ public sealed partial class PlayerViewModel : ObservableObject, IDisposable
                     : "无法读取可播放的视频。请检查文件或播放地址后重试。";
                 return;
             }
-            if (!_refreshedSource)
+            var reconnect = linkedFile is { Active:false };
+            if (!_refreshedSource || reconnect)
             {
                 _refreshedSource = true;
-                var copy = request.Copy();
+                var copy = reconnect ? _resolvedMedia!.Copy() : request.Copy();
                 copy.StartPositionMs = resume;
                 copy.PreserveRequestedPosition = true;
                 PlaybackRequest? refreshed = null;
                 try
                 {
+                    if (reconnect)
+                    {
+                        StatusMessage = "手机连接已中断，正在等待原设备重新连接…";
+                        var link = _services.SiteLink;
+                        var deadline = Environment.TickCount64 + 12000;
+                        while (!link.Connected && link.Paired && link.Enabled && Environment.TickCount64 < deadline)
+                            await Task.Delay(200,token);
+                        if (!IsCurrentLoad(generation,token) || !ReferenceEquals(_request,request)) return;
+                        await Services.Link.LinkSync.ResolveResumeAsync(_services,copy,token,reconnect:linkedFile);
+                        if (!IsCurrentLoad(generation,token) || !ReferenceEquals(_request,request)) return;
+                    }
                     var requestedQuality = _automaticQualityIntent ? QualityOptions[0] : SelectedQuality;
                     refreshed = await _services.Playback.ResolveAsync(copy, requestedQuality, GetHdrOutputAsync, token);
                     if (!await PrepareMagnetAsync(refreshed, token)) return;
                     refreshed.StartPositionMs = resume;
                     var previous = _resolvedMedia;
                     await RestartMediaForRecoveryAsync(refreshed, tracks, token);
+                    if (reconnect && IsCurrentLoad(generation,token) && ReferenceEquals(_request,request))
+                    {
+                        // Replace all expired episode handles together. Subsequent
+                        // selections must not refer to the disconnected session.
+                        request.Item = copy.Item;
+                        request.Url = copy.Url;
+                        request.Lines = copy.Lines;
+                        request.LineIndex = copy.LineIndex;
+                        request.EpisodeIndex = copy.EpisodeIndex;
+                        request.LinkedSiteDigest = copy.LinkedSiteDigest;
+                        request.Headers = copy.Headers;
+                        request.AudioTracks = [];
+                        request.Subtitles = [];
+                        request.CloudSubtitles = [];
+                        request.Danmaku = null;
+                        Lines.Clear();
+                        foreach (var line in request.Lines) Lines.Add(line);
+                        SelectedLine = request.Lines[request.LineIndex];
+                        Episodes.Replace(SelectedLine.Episodes);
+                        SelectedEpisode = SelectedLine.Episodes[request.EpisodeIndex];
+                    }
                     if (!string.IsNullOrWhiteSpace(refreshed.Notice)) QualityMessage = refreshed.Notice;
                     ReleaseMedia(previous, refreshed);
                     DanmakuChanged?.Invoke(this, refreshed.Danmaku);
@@ -2999,7 +3227,12 @@ public sealed partial class PlayerViewModel : ObservableObject, IDisposable
                     if (!ReferenceEquals(_resolvedMedia, refreshed)) ReleaseMedia(refreshed, _resolvedMedia);
                 }
             }
-            if (!IsCurrentLoad(generation, token)) return;
+            if (!IsCurrentLoad(generation, token) || request.Item == null) return;
+            if (linkedFile != null)
+            {
+                StatusMessage = "未能恢复原分集，进度已保留。请检查原手机的连接和媒体转发权限，或手动选择线路。";
+                return;
+            }
             if (_autoSwitchLine && TryNextLine()) return;
             if (!NativeVodProviderRouter.AllowsAutomaticTitleSearch(request.SiteKey,
                     _services.PlayerOnly ? null : _services.Config.FindSite(request.SiteKey)))
@@ -3235,6 +3468,8 @@ public sealed partial class PlayerViewModel : ObservableObject, IDisposable
     {
         _clockEpoch++;
         _timer.Stop();
+        if (_biliProgress.Finish() is { } confirmed && _request is { } previous && !IsCasting && !_seek.IsDragging)
+            _services.BilibiliAccount.ObservePlayback(previous, confirmed, _lastConfirmedDurationMs, paused: true);
         SaveHistory();
     }
 
@@ -3242,6 +3477,7 @@ public sealed partial class PlayerViewModel : ObservableObject, IDisposable
     {
         if (_request is not { IsIncomingCast: false } request || !_hasPlayedMedia && positionMs is null) return;
         _lastSaved = DateTime.UtcNow;
+        if (request.SiteKey == BilibiliVodProvider.LibraryKey && _services.BilibiliAccount.PrivateMode) return;
         if (positionMs is { } requested) _lastConfirmedPositionMs = Math.Max(0, requested);
         _historyWriter.Queue(request, positionMs is null ? SavedPositionMs() : _lastConfirmedPositionMs,
             _lastConfirmedDurationMs, _loadGeneration);
@@ -3259,7 +3495,8 @@ public sealed partial class PlayerViewModel : ObservableObject, IDisposable
     {
         try
         {
-            if (_request is { IsIncomingCast: false } request && (_hasPlayedMedia || PositionMs > 0))
+            if (_request is { IsIncomingCast: false } request && (_hasPlayedMedia || PositionMs > 0) &&
+                (request.SiteKey != BilibiliVodProvider.LibraryKey || !_services.BilibiliAccount.PrivateMode))
             {
                 _historyWriter.Queue(request, SavedPositionMs(), _lastConfirmedDurationMs, _loadGeneration);
             }

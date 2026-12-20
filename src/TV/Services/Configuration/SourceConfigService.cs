@@ -172,10 +172,10 @@ public sealed partial class SourceConfigService : IDisposable
         var (doc, _, final) = await ReadRepositoryEntryAsync(uri, name, token, isolated).ConfigureAwait(false);
         if (doc is null || final is null || doc.EntryCount is < 1 or > 4096 ||
             !Link.LinkSyncPolicy.PublicRepository(final.AbsoluteUri)) return false;
-        HydrateDocument(doc, url, null);
+        HydrateDocument(doc, url, null, linked: true, resolvedUrl: final.AbsoluteUri);
         var entry = new ImportedRepository(url, name, doc)
             { AdapterIdentity = Packs.RepoPackService.ComputeRepositoryFingerprint(doc),
-                ResolvedUrl = final.AbsoluteUri == url ? null : final.AbsoluteUri };
+                ResolvedUrl = final.AbsoluteUri == url ? null : final.AbsoluteUri, IsLinked = true };
         await UpdateImportsAsync(list =>
         {
             if (!list.Any(item => item.Url.Equals(url, StringComparison.OrdinalIgnoreCase))) list.Add(entry);
@@ -326,9 +326,11 @@ public sealed partial class SourceConfigService : IDisposable
         List<ImportedRepository> imports;
         try { imports = raw is null ? [] : JsonSerializer.Deserialize<List<ImportedRepository>>(raw, JsonUtil.Options) ?? []; }
         catch (JsonException) { imports = []; }
+        imports.RemoveAll(static import => import?.Document == null);
 
         if (await _database.GetSettingAsync(SettingLegacyMigration, token).ConfigureAwait(false) != "1")
         {
+            foreach (var import in imports) ExcludeReservedSites(import.Document);
             var previousUrl = await _database.GetSettingAsync("source.active", token).ConfigureAwait(false);
             List<string> oldEndpoints;
             try
@@ -367,7 +369,8 @@ public sealed partial class SourceConfigService : IDisposable
             writes.Add((SettingActiveRepo, activeId == LegacyRepositoryId ? "" : activeId));
             await _database.SetSettingsAsync(writes, token).ConfigureAwait(false);
         }
-        foreach (var entry in imports) HydrateDocument(entry.Document, entry.Url, entry.GroupUrl, entry.AdapterIdentity);
+        foreach (var entry in imports)
+            HydrateDocument(entry.Document, entry.Url, entry.GroupUrl, entry.AdapterIdentity, entry.IsLinked, entry.ResolvedUrl);
         _activeRepositoryId = activeId == LegacyRepositoryId ? "" : activeId;
         _imports = imports;
     }
@@ -422,6 +425,12 @@ public sealed partial class SourceConfigService : IDisposable
         return list;
     }
 
+    // The inventory includes non-linkable shortcuts and keeps import order. This short checksum
+    // is for comparing two audits only. It must never identify a peer or authorize a component.
+    public static string ComputeInventoryFingerprint(IEnumerable<SourceSite> sites) =>
+        Link.LinkIdentity.Hash(string.Join("|", sites.Select(site =>
+            Link.LinkIdentity.Digest(site, site.RepositoryUrl.Trim()))))[..16];
+
     private void PublishCurrent()
     {
         var repos = BuildRepositoryList();
@@ -436,8 +445,17 @@ public sealed partial class SourceConfigService : IDisposable
         Changed?.Invoke(this, EventArgs.Empty);
     }
 
-    private static void HydrateDocument(ConfigDocument doc, string repositoryUrl, string? groupUrl, string? adapterIdentity = null)
+    // A stored snapshot or paired import is still repository data, never the built-in account library.
+    private static void ExcludeReservedSites(ConfigDocument doc)
     {
+        doc.Sites ??= [];
+        doc.Sites.RemoveAll(static site => site is null || Vod.Native.BilibiliVodProvider.ReservedKey(site.Key));
+    }
+
+    private static void HydrateDocument(ConfigDocument doc, string repositoryUrl, string? groupUrl, string? adapterIdentity = null,
+        bool linked = false, string? resolvedUrl = null)
+    {
+        ExcludeReservedSites(doc);
         var spider = doc.Spider?.Trim() ?? string.Empty;
         var fingerprint = string.IsNullOrWhiteSpace(adapterIdentity) ? Packs.RepoPackService.ComputeRepositoryFingerprint(doc) : adapterIdentity;
         var signature = Packs.RepoPackService.ComputeRepositorySignature(doc);
@@ -457,7 +475,12 @@ public sealed partial class SourceConfigService : IDisposable
             foreach (var site in doc.Sites) site.LocalLinkIdentity = identity;
         }
         foreach (var live in doc.Lives)
+        {
             live.IsBuiltIn = false;
+            live.PublicOnly = linked;
+            if (live.BaseUri is null && Uri.TryCreate(resolvedUrl ?? repositoryUrl,UriKind.Absolute,out var actual))
+                live.BaseUri = actual;
+        }
     }
 
     public static string ComputeRepositoryId(string url) =>
@@ -509,7 +532,8 @@ public sealed partial class SourceConfigService : IDisposable
             if (id != ActiveRepositoryId || scheduledId != null && !await IsRefreshDueAsync(id, token).ConfigureAwait(false)) return;
             var snapshot = _imports?.FirstOrDefault(entry => ComputeRepositoryId(entry.Url) == id);
             if (snapshot is null || !TryGetRepositoryUri(snapshot.Url, out var address)) return;
-            using var route = snapshot.GroupUrl != null && !_http.HasCustomHandler ? new SourceHttpClient(null,null,false,publicOnly:true) : null;
+            using var route = (snapshot.IsLinked || snapshot.GroupUrl != null) && !_http.HasCustomHandler
+                ? new SourceHttpClient(null,null,false,publicOnly:true) : null;
             var (document, error, finalAddress) = await ReadRepositoryEntryAsync(address, snapshot.Name, token,address.IsFile ? null : route).ConfigureAwait(false);
             bool HasContent(ConfigDocument? candidate) => candidate is not null &&
                 (candidate.Sites.Count + candidate.Lives.Count > 0 || snapshot.Document.Sites.Count + snapshot.Document.Lives.Count == 0 &&
@@ -537,7 +561,8 @@ public sealed partial class SourceConfigService : IDisposable
                 throw new InvalidOperationException("仓库返回空配置，已保留现有片源，请检查主地址与备用地址。");
             if (document is null) throw new InvalidOperationException("仓库刷新失败。" + (error ?? "未获取到可用片源。"));
             HydrateDocument(document, snapshot.Url, snapshot.GroupUrl, string.IsNullOrWhiteSpace(snapshot.AdapterIdentity)
-                ? Packs.RepoPackService.ComputeRepositoryFingerprint(snapshot.Document) : snapshot.AdapterIdentity);
+                ? Packs.RepoPackService.ComputeRepositoryFingerprint(snapshot.Document) : snapshot.AdapterIdentity,
+                snapshot.IsLinked,usedUrl);
             await _loadLock.WaitAsync(token).ConfigureAwait(false);
             try
             {
@@ -644,16 +669,17 @@ public sealed partial class SourceConfigService : IDisposable
             var payload = await (isolated ?? _http).GetBytesAsync(uri.AbsoluteUri, maxBytes: 8 * 1024 * 1024, cancellationToken: token,
                 requestTimeout: isolated == null ? null : TimeSpan.FromSeconds(12)).ConfigureAwait(false);
             ConfigDocument? document;
-            try { document = Parse(DecodeConfig(payload.Content)); }
-            catch (Exception ex) when (ex is JsonException or InvalidDataException) { document = null; }
+            try { document = Parse(DecodeConfig(payload.Content, payload.CharacterSet)); }
+            catch (Exception ex) when (ex is JsonException or InvalidDataException or FormatException) { document = null; }
             if (document is not null && (document.EntryCount > 0 || document.Urls.Count > 0 || document.StoreHouse.Count > 0))
             {
                 NormalizeLinks(document, payload.FinalUri);
                 return (document, null, payload.FinalUri);
             }
 
-            var source = new LiveSource { Name = name, Url = payload.FinalUri.AbsoluteUri, IsBuiltIn = false };
-            if (!Live.LiveService.IsPlaylist(payload.Content, source)) throw new InvalidDataException("地址未返回点播配置或直播列表。");
+            var source = new LiveSource { Name = string.IsNullOrWhiteSpace(name) ? "本地直播" : name,
+                Url = uri.AbsoluteUri, BaseUri = payload.FinalUri, IsBuiltIn = false };
+            if (!Live.LiveService.IsPlaylist(payload.Content, source, payload.CharacterSet)) throw new InvalidDataException("地址未返回点播配置或直播列表。");
             return (new ConfigDocument { Lives = [source] }, null, payload.FinalUri);
         }
         catch (Exception ex) when (!token.IsCancellationRequested)
@@ -688,16 +714,24 @@ public sealed partial class SourceConfigService : IDisposable
                 site.RepositorySpider = document.Spider;
         }
         foreach (var live in document.Lives)
+        {
+            live.BaseUri = parent;
             if (TryHttpUri(parent, live.Url) is { } url) live.Url = url.AbsoluteUri;
+            if (TryHttpUri(parent, live.Epg) is { Scheme: "http" or "https" } epg)
+                live.Epg = epg.AbsoluteUri.Replace("%7Bname%7D","{name}",StringComparison.OrdinalIgnoreCase);
+            if (TryHttpUri(parent, live.Logo) is { Scheme: "http" or "https" } logo) live.Logo = logo.AbsoluteUri;
+        }
         if (document.UzExtensions is { } modules)
         {
             document.UzExtensions = modules.Where(m => m != null && m.Type is 100 or 101 or 200 or 300 or 400)
                 .Select(m => (Module: m, Uri: TryHttpUri(parent,m.Api)))
-                .Where(m => m.Uri?.Scheme is "http" or "https")
+                .Where(m => m.Uri?.Scheme is "http" or "https" && UzVideoCatalog.PublicScript(m.Uri.AbsoluteUri))
                 .DistinctBy(m => (m.Module.Type,m.Uri))
                 .Take(4096).Select(m => m.Module with { Api = m.Uri!.AbsoluteUri }).ToList();
-            document.Lives = document.Lives.DistinctBy(live => live.Url).ToList();
+            document.Lives = document.Lives.DistinctBy(live => live.HasChannels ? live.SelectionKey : live.Url).ToList();
+            document.PendingVideos?.Attach(document, parent);
         }
+        document.PendingVideos = null;
         foreach (var parser in document.Parses)
             if (IsRelativeOrUrlPath(parser.Url)
                 && TryHttpUri(parent, parser.Url) is { } url)
@@ -760,7 +794,8 @@ public sealed partial class SourceConfigService : IDisposable
         var semi = trimmed.IndexOf(';');
         var urlPart = semi >= 0 ? trimmed[..semi].Trim() : trimmed;
         var suffix = semi >= 0 ? trimmed[semi..] : string.Empty;
-        if (IsRelativeOrUrlPath(urlPart) && TryHttpUri(parent, urlPart) is { } resolved)
+        if ((IsRelativeOrUrlPath(urlPart) || urlPart.Split('?', 2)[0].EndsWith(".jar", StringComparison.OrdinalIgnoreCase)) &&
+            TryHttpUri(parent, urlPart) is { } resolved)
             return resolved.AbsoluteUri + suffix;
         return trimmed;
     }
@@ -836,17 +871,20 @@ public sealed partial class SourceConfigService : IDisposable
     {
         var cleaned = StripJsonCommentsAndTrailingCommas(SubscriptionManifest.Payload(raw));
         var document = SubscriptionManifest.Parse(cleaned);
-        if (!string.IsNullOrWhiteSpace(document.Message)) throw new InvalidDataException(document.Message);
+        if (!string.IsNullOrWhiteSpace(document.Message))
+            throw new InvalidDataException("仓库返回了提示信息，请检查原始地址和访问授权。");
         document.Urls ??= [];
         document.StoreHouse ??= [];
-        document.Sites ??= [];
+        ExcludeReservedSites(document);
         document.Lives ??= [];
         document.Parses ??= [];
         document.Flags ??= [];
         document.Ads ??= [];
         document.Urls.RemoveAll(static entry => entry is null);
         document.StoreHouse.RemoveAll(static entry => entry is null);
-        document.Sites.RemoveAll(static site => site is null);
+        // Only a normalized video declaration may create this reserved, phone-only route.
+        document.Sites.RemoveAll(static site => site.Api?.Trim() == UzVideoCatalog.Api ||
+            site.Type is 100 or 101 or 200 or 300 or 400);
         document.Lives.RemoveAll(static live => live is null);
         document.Parses.RemoveAll(static parser => parser is null);
         foreach (var site in document.Sites)
@@ -855,7 +893,7 @@ public sealed partial class SourceConfigService : IDisposable
             site.Name = site.Name?.Trim() ?? string.Empty;
             site.Jar ??= string.Empty;
             site.Key = string.IsNullOrWhiteSpace(site.Key) ? ComputeRepositoryId(site.Api + "\n" + site.Name) : site.Key.Trim();
-            if (site.Name.Length == 0) site.Name = site.Key;
+            if (site.Name.Length == 0) site.Name = site.RepositoryKey;
             site.Categories ??= [];
         }
         return document;
@@ -868,15 +906,18 @@ public sealed partial class SourceConfigService : IDisposable
     /// 3. Plain Base64 JSON
     /// 4. AES-128-CBC hex encrypted configs (`$#key#$` / `2423...2324` Xiaosa/TVBox format)
     /// </summary>
-    internal static string DecodeConfig(byte[] bytes)
+    internal static string DecodeConfig(byte[] bytes, string? characterSet = null) =>
+        DecodeDocument(SubscriptionText.Unpack(bytes, SubscriptionText.RepositoryLimit), characterSet, true);
+
+    private static string DecodeDocument(byte[] bytes, string? characterSet, bool allowJpeg)
     {
         // Some exported configurations append JSON/Base64 directly after JPEG EOI.
-        if (bytes.Length > 4 && bytes[0] == 0xFF && bytes[1] == 0xD8)
+        if (allowJpeg && bytes.Length > 4 && bytes[0] == 0xFF && bytes[1] == 0xD8)
         {
             for (var i = bytes.Length - 3; i >= 2; i--)
                 if (bytes[i] == 0xFF && bytes[i + 1] == 0xD9)
                 {
-                    try { return DecodeConfig(bytes[(i + 2)..]); }
+                    try { return DecodeDocument(bytes[(i + 2)..], characterSet, false); }
                     catch (InvalidDataException) { break; }
                 }
         }
@@ -898,7 +939,7 @@ public sealed partial class SourceConfigService : IDisposable
         // 2. Check UTF-8 plain JSON, plain Base64 JSON, or AES-CBC hex ($#key#$)
         try
         {
-            var text = new UTF8Encoding(false, true).GetString(bytes).Trim().Trim('\uFEFF');
+            var text = SubscriptionText.Decode(bytes, characterSet).Trim().Trim('\uFEFF');
             if (LooksLikeJsonObject(text)) return text;
             if (TryDecodeAesHexConfig(text, out var aesDecoded)) return aesDecoded;
             if (TryDecodeBase64Json(text, out var b64Decoded)) return b64Decoded;
@@ -919,17 +960,22 @@ public sealed partial class SourceConfigService : IDisposable
         json = string.Empty;
         try
         {
+            if (candidate.StartsWith("base64://", StringComparison.OrdinalIgnoreCase)) candidate = candidate[9..];
+            else if (candidate.StartsWith("data:", StringComparison.OrdinalIgnoreCase) &&
+                candidate.IndexOf(";base64,", StringComparison.OrdinalIgnoreCase) is > 4 and <= 128 and var marker)
+                candidate = candidate[(marker + 8)..];
             var cleaned = string.Concat(candidate.Where(c => !char.IsWhiteSpace(c))).Replace('-', '+').Replace('_', '/');
             if (cleaned.Length < 4) return false;
             cleaned = cleaned.PadRight(cleaned.Length + (4 - cleaned.Length % 4) % 4, '=');
-            var decoded = Encoding.UTF8.GetString(Convert.FromBase64String(cleaned)).Trim().Trim('\uFEFF');
+            var decoded = SubscriptionText.Decode(SubscriptionText.Unpack(Convert.FromBase64String(cleaned),
+                SubscriptionText.RepositoryLimit)).Trim().Trim('\uFEFF');
             if (LooksLikeJsonObject(decoded))
             {
                 json = decoded;
                 return true;
             }
         }
-        catch (FormatException) { }
+        catch (Exception ex) when (ex is FormatException or InvalidDataException) { }
         return false;
     }
 

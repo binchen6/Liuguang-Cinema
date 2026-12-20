@@ -123,6 +123,13 @@
             <InfoBar IsOpen="{Binding HasSuccess}" Message="{Binding StatusMessage}"
                      Severity="Success" IsClosable="False"
                      Visibility="{Binding HasSuccess, Converter={StaticResource BoolToVisibility}}" />
+            <InfoBar IsOpen="{Binding HasAccountVerification}" Severity="Informational" IsClosable="False"
+                     Message="B 站需要安全验证。本机记录可继续使用。"
+                     Visibility="{Binding HasAccountVerification, Converter={StaticResource BoolToVisibility}}">
+                <InfoBar.ActionButton>
+                    <Button Content="完成验证" Click="OnAccountVerification" />
+                </InfoBar.ActionButton>
+            </InfoBar>
         </StackPanel>
 
         <!-- 统一横向分段导航（五层光学磨砂槽 + 弹性晶体滑行胶囊 + 底部朱砂光点，支持滚轮横滑） -->
@@ -222,6 +229,8 @@
         <Grid x:Name="ContentHost" Grid.Row="2">
             <Grid Visibility="{Binding IsHistoryTab, Converter={StaticResource BoolToVisibility}}">
                 <GridView x:Name="HistoryGrid" ItemsSource="{Binding History}"
+                          controls:ViewportPaging.Command="{Binding MoreAccountCommand}" controls:ViewportPaging.More="{Binding AccountHasMore}"
+                          controls:ViewportPaging.Busy="{Binding AccountLoading}"
                           Style="{StaticResource LibraryCoverGridStyle}" ItemContainerStyle="{StaticResource LibraryCoverItemStyle}"
                           Loaded="OnCoverGridLoaded" SizeChanged="OnCoverGridSizeChanged" SelectionChanged="OnHistorySelectionChanged"
                           ContainerContentChanging="OnHistoryCardChanging"
@@ -243,6 +252,7 @@
                         </DataTemplate>
                     </GridView.ItemTemplate>
                 </GridView>
+                <controls:FeedTopButton Target="{Binding ElementName=HistoryGrid}" />
 
                 <StackPanel HorizontalAlignment="Center" VerticalAlignment="Center"
                             MaxWidth="380" Spacing="{StaticResource SpaceSmall}"
@@ -261,6 +271,8 @@
             <!-- 收藏 -->
             <Grid Visibility="{Binding IsFavoritesTab, Converter={StaticResource BoolToVisibility}}">
                 <GridView x:Name="FavoritesGrid" ItemsSource="{Binding Favorites}" ItemClick="OnFavoriteClick"
+                          controls:ViewportPaging.Command="{Binding MoreAccountCommand}" controls:ViewportPaging.More="{Binding AccountHasMore}"
+                          controls:ViewportPaging.Busy="{Binding AccountLoading}"
                           Style="{StaticResource LibraryCoverGridStyle}" ItemContainerStyle="{StaticResource LibraryCoverItemStyle}"
                           Loaded="OnCoverGridLoaded" SizeChanged="OnCoverGridSizeChanged" AutomationProperties.Name="收藏">
                     <GridView.ItemTemplate>
@@ -273,6 +285,7 @@
                         </DataTemplate>
                     </GridView.ItemTemplate>
                 </GridView>
+                <controls:FeedTopButton Target="{Binding ElementName=FavoritesGrid}" />
                 <StackPanel HorizontalAlignment="Center" VerticalAlignment="Center"
                             MaxWidth="380" Spacing="{StaticResource SpaceSmall}"
                             Visibility="{Binding EmptyFavorites, Converter={StaticResource StringToVisibility}}">
@@ -302,6 +315,7 @@
                         </DataTemplate>
                     </GridView.ItemTemplate>
                 </GridView>
+                <controls:FeedTopButton Target="{Binding ElementName=DownloadsGrid}" />
                 <StackPanel HorizontalAlignment="Center" VerticalAlignment="Center"
                             MaxWidth="380" Spacing="{StaticResource SpaceSmall}"
                             Visibility="{Binding EmptyDownloads, Converter={StaticResource StringToVisibility}}">
@@ -360,6 +374,7 @@
                             </DataTemplate>
                         </GridView.ItemTemplate>
                     </GridView>
+                    <controls:FeedTopButton Target="{Binding ElementName=LocalGrid}" />
                     <StackPanel HorizontalAlignment="Center" VerticalAlignment="Center" MaxWidth="420"
                                 Spacing="{StaticResource SpaceSmall}" Visibility="{Binding EmptyLocal, Converter={StaticResource StringToVisibility}}">
                         <ContentControl Style="{StaticResource LibrarySymbol}">
@@ -516,6 +531,7 @@
                             </DataTemplate>
                         </GridView.ItemTemplate>
                     </GridView>
+                    <controls:FeedTopButton Target="{Binding ElementName=MediaServerGrid}" />
 
                     <StackPanel HorizontalAlignment="Center" VerticalAlignment="Center" MaxWidth="460"
                                 Spacing="{StaticResource SpaceSmall}" Visibility="{Binding EmptyMediaServer, Converter={StaticResource StringToVisibility}}">

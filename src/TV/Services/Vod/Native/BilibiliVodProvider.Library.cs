@@ -9,9 +9,43 @@ public sealed partial class BilibiliVodProvider
 {
     internal const string LibraryKey = "app:personal:bilibili";
 
+    internal static bool ReservedKey(string? key) => string.Equals(key?.Trim(), LibraryKey, StringComparison.OrdinalIgnoreCase);
+
+    private static bool PositiveId(string value) =>
+        long.TryParse(value, NumberStyles.None, CultureInfo.InvariantCulture, out var number) && number > 0;
+
+    // Old desktop builds also used BV...@aid for an ordinary video.
+    internal static bool ValidLibraryItem(VodItem item)
+    {
+        if (!ReservedKey(item.SiteKey)) return true;
+        if (item is not { SiteKey: LibraryKey, SiteName: "哔哩哔哩", FromLinkedDevice: false,
+            LinkedAction: false, LibrarySiteDigest: null, LinkedSiteDigest: null, Id.Length: > 0 and <= 40 }) return false;
+        var id = item.Id;
+        return IsBvid(id) || PositiveId(id) ||
+            (id.StartsWith("ss", StringComparison.Ordinal) || id.StartsWith("ep", StringComparison.Ordinal)) && PositiveId(id[2..]) ||
+            id.Length > 13 && id[12] == '@' && IsBvid(id[..12]) && PositiveId(id[13..]);
+    }
+
+    internal static bool ValidLibraryPlayback(PlaybackRequest request)
+    {
+        if (!ReservedKey(request.SiteKey) && !ReservedKey(request.Item?.SiteKey)) return true;
+        if (request is not { Kind: PlaybackKind.Vod, SiteKey: LibraryKey, IsIncomingCast: false, LinkedSiteDigest: null,
+            Headers.Count: 0, Url.Length: > 0 and <= 80, Item: { SiteKey: LibraryKey, PlayFrom: "B站",
+                PlayUrl.Length: > 0 } item } || !ValidLibraryItem(item) || request.VodId != item.Id) return false;
+        var parts = request.Url.Split('+');
+        if (parts.Length is < 2 or > 3 || !PositiveId(parts[0]) || !PositiveId(parts[1])) return false;
+        var series = item.Id.StartsWith("ss", StringComparison.Ordinal) || item.Id.StartsWith("ep", StringComparison.Ordinal);
+        if (series != (parts.Length == 3) || series && (!parts[2].StartsWith("ep", StringComparison.Ordinal) ||
+            !PositiveId(parts[2][2..]))) return false;
+        if (PositiveId(item.Id) && item.Id != parts[0] ||
+            item.Id.Length > 13 && item.Id[12] == '@' && item.Id[13..] != parts[0]) return false;
+        return request.Lines?.ElementAtOrDefault(request.LineIndex)?.Episodes?.ElementAtOrDefault(request.EpisodeIndex)?.Url == request.Url &&
+            item.PlayUrl.Split('#').Any(part => part.EndsWith("$" + request.Url, StringComparison.Ordinal));
+    }
+
     internal static SourceSite NewLibrarySite() => new()
     {
-        Key = LibraryKey, Name = "哔哩哔哩", Api = "csp_Bili", Type = 3,
+        Key = LibraryKey, Name = "哔哩哔哩", Api = "csp_Bili", Type = 3, IsPersonalBilibili = true,
         Searchable = 0, Filterable = 0, QuickSearch = 0, Changeable = 0
     };
 
@@ -22,6 +56,7 @@ public sealed partial class BilibiliVodProvider
         if (list.ValueKind == JsonValueKind.Null) return new([], false, 0);
         if (list.ValueKind != JsonValueKind.Array) throw new InvalidDataException("B 站列表格式无法识别。");
         var entries = new List<VodItem>();
+        var added = new Dictionary<string, DateTimeOffset>(StringComparer.Ordinal);
         var seen = new HashSet<string>(StringComparer.Ordinal);
         var unavailable = 0;
         foreach (var item in list.EnumerateArray())
@@ -63,6 +98,8 @@ public sealed partial class BilibiliVodProvider
                 if (label.Length == 0) label = Text(item, "index_show");
             }
             if (!seen.Add(id)) continue;
+            if (favorite && Long(item, "fav_time") is > 0 and < 253402300800L and var timestamp)
+                added[id] = DateTimeOffset.FromUnixTimeSeconds(timestamp);
             entries.Add(new VodItem
             {
                 SiteKey = LibraryKey, SiteName = "哔哩哔哩", Id = id, Name = name,
@@ -77,10 +114,10 @@ public sealed partial class BilibiliVodProvider
             JsonValueKind.Number => Long(data, "has_more") > 0,
             _ => (long)page * (favorite ? 20 : 30) < total
         };
-        return new(entries, more && list.GetArrayLength() > 0, unavailable);
+        return new(entries, more && list.GetArrayLength() > 0, unavailable, added);
     }
 
-    private static string LibraryPicture(JsonElement item, string field = "cover")
+    internal static string LibraryPicture(JsonElement item, string field = "cover")
     {
         var cover = Text(item, field);
         if (cover.StartsWith("//", StringComparison.Ordinal)) cover = "https:" + cover;
@@ -94,9 +131,19 @@ public sealed partial class BilibiliVodProvider
     {
         if (!NumericId(id[2..])) throw new InvalidDataException("番剧编号无效。");
         var cookie = account is null ? null : await account.GetPlaybackCookieAsync(token).ConfigureAwait(false);
-        var data = await ReadApiQueryAsync(site, "/pgc/view/web/season", "season_id=" + id[2..], token, cookie,
+        var useEpisode = id.StartsWith("ep", StringComparison.Ordinal);
+        var data = await ReadApiQueryAsync(site, "/pgc/view/web/season", (useEpisode ? "ep_id=" : "season_id=") + id[2..], token, cookie,
             allowLoginRetry: false).ConfigureAwait(false);
-        return ParseSeason(id, data);
+        if (!useEpisode) return ParseSeason(id, data);
+        var season = Text(data, "season_id");
+        if (!NumericId(season)) throw new InvalidDataException("B 站没有返回剧集编号。");
+        var detail = ParseSeason("ss" + season, data);
+        var matches = detail.PlayUrl.Split('#').Where(part => part.EndsWith("+" + id, StringComparison.Ordinal)).Take(2).ToArray();
+        if (matches.Length != 1)
+            throw new InvalidDataException("原剧集已不在这份 B 站正片列表。");
+        detail.BilibiliRequestedPart = matches[0][(matches[0].LastIndexOf('$') + 1)..];
+        detail.Id = id;
+        return detail;
     }
 
     internal static VodItem ParseSeason(string id, JsonElement data)

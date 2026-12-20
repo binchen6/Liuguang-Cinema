@@ -41,7 +41,12 @@ public sealed partial class SettingsPage : Page
             FlushTypeScale();
             App.Services.SiteLink.Changed -= RefreshSiteLink;
             StopBiliWatch();
-            _loginFlyout?.Hide();
+            if (_loginFlyout is { } login)
+            {
+                (login.Content as CloudLoginPanel)?.Release();
+                login.Hide();
+                _loginFlyout = null;
+            }
             if (_storageSegmentsWired && DataContext is SettingsViewModel vm)
             {
                 vm.PropertyChanged -= OnAppearanceChanged;
@@ -171,7 +176,7 @@ public sealed partial class SettingsPage : Page
             (2, FindDandan, "弹幕"),
             (3, FindAccount, "云盘 网盘 登录"),
             (3, FindBilibili, "B站 B 站 bilibili 哔哩哔哩 登录 收藏 排序 追番 追剧 想看 在看 看过"),
-            (3, FindDrive, "网盘 预读"),
+            (3, FindDrive, "网盘 WebDAV 预读 加速 并发连接 分块"),
             (4, FindDns, "网络"),
             (4, FindConcurrent, "并发"),
             (5, FindTheme, "深色 浅色 跟随系统 晴夏 夏夜"),
@@ -334,7 +339,7 @@ public sealed partial class SettingsPage : Page
             var account = App.Services.BilibiliAccount;
             var revision = account.AccountRevision;
             using var dialog = new BilibiliLoginDialog(account, XamlRoot);
-            await DialogKit.ShowAsync(dialog);
+            await dialog.ShowForOwnerAsync(this, () => CloudPane.Visibility == Visibility.Visible);
             if (revision == account.AccountRevision && IsLoaded && CloudPane.Visibility == Visibility.Visible)
                 await UpdateBiliStateAsync();
         }
@@ -463,7 +468,7 @@ public sealed partial class SettingsPage : Page
     private async void OnImportLocalRepositoryClick(object sender, RoutedEventArgs e)
     {
         var picker = new Microsoft.Windows.Storage.Pickers.FileOpenPicker(App.Window.AppWindow.Id);
-        foreach (var extension in new[] { ".zip", ".json", ".txt", ".conf" }) picker.FileTypeFilter.Add(extension);
+        foreach (var extension in new[] { ".zip", ".json", ".txt", ".conf", ".m3u", ".m3u8", ".gz" }) picker.FileTypeFilter.Add(extension);
         try
         {
             if (await picker.PickSingleFileAsync() is { } file) await ViewModel.ImportLocalRepositoryAsync(file.Path);
@@ -509,25 +514,43 @@ public sealed partial class SettingsPage : Page
     {
         if (sender is not Button { Tag: Models.CloudProviderKind provider } anchor || _loginFlyout is not null) return;
         var model = ViewModel;
-        var presenter = new CloudLoginPanel { DataContext = model.CloudLogin };
+        var presenter = new CloudLoginPanel();
         var flyout = new Flyout { Placement = FlyoutPlacementMode.BottomEdgeAlignedRight, Content = presenter };
+        if (!presenter.TryBind(model.CloudLogin, provider, OnCloudLoginSucceeded))
+        {
+            model.StatusMessage = "请先完成或关闭已打开的网盘登录窗口。";
+            return;
+        }
         presenter.CloseRequested += (_, _) => flyout.Hide();
         _loginFlyout = flyout;
-        model.CloudLogin.Succeeded += OnCloudLoginSucceeded;
+        flyout.Opened += (_, _) =>
+        {
+            if (IsLoaded && ReferenceEquals(model, DataContext) && ReferenceEquals(flyout, _loginFlyout) && presenter.IsCurrent)
+                presenter.Start();
+            else flyout.Hide();
+        };
+        flyout.Closing += (_, _) => presenter.Release();
         flyout.Closed += (_, _) =>
         {
-            model.CloudLogin.Succeeded -= OnCloudLoginSucceeded;
-            _loginFlyout = null;
-            model.CancelCloudLoginCommand.Execute(null);
+            presenter.Release();
+            if (ReferenceEquals(flyout, _loginFlyout)) _loginFlyout = null;
         };
-        model.StartCloudLoginCommand.Execute(provider.ToString());
-        flyout.ShowAt(anchor);
+        try { flyout.ShowAt(anchor); }
+        catch (Exception)
+        {
+            presenter.Release();
+            _loginFlyout = null;
+            model.StatusMessage = "登录面板无法打开，请重试。";
+        }
     }
 
     private async void OnCloudLoginSucceeded(object? sender, Models.CloudProviderKind provider)
     {
-        await ViewModel.RefreshCloudAccountsCommand.ExecuteAsync(null);
-        _loginFlyout?.Hide();
+        if (!IsLoaded || _loginFlyout is not { Content: CloudLoginPanel { IsCurrent: true } panel } current ||
+            !ReferenceEquals(sender, panel) || DataContext is not SettingsViewModel model || model.CloudLogin.Provider != provider)
+            return;
+        current.Hide();
+        await model.RefreshCloudAccountsCommand.ExecuteAsync(null);
     }
 
     private async Task<bool> ConfirmAsync(string title, string message, string action)

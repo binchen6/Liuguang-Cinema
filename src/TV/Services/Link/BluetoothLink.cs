@@ -2,6 +2,7 @@ using System.Runtime.InteropServices.WindowsRuntime;
 using Windows.Storage.Streams;
 using Windows.Devices.Bluetooth;
 using Windows.Devices.Bluetooth.Rfcomm;
+using Windows.Networking;
 using Windows.Networking.Sockets;
 using Windows.Devices.Radios;
 
@@ -17,6 +18,8 @@ internal sealed class BluetoothLink : IDisposable
     private Radio? _radio;
     private bool _closed;
     private Action<Stream>? _accepted;
+    private int _checking;
+    private const SocketProtectionLevel RequiredProtection = SocketProtectionLevel.BluetoothEncryptionWithAuthentication;
 
     internal async Task OpenAsync(Action<Stream> accepted, CancellationToken token)
     {
@@ -39,7 +42,7 @@ internal sealed class BluetoothLink : IDisposable
             _listener.ConnectionReceived += Receive;
         }
         await _listener.BindServiceNameAsync(provider.ServiceId.AsString(),
-            SocketProtectionLevel.BluetoothEncryptionWithAuthentication).AsTask(token).ConfigureAwait(false);
+            RequiredProtection).AsTask(token).ConfigureAwait(false);
         lock (_gate)
         {
             ObjectDisposedException.ThrowIf(_closed, this);
@@ -91,22 +94,64 @@ internal sealed class BluetoothLink : IDisposable
     private void Receive(StreamSocketListener sender, StreamSocketListenerConnectionReceivedEventArgs args)
     {
         var socket = args.Socket;
+        if (Interlocked.Increment(ref _checking) > 4)
+        {
+            Interlocked.Decrement(ref _checking);
+            socket.Dispose();
+            return;
+        }
+        _ = VerifyPeerAsync(sender, socket);
+    }
+
+    // Some Windows RFCOMM drivers return PlainSocket on the incoming StreamSocket
+    // even though the listener was bound with mandatory authentication/encryption.
+    // Never infer a secure bond from this property or the peer name. The only
+    // listener advertising this service must have bound at RequiredProtection.
+    // The live OS pairing, certificate pin and application proof are independent.
+    internal static bool AllowsPeer(bool secureListener, HostNameType type, SocketProtectionLevel level,
+        bool paired, bool connected) =>
+        secureListener && type == HostNameType.Bluetooth && paired && connected &&
+        level is RequiredProtection or SocketProtectionLevel.PlainSocket;
+
+    private async Task VerifyPeerAsync(StreamSocketListener sender, StreamSocket socket)
+    {
+        var handedOff = false;
         try
         {
-            Action<Stream>? accept;
-            lock (_gate) accept = _accepted;
-            if (accept is null || socket.Information.ProtectionLevel != SocketProtectionLevel.BluetoothEncryptionWithAuthentication)
+            var info = socket.Information;
+            var host = info.RemoteHostName;
+            var level = info.ProtectionLevel;
+            if (host?.Type != HostNameType.Bluetooth) return;
+            lock (_gate)
             {
-                if (accept!=null) Diagnostics.Log("蓝牙连接缺少加密认证，已拒绝");
-                socket.Dispose();
+                if (!ReferenceEquals(sender, _listener) || _closed || _provider == null) return;
+            }
+            using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(5));
+            using var remote = await BluetoothDevice.FromHostNameAsync(host).AsTask(timeout.Token).ConfigureAwait(false);
+            var paired = remote?.DeviceInformation?.Pairing?.IsPaired == true;
+            var connected = remote?.ConnectionStatus == BluetoothConnectionStatus.Connected;
+            Action<Stream>? accept;
+            lock (_gate)
+            {
+                var secured = ReferenceEquals(sender, _listener) && !_closed && _provider != null;
+                accept = AllowsPeer(secured, host.Type, level, paired, connected) ? _accepted : null;
+            }
+            if (accept == null)
+            {
+                Diagnostics.Log($"蓝牙接入未通过验证，保护级别 {level}，配对 {paired}，在线 {connected}");
                 return;
             }
             accept(new Duplex(socket));
+            handedOff = true;
         }
-        catch (Exception ex)
+        catch (Exception ex) when (ex is not OutOfMemoryException)
         {
-            socket.Dispose();
             Diagnostics.Log($"蓝牙接入未完成: {ex.GetType().Name}");
+        }
+        finally
+        {
+            Interlocked.Decrement(ref _checking);
+            if (!handedOff) socket.Dispose();
         }
     }
 

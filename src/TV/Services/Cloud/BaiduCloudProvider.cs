@@ -16,6 +16,7 @@ public sealed class BaiduCloudProvider : ICloudDriveProvider, IDisposable
     private readonly CloudHttpClient _http;
     private readonly Func<CancellationToken, Task<string>> _credential;
     private readonly DatabaseService _database;
+    internal CloudShareActions ShareActions { get; set; } = new();
     private readonly ConcurrentDictionary<string, ShareContext> _shareContexts = new(StringComparer.Ordinal);
     private readonly SemaphoreSlim _saveLock = new(1, 1);
 
@@ -52,6 +53,7 @@ public sealed class BaiduCloudProvider : ICloudDriveProvider, IDisposable
             cookie = MergeShareCookie(cookie, verify.Cookies);
         }
         var page = await RequestAsync(HttpMethod.Get, link.ToShareUrl(), cookie, null, cancellationToken).ConfigureAwait(false);
+        CloudAccountReply.Check(Kind, new CloudHttpResult(page.StatusCode, default, []));
         if (page.StatusCode != HttpStatusCode.OK) throw new InvalidDataException($"百度分享页面读取失败（HTTP {(int)page.StatusCode}）。");
         var numericShareId = Number(page.Text, "shareid");
         // Logged-in share pages also contain the viewer's generic uk. Directory
@@ -103,10 +105,12 @@ public sealed class BaiduCloudProvider : ICloudDriveProvider, IDisposable
                 if (CloudSubtitleFiles.IsSubtitle(name)) subtitles.Add(file);
                 else if (IsMedia(name)) files.Add(file);
                 context.LastAccessedTicks = Environment.TickCount64;
-                _shareContexts[$"{link.ShareId}/{id}"] = context;
-                if (_shareContexts.Count > 512) EvictOldestShareContexts($"{link.ShareId}/{id}");
+                cancellationToken.ThrowIfCancellationRequested();
+                var key = $"{AccountKey(context.Cookie)}/{link.ShareId}/{id}";
+                _shareContexts[key] = context;
+                if (_shareContexts.Count > 512) EvictOldestShareContexts(key);
             }
-            if (list.GetArrayLength() < 200) break;
+            if (!CloudDirectoryPaging.HasMore(root, page, list.GetArrayLength(), 200)) break;
         }
     }
 
@@ -118,17 +122,8 @@ public sealed class BaiduCloudProvider : ICloudDriveProvider, IDisposable
             throw new NotSupportedException("百度网盘当前线路仅提供原画。");
         var credential = await RequireCredentialAsync(cancellationToken).ConfigureAwait(false);
         var savedId = file.ShareId == "drive" ? file.FileId : await SaveFileAsync(file, credential, cancellationToken).ConfigureAwait(false);
-        try
-        {
-            return await GetDownloadAsync(savedId, credential, file.Name, cancellationToken).ConfigureAwait(false);
-        }
-        catch (InvalidDataException) when (file.ShareId != "drive")
-        {
-            var settingKey = $"cloud.saved.Baidu.{AccountKey(credential)}/{file.ShareId}/{file.FileId}";
-            await _database.DeleteSettingAsync(settingKey, cancellationToken).ConfigureAwait(false);
-            savedId = await SaveFileAsync(file, credential, cancellationToken).ConfigureAwait(false);
-            return await GetDownloadAsync(savedId, credential, file.Name, cancellationToken).ConfigureAwait(false);
-        }
+        // A missing dlink or malformed response says nothing about whether the saved copy exists.
+        return await GetDownloadAsync(savedId, credential, file.Name, cancellationToken).ConfigureAwait(false);
     }
 
     private async Task<string> SaveFileAsync(CloudFile file, string credential, CancellationToken cancellationToken)
@@ -142,21 +137,38 @@ public sealed class BaiduCloudProvider : ICloudDriveProvider, IDisposable
         {
             stored = await _database.GetSettingAsync(settingKey, cancellationToken).ConfigureAwait(false);
             if (!string.IsNullOrWhiteSpace(stored)) return stored;
-            if (!_shareContexts.TryGetValue($"{file.ShareId}/{file.FileId}", out var context))
+            var key = $"{account}/{file.ShareId}/{file.FileId}";
+            if (!_shareContexts.TryGetValue(key, out var context))
                 throw new InvalidDataException("百度分享会话已过期，请重新打开详情。");
             context.LastAccessedTicks = Environment.TickCount64;
+            if (!file.FileId.All(char.IsAsciiDigit) || file.FileId.Length is 0 or > 20)
+                throw new InvalidDataException("百度分享文件标识无效。");
+            var permit = await ShareActions.ConfirmAsync(file, _database, settingKey, cancellationToken).ConfigureAwait(false);
             await EnsureSaveDirectoryAsync(credential, cancellationToken).ConfigureAwait(false);
+            if ((await FindSavedFileAsync(file, credential, false, cancellationToken).ConfigureAwait(false)).Length > 0)
+                throw new CloudShareDecisionException("网盘的“流光影院”目录已有同名文件，请从个人网盘打开，或先在网盘中核对。");
             var transferUrl = "https://pan.baidu.com/share/transfer?shareid=" + Uri.EscapeDataString(context.NumericShareId) +
                 "&from=" + Uri.EscapeDataString(context.Uk) + "&channel=chunlei&web=1&app_id=" + AppId +
-                "&bdstoken=" + Uri.EscapeDataString(context.BdsToken);
-            var response = await RequestAsync(HttpMethod.Post, transferUrl, context.Cookie,
-                [new("fsidlist", "[" + file.FileId + "]"), new("path", SaveDirectory)], cancellationToken).ConfigureAwait(false);
-            EnsureSuccess(ReadJson(response), "百度分享转存失败");
-            var saved = await FindSavedFileAsync(file.Name, file.Size, credential, cancellationToken).ConfigureAwait(false);
-            if (saved.Length == 0) throw new InvalidDataException("百度转存后未找到播放文件，请在我的云盘中确认。");
-            await _database.SetSettingAsync(settingKey, saved, cancellationToken).ConfigureAwait(false);
-            if (_shareContexts.Count > 512) EvictOldestShareContexts($"{file.ShareId}/{file.FileId}");
-            return saved;
+                "&ondup=newcopy&bdstoken=" + Uri.EscapeDataString(context.BdsToken);
+            return await permit.SubmitOnceAsync(async () =>
+            {
+                var response = await RequestAsync(HttpMethod.Post, transferUrl, context.Cookie,
+                    [new("fsidlist", "[" + file.FileId + "]"), new("path", SaveDirectory)], cancellationToken).ConfigureAwait(false);
+                var receipt = ReadJson(response);
+                EnsureSuccess(receipt, "百度分享转存失败");
+                var expectedId = ReceiptId(receipt);
+                for (var attempt = 0; attempt < 4; attempt++)
+                {
+                    if (attempt > 0) await Task.Delay(TimeSpan.FromMilliseconds(500 * attempt), cancellationToken).ConfigureAwait(false);
+                    var saved = await FindSavedFileAsync(file, credential, true, cancellationToken).ConfigureAwait(false);
+                    if (saved.Length == 0) continue;
+                    if (expectedId.Length > 0 && expectedId != saved) throw CloudShareActions.CopyPermit.Uncertain();
+                    await _database.SetSettingAsync(settingKey, saved, cancellationToken).ConfigureAwait(false);
+                    if (_shareContexts.Count > 512) EvictOldestShareContexts(key);
+                    return saved;
+                }
+                throw CloudShareActions.CopyPermit.Uncertain();
+            }, cancellationToken).ConfigureAwait(false);
         }
         finally { _saveLock.Release(); }
     }
@@ -184,19 +196,45 @@ public sealed class BaiduCloudProvider : ICloudDriveProvider, IDisposable
         EnsureSuccess(root, "百度播放目录创建失败");
     }
 
-    private async Task<string> FindSavedFileAsync(string name, long size, string credential, CancellationToken cancellationToken)
+    internal static string ReceiptId(JsonElement root)
     {
-        var response = await RequestAsync(HttpMethod.Get,
-            $"https://pan.baidu.com/api/list?dir={Uri.EscapeDataString(SaveDirectory)}&order=time&desc=1&showempty=0&web=1&page=1&num=200&app_id={AppId}",
-            credential, null, cancellationToken).ConfigureAwait(false);
-        var root = ReadJson(response);
-        EnsureSuccess(root, "百度播放目录读取失败");
-        if (!root.TryGetProperty("list", out var list) || list.ValueKind != JsonValueKind.Array) return string.Empty;
-        return list.EnumerateArray().Where(item => Long(item, "isdir") != 1 && String(item, "server_filename") == name)
-            .OrderByDescending(item => Long(item, "size") == size).ThenByDescending(item => Long(item, "server_mtime"))
-            .Select(item => String(item, "fs_id")).FirstOrDefault(value => value.Length > 0) ?? string.Empty;
+        if (!root.TryGetProperty("extra", out var extra) || extra.ValueKind != JsonValueKind.Object ||
+            !extra.TryGetProperty("list", out var list)) return "";
+        if (list.ValueKind != JsonValueKind.Array || list.GetArrayLength() != 1) throw CloudShareActions.CopyPermit.Uncertain();
+        return String(list[0], "to_fs_id");
     }
 
+    private async Task<string> FindSavedFileAsync(CloudFile file, string credential, bool verifySize, CancellationToken cancellationToken)
+    {
+        var savedId = "";
+        var seen = new HashSet<string>(StringComparer.Ordinal);
+        for (var page = 1; page <= 25; page++)
+        {
+            var response = await RequestAsync(HttpMethod.Get,
+                $"https://pan.baidu.com/api/list?dir={Uri.EscapeDataString(SaveDirectory)}&order=name&desc=0&showempty=0&web=1&page={page}&num=200&app_id={AppId}",
+                credential, null, cancellationToken).ConfigureAwait(false);
+            var root = ReadJson(response);
+            EnsureSuccess(root, "百度播放目录读取失败");
+            if (!root.TryGetProperty("list", out var list) || list.ValueKind != JsonValueKind.Array || list.GetArrayLength() > 200)
+                throw new CloudShareDecisionException("百度播放目录未完整返回，请在网盘中核对。");
+            foreach (var entry in list.EnumerateArray())
+            {
+                var id = String(entry, "fs_id");
+                if (id.Length is 0 or > 24 || !id.All(char.IsAsciiDigit) || !seen.Add(id) ||
+                    !entry.TryGetProperty("server_filename", out var raw) || raw.ValueKind != JsonValueKind.String ||
+                    string.IsNullOrWhiteSpace(raw.GetString()))
+                    throw new CloudShareDecisionException("百度播放目录未完整返回，请在网盘中核对。");
+                var name = raw.GetString()!;
+                if (!name.Equals(file.Name, StringComparison.OrdinalIgnoreCase)) continue;
+                if (savedId.Length > 0 || String(entry, "isdir") != "0" ||
+                    verifySize && (name != file.Name || file.Size <= 0 || Long(entry, "size") != file.Size))
+                    throw new CloudShareDecisionException("同名文件无法唯一核对，请在网盘中确认。");
+                savedId = id;
+            }
+            if (!CloudDirectoryPaging.HasMore(root, page, list.GetArrayLength(), 200, seen.Count)) return savedId;
+        }
+        throw new CloudShareDecisionException("播放目录内容较多，暂时无法排除同名文件，请在网盘中确认。");
+    }
     private async Task<CloudPlayResult> GetDownloadAsync(string fileId, string credential, string name, CancellationToken cancellationToken)
     {
         var response = await RequestAsync(HttpMethod.Get,
@@ -204,12 +242,9 @@ public sealed class BaiduCloudProvider : ICloudDriveProvider, IDisposable
             credential, null, cancellationToken).ConfigureAwait(false);
         var root = ReadJson(response);
         EnsureSuccess(root, "百度原画地址获取失败");
-        if (!root.TryGetProperty("list", out var list) || list.ValueKind != JsonValueKind.Array || list.GetArrayLength() == 0)
-            throw new InvalidDataException("百度未返回播放地址。");
-        var url = String(list[0], "dlink");
-        if (!Uri.TryCreate(url, UriKind.Absolute, out var media) || media.Scheme is not ("http" or "https"))
-            throw new InvalidDataException("百度播放地址无效。");
-        if (media.Scheme == "http") media = new UriBuilder(media) { Scheme = "https", Port = -1 }.Uri;
+        var url = CloudPlayerReply.Download(Kind, fileId, root);
+        if (!Uri.TryCreate(url, UriKind.Absolute, out var media))
+            throw new InvalidDataException("百度未返回与所选文件一致的原画地址。");
         var contentType = Services.Playback.HlsManifest.RecognizeResponse("https://media.invalid/" + Uri.EscapeDataString(name), null);
         return new CloudPlayResult(media.AbsoluteUri, Headers(CloudMediaCredentials.CanSendCookie(Kind, media) ? credential : string.Empty),
             contentType, CloudSubtitleFiles.Extension(name))
@@ -248,7 +283,8 @@ public sealed class BaiduCloudProvider : ICloudDriveProvider, IDisposable
 
     private static CloudDriveListing ReadDriveListing(JsonElement root, string parentId, string path, int page)
     {
-        if (!root.TryGetProperty("list", out var list) || list.ValueKind != JsonValueKind.Array) return new CloudDriveListing([], false);
+        if (!root.TryGetProperty("list", out var list) || list.ValueKind != JsonValueKind.Array)
+            throw new InvalidDataException("百度网盘未返回有效的文件目录。");
         var items = new List<CloudDriveItem>();
         foreach (var item in list.EnumerateArray())
         {
@@ -261,7 +297,7 @@ public sealed class BaiduCloudProvider : ICloudDriveProvider, IDisposable
             items.Add(new CloudDriveItem(CloudProviderKind.Baidu, id, parent, name, itemPath, Long(item, "size"), Long(item, "isdir") == 1,
                 updated > 0 ? DateTimeOffset.FromUnixTimeSeconds(updated) : null));
         }
-        return new CloudDriveListing(items, list.GetArrayLength() == 100);
+        return new CloudDriveListing(items, CloudDirectoryPaging.HasMore(root, page, list.GetArrayLength()));
     }
 
     private async Task<string> RequireCredentialAsync(CancellationToken cancellationToken)
@@ -317,11 +353,14 @@ public sealed class BaiduCloudProvider : ICloudDriveProvider, IDisposable
         throw new InvalidDataException(message + "。");
     }
 
-    private static int ErrorCode(JsonElement root) => root.ValueKind == JsonValueKind.Object && root.TryGetProperty("errno", out var value) &&
-        value.ValueKind == JsonValueKind.Number && value.TryGetInt32(out var error) ? error : 0;
+    private static int ErrorCode(JsonElement root) => int.TryParse(String(root, "errno"), out var error)
+        ? error : throw new InvalidDataException("百度网盘未返回可核对的操作状态。");
 
     private static JsonElement ReadJson(CloudRawResult response)
     {
+        CloudAccountReply.Check(CloudProviderKind.Baidu, new CloudHttpResult(response.StatusCode, default, []));
+        if ((int)response.StatusCode is < 200 or >= 300)
+            throw new InvalidDataException($"百度网盘请求失败（HTTP {(int)response.StatusCode}）。");
         try
         {
             using var doc = JsonDocument.Parse(response.Text);

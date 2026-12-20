@@ -1,7 +1,7 @@
 #requires -Version 7.2
 [CmdletBinding()]
 param(
-    [Parameter(Mandatory)][ValidateSet('release','site-probe','playback-stress','pack-smoke')][string]$Tool,
+    [Parameter(Mandatory)][ValidateSet('release','site-probe','playback-stress','webdav-playback','pack-smoke')][string]$Tool,
     [Parameter(Mandatory)][string]$Dotnet,
     [Parameter(Mandatory)][string]$Compiler,
     [Parameter(Mandatory)][string]$ResponseFile,

@@ -48,8 +48,7 @@ public sealed partial class CloudDrivePage : Page
         }
         if (_loginDialog is not null)
         {
-            App.Services.CloudLogin.Succeeded -= OnCloudLoginSucceeded;
-            App.Services.CloudLogin.Close();
+            (_loginDialog.Content as CloudLoginPanel)?.Release();
             _loginDialog.Hide();
             _loginDialog = null;
         }
@@ -59,6 +58,7 @@ public sealed partial class CloudDrivePage : Page
     {
         if (e.PropertyName == nameof(CloudDriveViewModel.Destination) && _observed is { } vm)
         {
+            _loginDialog?.Hide();
             var next = DestinationIndex(vm);
             _hasPendingTransition = false;
             if (_lastAccountIndex >= 0 && next >= 0 && next != _lastAccountIndex)
@@ -143,8 +143,8 @@ public sealed partial class CloudDrivePage : Page
     private async Task ShowCloudLoginAsync()
     {
         if (_loginDialog is not null || ViewModel.RequiredLoginProvider is not { } provider || XamlRoot is null) return;
-        var coordinator = App.Services.CloudLogin;
-        var panel = new CloudLoginPanel { DataContext = coordinator };
+        var vm = ViewModel;
+        var panel = new CloudLoginPanel();
         var dialog = DialogKit.Configure(new ContentDialog
         {
             Title = $"{CloudAccountInfo.DisplayName(provider)}登录",
@@ -152,35 +152,44 @@ public sealed partial class CloudDrivePage : Page
             CloseButtonText = "稍后",
             DefaultButton = ContentDialogButton.Close
         }, XamlRoot, ActualTheme, maxWidth: 420);
-        _loginDialog = dialog;
-        coordinator.Succeeded += OnCloudLoginSucceeded;
-        panel.CloseRequested += (_, _) => dialog.Hide();
-        dialog.Opened += async (_, _) =>
+        if (!panel.TryBind(App.Services.CloudLogin, provider, OnCloudLoginSucceeded))
         {
-            try { await coordinator.StartAsync(provider); }
-            catch (Exception ex)
-            {
-                ViewModel.StatusMessage = "登录面板无法打开：" + ex.Message;
-                dialog.Hide();
-            }
+            vm.StatusMessage = "请先完成或关闭已打开的网盘登录窗口。";
+            return;
+        }
+        _loginDialog = dialog;
+        panel.CloseRequested += (_, _) => dialog.Hide();
+        dialog.Opened += (_, _) =>
+        {
+            if (IsLoaded && ReferenceEquals(dialog, _loginDialog) && ReferenceEquals(vm, _observed) &&
+                vm.Destination?.Provider == provider && vm.RequiredLoginProvider == provider && panel.IsCurrent)
+                panel.Start();
+            else dialog.Hide();
         };
-        dialog.Closing += (_, _) => coordinator.Close();
+        dialog.Closing += (_, _) => panel.Release();
         try { await DialogKit.ShowAsync(dialog); }
-        catch (Exception ex) { ViewModel.StatusMessage = "登录面板无法打开：" + ex.Message; }
+        catch (Exception)
+        {
+            if (IsLoaded && ReferenceEquals(vm, _observed)) vm.StatusMessage = "登录面板无法打开，请重试。";
+        }
         finally
         {
-            coordinator.Succeeded -= OnCloudLoginSucceeded;
-            coordinator.Close();
-            _loginDialog = null;
+            panel.Release();
+            if (ReferenceEquals(_loginDialog, dialog)) _loginDialog = null;
         }
     }
 
     private async void OnCloudLoginSucceeded(object? sender, CloudProviderKind provider)
     {
-        if (!IsLoaded || _loginDialog is null || ViewModel.Destination?.Provider != provider) return;
-        _loginDialog?.Hide();
-        ViewModel.RequiredLoginProvider = null;
-        try { await ViewModel.RefreshAccountsAsync(); }
-        catch (Exception ex) { if (IsLoaded) ViewModel.StatusMessage = ex.Message; }
+        // Saving the account can clear the old listing and its prompt before the QR poll returns.
+        if (!IsLoaded || _loginDialog is not { Content: CloudLoginPanel { IsCurrent: true } panel } dialog ||
+            !ReferenceEquals(sender, panel) || _observed is not { } vm || vm.Destination?.Provider != provider) return;
+        dialog.Hide();
+        vm.RequiredLoginProvider = null;
+        try { await vm.RefreshAccountsAsync(); }
+        catch (Exception)
+        {
+            if (IsLoaded && ReferenceEquals(vm, _observed)) vm.StatusMessage = "网盘账号刷新失败，请重试。";
+        }
     }
 }

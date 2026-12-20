@@ -10,6 +10,7 @@ namespace TV.Services.Cloud;
 public sealed class QuarkCloudProvider : ICloudDriveProvider, IDisposable
 {
     private readonly CloudHttpClient _http;
+    internal CloudShareActions ShareActions { get; set; } = new();
     private readonly Func<CancellationToken, Task<string>> _credential;
     private readonly DatabaseService _database;
     private readonly string _api;
@@ -18,13 +19,13 @@ public sealed class QuarkCloudProvider : ICloudDriveProvider, IDisposable
     private readonly ConcurrentDictionary<string, string> _savedIds = new();
     internal void ClearSavedIds() => _savedIds.Clear();
     private readonly SemaphoreSlim _saveLock = new(1, 1);
-    private readonly CloudCookieJar _jar = new();
+    private CookieContainer _jar = new(256, 128, 16_384);
+    private readonly Uri _sharedOrigin;
     private readonly SemaphoreSlim _jarLock = new(1, 1);
     private readonly SemaphoreSlim _persistLock = new(1, 1);
     private long _persistEpoch;
     private string? _seed;
     private string _persisted = string.Empty;
-    private readonly ConcurrentDictionary<string, string> _saveDirIds = new(StringComparer.Ordinal);
 
     public QuarkCloudProvider(CloudHttpClient http, CloudProviderKind kind, Func<CancellationToken, Task<string>> credential, DatabaseService database)
     {
@@ -34,6 +35,7 @@ public sealed class QuarkCloudProvider : ICloudDriveProvider, IDisposable
         _database = database;
         _api = kind == CloudProviderKind.UC ? "https://pc-api.uc.cn/1/clouddrive/" : "https://drive-pc.quark.cn/1/clouddrive/";
         _home = kind == CloudProviderKind.UC ? "https://drive.uc.cn/" : "https://pan.quark.cn/";
+        _sharedOrigin = new Uri(_home);
     }
 
     public void Dispose()
@@ -50,15 +52,21 @@ public sealed class QuarkCloudProvider : ICloudDriveProvider, IDisposable
 
     internal async Task SaveCredentialAsync(string credential, CancellationToken cancellationToken)
     {
-        await _jarLock.WaitAsync(cancellationToken).ConfigureAwait(false);
+        // Cookie rotation persists outside _jarLock. Serialize it with an explicit replacement.
+        await _persistLock.WaitAsync(cancellationToken).ConfigureAwait(false);
         try
         {
-            await _database.SetSettingAsync(CredentialKey, SecretStore.Protect(credential), cancellationToken).ConfigureAwait(false);
-            ResetCookieSession(credential);
-            _saveDirIds.Clear();
-            _savedIds.Clear();
+            await _jarLock.WaitAsync(cancellationToken).ConfigureAwait(false);
+            try
+            {
+                await _database.SetSettingAsync(CredentialKey, SecretStore.Protect(credential), cancellationToken).ConfigureAwait(false);
+                ResetCookieSession(credential);
+                _savedIds.Clear();
+                _tokens.Clear();
+            }
+            finally { _jarLock.Release(); }
         }
-        finally { _jarLock.Release(); }
+        finally { _persistLock.Release(); }
     }
 
     public async Task<CloudShare> GetShareAsync(string url, CancellationToken cancellationToken = default)
@@ -85,7 +93,7 @@ public sealed class QuarkCloudProvider : ICloudDriveProvider, IDisposable
         _tokens.GetAsync(shareId, passcode, async () =>
         {
             var result = await SendAsync(HttpMethod.Post, _api + "share/sharepage/token?" + ClientQuery, new { pwd_id = shareId, passcode }, string.Empty, CancellationToken.None).ConfigureAwait(false);
-            EnsureSuccess(result, "分享令牌获取失败");
+            EnsureSuccess(result, "分享令牌获取失败", account: false);
             var token = NestedString(result.Json, "data", "stoken");
             if (token.Length == 0) throw new InvalidDataException("分享不存在、已失效或需要提取码。");
             return token;
@@ -100,7 +108,7 @@ public sealed class QuarkCloudProvider : ICloudDriveProvider, IDisposable
         {
             var url = _api + "share/sharepage/detail?" + ClientQuery + "&pwd_id=" + link.ShareId + "&stoken=" + Uri.EscapeDataString(token) + "&pdir_fid=" + Uri.EscapeDataString(folderId) + "&force=0&_page=" + page + "&_size=200&_sort=file_type:asc,file_name:asc";
             var result = await SendAsync(HttpMethod.Get, url, null, string.Empty, cancellationToken).ConfigureAwait(false);
-            EnsureSuccess(result, "文件列表读取失败");
+            CloudAccountReply.CheckDirectory(Kind, result, account: false);
             var data = Property(result.Json, "data");
             var list = Property(data, "list");
             if (list.ValueKind != JsonValueKind.Array) break;
@@ -120,10 +128,7 @@ public sealed class QuarkCloudProvider : ICloudDriveProvider, IDisposable
                     files.Add(new CloudFile(Kind, link.ShareId, id, String(item, "share_fid_token"), name, Long(item, "size"), parentName, link.Passcode, ParentDirectoryId: folderId));
             }
             foreach (var folder in folders) await ListFilesAsync(link, folder.Id, token, folder.Name, files, subtitles, depth + 1, cancellationToken).ConfigureAwait(false);
-            var metadata = Property(data, "metadata");
-            var total = Long(metadata, "_total");
-            if (total <= 0) total = Long(metadata, "total");
-            if (list.GetArrayLength() < 200 || total > 0 && page * 200 >= total) break;
+            if (!CloudDirectoryPaging.HasMore(result.Json, page, list.GetArrayLength(), 200)) break;
             page++;
         }
     }
@@ -150,7 +155,7 @@ public sealed class QuarkCloudProvider : ICloudDriveProvider, IDisposable
         if (string.IsNullOrWhiteSpace(cookie)) throw new CloudAuthenticationException(Kind, $"{driveName}转码与原画需要扫码登录；公开分享浏览无需登录。");
         var savedId = file.ShareId == "drive"
             ? file.FileId
-            : await SaveFileAsync(file, cookie, forceRefresh: false, cancellationToken).ConfigureAwait(false);
+            : await SaveFileAsync(file, cookie, cancellationToken).ConfigureAwait(false);
 
         if (quality.RequestsOriginal)
             return await PlayOriginalAsync(file, savedId, cookie, includeOriginalAlternatives, allowTranscodeFallback, cancellationToken).ConfigureAwait(false);
@@ -190,8 +195,8 @@ public sealed class QuarkCloudProvider : ICloudDriveProvider, IDisposable
             }
             catch (InvalidOperationException ex) when (file.ShareId != "drive" && IsMissingFileError(ex.Message))
             {
-                savedId = await SaveFileAsync(file, cookie, forceRefresh: true, cancellationToken).ConfigureAwait(false);
-                download = await GetDownloadUrlAsync(savedId, cookie, cancellationToken).ConfigureAwait(false);
+                await InvalidateMissingFileAsync(file, cookie, savedId, cancellationToken).ConfigureAwait(false);
+                throw new CloudShareDecisionException("转存文件已失效，请重新打开分享并确认是否再次转存。");
             }
 
             if (download.Url.Length == 0)
@@ -229,7 +234,7 @@ public sealed class QuarkCloudProvider : ICloudDriveProvider, IDisposable
                 if (fallback.Url != rejectedUrl)
                     return fallback with { Notice = $"UC 网盘原画受限，已切换至 {fallback.ResolvedQuality?.Name ?? "可用转码"} 播放。" };
             }
-            catch (Exception ex) when (!cancellationToken.IsCancellationRequested && ex is not CloudAuthenticationException &&
+            catch (Exception ex) when (!cancellationToken.IsCancellationRequested && ex is not (CloudAuthenticationException or CloudShareDecisionException) &&
                 ex is InvalidDataException or InvalidOperationException or HttpRequestException or NotSupportedException or OperationCanceledException)
             {
                 Diagnostics.Log($"UC 原画受限后回退转码失败: {ex.GetType().Name}");
@@ -252,8 +257,8 @@ public sealed class QuarkCloudProvider : ICloudDriveProvider, IDisposable
         }
         catch (InvalidOperationException ex) when (file.ShareId != "drive" && IsMissingFileError(ex.Message))
         {
-            savedId = await SaveFileAsync(file, cookie, forceRefresh: true, cancellationToken).ConfigureAwait(false);
-            fetched = await ReadTranscodesAsync(savedId, cookie, cancellationToken).ConfigureAwait(false);
+            await InvalidateMissingFileAsync(file, cookie, savedId, cancellationToken).ConfigureAwait(false);
+            throw new CloudShareDecisionException("转存文件已失效，请重新打开分享并确认是否再次转存。");
         }
 
         var variants = fetched.Variants;
@@ -299,39 +304,48 @@ public sealed class QuarkCloudProvider : ICloudDriveProvider, IDisposable
         throw new NotSupportedException($"网盘未提供 {quality.Name}。");
     }
 
-    private async Task<string> SaveFileAsync(CloudFile file, string cookie, bool forceRefresh, CancellationToken cancellationToken)
+    private async Task InvalidateMissingFileAsync(CloudFile file, string cookie, string id, CancellationToken token)
+    {
+        var key = $"{AccountKey(cookie)}/{file.ShareId}/{file.FileId}";
+        await _saveLock.WaitAsync(token).ConfigureAwait(false);
+        try
+        {
+            _savedIds.TryRemove(new(key, id));
+            foreach (var suffix in new[] { key, $"{LegacyAccountKey(cookie)}/{file.ShareId}/{file.FileId}" })
+            {
+                var settingKey = $"cloud.saved.{Kind}.{suffix}";
+                if (await _database.GetSettingAsync(settingKey, token).ConfigureAwait(false) == id)
+                    await _database.DeleteSettingAsync(settingKey, token).ConfigureAwait(false);
+            }
+        }
+        finally { _saveLock.Release(); }
+    }
+
+    private async Task<string> SaveFileAsync(CloudFile file, string cookie, CancellationToken cancellationToken)
     {
         var account = AccountKey(cookie);
         var key = $"{account}/{file.ShareId}/{file.FileId}";
         var settingKey = $"cloud.saved.{Kind}.{key}";
-        if (!forceRefresh)
+        if (_savedIds.TryGetValue(key, out var existing)) return existing;
+        await _saveLock.WaitAsync(cancellationToken).ConfigureAwait(false);
+        try
         {
             if (_savedIds.TryGetValue(key, out var cached)) return cached;
             var stored = await _database.GetSettingAsync(settingKey, cancellationToken).ConfigureAwait(false);
             if (string.IsNullOrWhiteSpace(stored))
             {
-                // 会话 Cookie 会轮换，旧版本用整串 Cookie 做账号标识，这里顺手把历史转存记录迁移过来。
+                // Older versions keyed saved copies by the complete cookie.
                 var legacy = await _database.GetSettingAsync($"cloud.saved.{Kind}.{LegacyAccountKey(cookie)}/{file.ShareId}/{file.FileId}", cancellationToken).ConfigureAwait(false);
-                if (!string.IsNullOrWhiteSpace(legacy))
+                if (!string.IsNullOrWhiteSpace(legacy) && CloudShareLink.IsIdentifier(legacy))
                 {
                     stored = legacy;
                     await _database.SetSettingAsync(settingKey, legacy, cancellationToken).ConfigureAwait(false);
                 }
             }
-            if (!string.IsNullOrWhiteSpace(stored)) return _savedIds[key] = stored;
-        }
-        else
-        {
-            _savedIds.TryRemove(key, out _);
-            await _database.SetSettingAsync(settingKey, string.Empty, cancellationToken).ConfigureAwait(false);
-        }
-
-        await _saveLock.WaitAsync(cancellationToken).ConfigureAwait(false);
-        try
-        {
-            if (!forceRefresh && _savedIds.TryGetValue(key, out var cached)) return cached;
+            if (!string.IsNullOrWhiteSpace(stored) && CloudShareLink.IsIdentifier(stored)) return _savedIds[key] = stored;
             var token = await GetShareTokenAsync(file.ShareId, file.Passcode, cancellationToken).ConfigureAwait(false);
-            var dir = await EnsureSaveDirAsync(account, cookie, cancellationToken).ConfigureAwait(false);
+            var permit = await ShareActions.ConfirmAsync(file, _database, settingKey, cancellationToken).ConfigureAwait(false);
+            var dir = await EnsureSaveDirAsync(cookie, cancellationToken).ConfigureAwait(false);
             var body = new
             {
                 fid_list = new[] { file.FileId },
@@ -339,48 +353,79 @@ public sealed class QuarkCloudProvider : ICloudDriveProvider, IDisposable
                 to_pdir_fid = dir,
                 pwd_id = file.ShareId,
                 stoken = token,
-                pdir_fid = "0",
+                pdir_fid = CloudShareLink.IsIdentifier(file.ParentDirectoryId) ? file.ParentDirectoryId : "0",
                 scene = "link"
             };
-            var saved = await SendAsync(HttpMethod.Post, _api + "share/sharepage/save?" + ClientQuery, body, cookie, cancellationToken).ConfigureAwait(false);
-            EnsureSuccess(saved, "转存失败");
-            var taskId = NestedString(saved.Json, "data", "task_id");
-            for (var attempt = 0; attempt < 20 && taskId.Length > 0; attempt++)
+            return await permit.SubmitOnceAsync(async () =>
             {
-                var task = await SendAsync(HttpMethod.Get, _api + "task?" + ClientQuery + "&task_id=" + Uri.EscapeDataString(taskId) + "&retry_index=" + attempt, null, cookie, cancellationToken).ConfigureAwait(false);
-                EnsureSuccess(task, "转存状态读取失败");
-                var saveAs = Property(Property(task.Json, "data"), "save_as");
-                var ids = Property(saveAs, "save_as_top_fids");
-                if (ids.ValueKind == JsonValueKind.Array && ids.GetArrayLength() > 0)
+                var saved = await SendAsync(HttpMethod.Post, _api + "share/sharepage/save?" + ClientQuery, body, cookie, cancellationToken).ConfigureAwait(false);
+                EnsureSuccess(saved, "转存失败");
+                var taskId = NestedString(saved.Json, "data", "task_id");
+                var id = SavedFileId(saved.Json);
+                for (var attempt = 0; id.Length == 0 && attempt < 20 && taskId.Length > 0; attempt++)
                 {
-                    var id = ids[0].GetString() ?? string.Empty;
-                    if (id.Length > 0)
-                    {
-                        _savedIds[key] = id;
-                        await _database.SetSettingAsync(settingKey, id, cancellationToken).ConfigureAwait(false);
-                        return id;
-                    }
+                    if (attempt > 0) await Task.Delay(500, cancellationToken).ConfigureAwait(false);
+                    var task = await SendAsync(HttpMethod.Get, _api + "task?" + ClientQuery + "&task_id=" + Uri.EscapeDataString(taskId) + "&retry_index=" + attempt, null, cookie, cancellationToken).ConfigureAwait(false);
+                    EnsureSuccess(task, "转存状态读取失败");
+                    id = SavedFileId(task.Json);
                 }
-                await Task.Delay(500, cancellationToken).ConfigureAwait(false);
-            }
-            throw new InvalidOperationException("网盘转存超时，请稍后重试。");
+                if (id.Length == 0) throw CloudShareActions.CopyPermit.Uncertain();
+                await _database.SetSettingAsync(settingKey, id, cancellationToken).ConfigureAwait(false);
+                return _savedIds[key] = id;
+            }, cancellationToken).ConfigureAwait(false);
         }
         finally { _saveLock.Release(); }
     }
 
-    private async Task<string> EnsureSaveDirAsync(string account, string cookie, CancellationToken cancellationToken)
+    internal static string SavedFileId(JsonElement root)
     {
-        if (_saveDirIds.TryGetValue(account, out var savedDirectory)) return savedDirectory;
-        var root = await SendAsync(HttpMethod.Get, _api + "file/sort?" + ClientQuery + "&pdir_fid=0&_page=1&_size=200&_sort=file_type:asc,updated_at:desc", null, cookie, cancellationToken).ConfigureAwait(false);
-        EnsureSuccess(root, "网盘目录读取失败");
-        var list = Property(Property(root.Json, "data"), "list");
-        if (list.ValueKind == JsonValueKind.Array)
+        var ids = Property(Property(Property(root, "data"), "save_as"), "save_as_top_fids");
+        if (ids.ValueKind != JsonValueKind.Array || ids.GetArrayLength() == 0) return string.Empty;
+        if (ids.GetArrayLength() != 1 || ids[0].ValueKind is not (JsonValueKind.String or JsonValueKind.Number))
+            throw CloudShareActions.CopyPermit.Uncertain();
+        var id = ids[0].ToString();
+        return id != "0" && CloudShareLink.IsIdentifier(id) ? id : throw CloudShareActions.CopyPermit.Uncertain();
+    }
+
+    internal async Task<string?> FindSaveFolderAsync(string cookie, CancellationToken cancellationToken)
+    {
+        var seen = new HashSet<string>(StringComparer.Ordinal);
+        string? found = null;
+        for (var page = 1; page <= 25; page++)
+        {
+            var root = await SendAsync(HttpMethod.Get, _api + "file/sort?" + ClientQuery +
+                $"&pdir_fid=0&_page={page}&_size=200&_sort=file_type:asc,updated_at:desc", null, cookie, cancellationToken).ConfigureAwait(false);
+            CloudAccountReply.CheckDirectory(Kind, root);
+            var list = Property(Property(root.Json, "data"), "list");
             foreach (var item in list.EnumerateArray())
-                if (String(item, "file_name") == "流光影院" && Bool(item, "dir") && String(item, "fid") is { Length: > 0 } folder)
-                    return _saveDirIds[account] = folder;
+            {
+                var id = String(item, "fid");
+                var name = String(item, "file_name");
+                if (!CloudShareLink.IsIdentifier(id) || id == "0" || !seen.Add(id) ||
+                    string.IsNullOrWhiteSpace(name) || String(item, "pdir_fid") is not ("" or "0"))
+                    throw new CloudShareDecisionException("网盘目录信息不完整，请先核对转存目录。");
+                if (name != "流光影院") continue;
+                if (!Bool(item, "dir") || found is not null)
+                    throw new CloudShareDecisionException("网盘中有重名的“流光影院”项目，请先核对转存目录。");
+                found = id;
+            }
+            if (!CloudDirectoryPaging.HasMore(root.Json, page, list.GetArrayLength(), 200, seen.Count)) return found;
+        }
+        throw new CloudShareDecisionException("网盘根目录未完整返回，已停止转存。");
+    }
+
+    private async Task<string> EnsureSaveDirAsync(string cookie, CancellationToken cancellationToken)
+    {
+        var existing = await FindSaveFolderAsync(cookie, cancellationToken).ConfigureAwait(false);
+        if (existing is not null) return existing;
         var created = await SendAsync(HttpMethod.Post, _api + "file?" + ClientQuery, new { pdir_fid = "0", file_name = "流光影院", dir_path = "", dir_init_lock = false }, cookie, cancellationToken).ConfigureAwait(false);
         EnsureSuccess(created, "创建播放目录失败");
-        return _saveDirIds[account] = NestedString(created.Json, "data", "fid") is { Length: > 0 } id ? id : throw new InvalidDataException("网盘未返回播放目录。");
+        var body = Property(created.Json, "data");
+        var id = String(body, "fid");
+        if (!CloudShareLink.IsIdentifier(id) || id == "0" || String(body, "pdir_fid") is not ("" or "0") ||
+            String(body, "file_name") is not ("" or "流光影院") || body.TryGetProperty("dir", out _) && !Bool(body, "dir"))
+            throw new CloudShareDecisionException("网盘未能确认播放目录，请先在网盘中核实。");
+        return id;
     }
 
     private async Task<TranscodedVideo[]> ReadOptionalTranscodesAsync(string fileId, string cookie, CancellationToken token)
@@ -408,11 +453,10 @@ public sealed class QuarkCloudProvider : ICloudDriveProvider, IDisposable
             cookie,
             cancellationToken).ConfigureAwait(false);
 
-        var parsed = ParseTranscodes(result.Json);
-        if (result.StatusCode == HttpStatusCode.Unauthorized)
-            EnsureSuccess(result, "转码播放失败");
+        var parsed = ParseTranscodes(fileId, result.Json);
         if (Kind == CloudProviderKind.UC && HasUcRestriction(result))
             throw new UcPlaybackRestrictionException(UcPlaybackRestriction.PlaybackMessage);
+        CloudAccountReply.Check(Kind, result);
         if ((int)result.StatusCode is 400 or 404 or 405 or >= 500 ||
             String(result.Json, "message").Contains("plf_invalid", StringComparison.OrdinalIgnoreCase) ||
             parsed.Length == 0)
@@ -426,7 +470,7 @@ public sealed class QuarkCloudProvider : ICloudDriveProvider, IDisposable
             if (Kind == CloudProviderKind.UC && HasUcRestriction(result))
                 throw new UcPlaybackRestrictionException(UcPlaybackRestriction.PlaybackMessage);
             EnsureSuccess(result, "转码播放失败");
-            parsed = ParseTranscodes(result.Json);
+            parsed = ParseTranscodes(fileId, result.Json);
         }
         else
         {
@@ -436,32 +480,9 @@ public sealed class QuarkCloudProvider : ICloudDriveProvider, IDisposable
         return new TranscodeFetchResult(parsed, requestCookie);
     }
 
-    private static TranscodedVideo[] ParseTranscodes(JsonElement root)
-    {
-        var list = Property(Property(root, "data"), "video_list");
-        if (list.ValueKind != JsonValueKind.Array) return [];
-        var candidates = new List<TranscodedVideo>();
-        foreach (var video in list.EnumerateArray())
-        {
-            var info = Property(video, "video_info");
-            var url = String(info, "url");
-            if (!Uri.TryCreate(url, UriKind.Absolute, out var address) || !Services.Http.MediaRequestHeaders.IsHttpAddress(address)) continue;
-            var height = Long(info, "height");
-            if (height == 0) height = Long(video, "height");
-            if (height == 0) height = String(video, "resolution") switch
-            {
-                "4k" => 2160, "2k" => 1440, "super" => 1080, "high" => 720, "normal" => 480,
-                "low" => 360, "420p" => 420, _ => 0
-            };
-            var frameRate = VideoFormat.ReadFrameRate(String(info, "frame_rate"));
-            if (frameRate == 0) frameRate = VideoFormat.ReadFrameRate(String(info, "fps"));
-            if (frameRate == 0) frameRate = VideoFormat.ReadFrameRate(String(video, "frame_rate"));
-            if (frameRate == 0) frameRate = VideoFormat.ReadFrameRate(String(video, "fps"));
-            candidates.Add(new TranscodedVideo(address.AbsoluteUri, new VideoFormat(height is > 0 and <= int.MaxValue ? (int)height : 0, frameRate)));
-        }
-        return [.. candidates];
-    }
-
+    private TranscodedVideo[] ParseTranscodes(string fileId, JsonElement root) =>
+        CloudPlayerReply.Transcodes(Kind, fileId, root).OrderByDescending(row => row.Bitrate)
+            .Select(row => new TranscodedVideo(row.Url, row.Format)).ToArray();
     private static IReadOnlyList<QualityOption> TranscodingOptions(TranscodedVideo[] variants) =>
         [new QualityOption("原画", -1) { IsOriginal = true }, .. VideoFormat.ToOptions(variants.Select(item => item.Format), markHighestOriginal: false)];
 
@@ -475,29 +496,26 @@ public sealed class QuarkCloudProvider : ICloudDriveProvider, IDisposable
         var downloadApi = Kind == CloudProviderKind.Quark ? "https://drive.quark.cn/1/clouddrive/" : _api;
         var query = ClientQuery;
         var body = new { fids = new[] { fileId } };
-        var (result, requestCookie) = await SendAuthenticatedAsync(HttpMethod.Post, downloadApi + "file/download?" + query, body, cookie, cancellationToken).ConfigureAwait(false);
+        var issuer = downloadApi + "file/download?" + query;
+        var (result, requestCookie) = await SendAuthenticatedAsync(HttpMethod.Post, issuer, body, cookie, cancellationToken).ConfigureAwait(false);
         if (Kind == CloudProviderKind.Quark && (int)result.StatusCode is 404 or 405 or >= 500)
         {
-            (result, requestCookie) = await SendAuthenticatedAsync(HttpMethod.Post, _api + "file/download?" + query, body, cookie, cancellationToken).ConfigureAwait(false);
+            issuer = _api + "file/download?" + query;
+            (result, requestCookie) = await SendAuthenticatedAsync(HttpMethod.Post, issuer, body, cookie, cancellationToken).ConfigureAwait(false);
         }
         if (Kind == CloudProviderKind.Quark && (int)result.StatusCode is 400 or >= 500)
         {
-            (result, requestCookie) = await SendAuthenticatedAsync(HttpMethod.Post, _api + "file/download?" + query + "&uc_param_str=",
-                new { fids = fileId }, cookie, cancellationToken).ConfigureAwait(false);
+            issuer = _api + "file/download?" + query + "&uc_param_str=";
+            (result, requestCookie) = await SendAuthenticatedAsync(HttpMethod.Post, issuer, new { fids = fileId }, cookie, cancellationToken).ConfigureAwait(false);
         }
         if (Kind == CloudProviderKind.UC && HasUcRestriction(result))
             throw new UcPlaybackRestrictionException(UcPlaybackRestriction.OriginalMessage);
         EnsureSuccess(result, "原画地址获取失败");
-        var data = Property(result.Json, "data");
-        if (data.ValueKind == JsonValueKind.Array)
-        {
-            if (data.GetArrayLength() == 0) return new DownloadLinkResult(string.Empty, requestCookie);
-            data = data[0];
-        }
-        var url = data.ValueKind == JsonValueKind.String ? data.GetString() : String(data, "download_url");
-        var resolved = Uri.TryCreate(url, UriKind.Absolute, out var media) && Services.Http.MediaRequestHeaders.IsHttpAddress(media)
-            ? media.AbsoluteUri : string.Empty;
-        return new DownloadLinkResult(resolved, requestCookie);
+        var resolved = CloudPlayerReply.Download(Kind, fileId, result.Json);
+        var mediaCookie = resolved.Length > 0
+            ? CloudMediaCredentials.DownloadCookie(Kind, new Uri(issuer), new Uri(resolved), requestCookie, result.Cookies)
+            : string.Empty;
+        return new DownloadLinkResult(resolved, mediaCookie);
     }
 
     private static bool HasUcRestriction(CloudHttpResult result) =>
@@ -531,7 +549,8 @@ public sealed class QuarkCloudProvider : ICloudDriveProvider, IDisposable
         if (string.IsNullOrWhiteSpace(cookie)) return false;
         var result = await SendAsync(HttpMethod.Get, _api + "file/sort?" + ClientQuery + "&pdir_fid=0&_page=1&_size=1",
             null, cookie, cancellationToken).ConfigureAwait(false);
-        return result.StatusCode == HttpStatusCode.OK && Property(Property(result.Json, "data"), "list").ValueKind == JsonValueKind.Array;
+        CloudAccountReply.CheckDirectory(Kind, result);
+        return true;
     }
 
     public async Task<CloudDriveListing> ListFolderAsync(string folderId, string path, int page, CancellationToken cancellationToken = default)
@@ -541,7 +560,7 @@ public sealed class QuarkCloudProvider : ICloudDriveProvider, IDisposable
         page = Math.Max(1, page);
         var result = await SendAsync(HttpMethod.Get, _api + "file/sort?" + ClientQuery + "&pdir_fid=" + Uri.EscapeDataString(folderId) +
             "&_page=" + page + "&_size=100&_sort=file_type:asc,file_name:asc", null, cookie, cancellationToken).ConfigureAwait(false);
-        EnsureSuccess(result, "个人云盘目录读取失败");
+        CloudAccountReply.CheckDirectory(Kind, result);
         return ReadDriveListing(result, folderId, path, page);
     }
 
@@ -553,7 +572,7 @@ public sealed class QuarkCloudProvider : ICloudDriveProvider, IDisposable
         page = Math.Max(1, page);
         var result = await SendAsync(HttpMethod.Get, _api + "file/search?" + ClientQuery + "&q=" + Uri.EscapeDataString(keyword.Trim()) +
             "&_page=" + page + "&_size=100&_sort=file_type:asc,updated_at:desc", null, cookie, cancellationToken).ConfigureAwait(false);
-        EnsureSuccess(result, "个人云盘搜索失败");
+        CloudAccountReply.CheckDirectory(Kind, result);
         return ReadDriveListing(result, "0", "/", page);
     }
 
@@ -561,7 +580,8 @@ public sealed class QuarkCloudProvider : ICloudDriveProvider, IDisposable
     {
         var data = Property(result.Json, "data");
         var list = Property(data, "list");
-        if (list.ValueKind != JsonValueKind.Array) return new CloudDriveListing([], false);
+        if (list.ValueKind != JsonValueKind.Array)
+            throw new InvalidDataException("网盘未返回有效的文件目录。");
         var items = new List<CloudDriveItem>();
         foreach (var item in list.EnumerateArray())
         {
@@ -574,9 +594,7 @@ public sealed class QuarkCloudProvider : ICloudDriveProvider, IDisposable
             DateTimeOffset? modified = updated > 0 ? updated > 10_000_000_000 ? DateTimeOffset.FromUnixTimeMilliseconds(updated) : DateTimeOffset.FromUnixTimeSeconds(updated) : null;
             items.Add(new CloudDriveItem(Kind, id, parent, name, itemPath, Long(item, "size"), Bool(item, "dir"), modified));
         }
-        var metadata = Property(data, "metadata");
-        var total = Long(metadata, "_total") > 0 ? Long(metadata, "_total") : Long(metadata, "total");
-        return new CloudDriveListing(items, total > page * 100 || total == 0 && list.GetArrayLength() == 100);
+        return new CloudDriveListing(items, CloudDirectoryPaging.HasMore(result.Json, page, list.GetArrayLength()));
     }
 
     private static string JoinPath(string parent, string name) => (parent.Length == 0 ? "/" : parent).TrimEnd('/') + "/" + name;
@@ -608,9 +626,18 @@ public sealed class QuarkCloudProvider : ICloudDriveProvider, IDisposable
 
     private void ResetCookieSession(string cookie)
     {
-        _jar.Clear();
-        _jar.MergeHeader(cookie);
-        _seed = _persisted = cookie;
+        var domain = Kind == CloudProviderKind.UC ? ".uc.cn" : ".quark.cn";
+        var session = new CookieContainer(256, 128, 16_384);
+        foreach (var entry in cookie.Split(';', StringSplitOptions.TrimEntries | StringSplitOptions.RemoveEmptyEntries))
+        {
+            var pair = entry.Split('=', 2);
+            if (pair.Length != 2 || pair[0].Length == 0 || pair[1].Length == 0) continue;
+            try { session.Add(_sharedOrigin, new Cookie(pair[0], pair[1], "/", domain) { Secure = true }); }
+            catch (CookieException) { /* Ignore invalid attributes in a legacy header. */ }
+        }
+        _jar = session;
+        _seed = cookie;
+        _persisted = session.GetCookieHeader(_sharedOrigin);
         Interlocked.Increment(ref _persistEpoch);
     }
 
@@ -624,14 +651,18 @@ public sealed class QuarkCloudProvider : ICloudDriveProvider, IDisposable
     private async Task<(CloudHttpResult Result, string RequestCookie)> SendAuthenticatedAsync(
         HttpMethod method, string url, object? json, string seed, CancellationToken cancellationToken)
     {
-        string requestCookie;
+        var endpoint = new Uri(url);
+        string requestCookie, shared;
         long requestEpoch;
         await _jarLock.WaitAsync(cancellationToken).ConfigureAwait(false);
         try
         {
             if (!string.Equals(_seed, seed, StringComparison.Ordinal))
                 throw new InvalidOperationException("网盘账号已变更，请重新发起操作。");
-            requestCookie = _jar.ToHeader();
+            requestCookie = _jar.GetCookieHeader(endpoint);
+            shared = _jar.GetCookieHeader(_sharedOrigin);
+            if (requestCookie.Length == 0)
+                throw new CloudAuthenticationException(Kind, $"{CloudAccountInfo.DisplayName(Kind)}登录已失效，请重新登录。");
             requestEpoch = Volatile.Read(ref _persistEpoch);
         }
         finally { _jarLock.Release(); }
@@ -644,11 +675,26 @@ public sealed class QuarkCloudProvider : ICloudDriveProvider, IDisposable
         await _jarLock.WaitAsync(cancellationToken).ConfigureAwait(false);
         try
         {
-            if (!string.Equals(_seed, seed, StringComparison.Ordinal))
-                return (result, requestCookie);
-            if ((int)result.StatusCode < 400 && result.Cookies.Count > 0) _jar.Absorb(result.Cookies);
-            merged = _jar.ToHeader();
-            if (merged.Length > 0 && !string.Equals(merged, _persisted, StringComparison.Ordinal))
+            if (!string.Equals(_seed, seed, StringComparison.Ordinal) || requestEpoch != Volatile.Read(ref _persistEpoch))
+                throw new CloudShareDecisionException("网盘账号已变更，请重新发起操作。");
+            if (endpoint.AbsolutePath == "/1/clouddrive/file/download")
+                return (result, shared); // Signed-media rotation is scoped by GetDownloadUrlAsync.
+            if ((int)result.StatusCode is >= 200 and < 300 && result.Cookies.Count > 0 &&
+                CloudAccountReply.Accepted(result.Json) && _jar.GetCookieHeader(endpoint) == requestCookie)
+            {
+                CloudAccountReply.Check(Kind, result);
+                if (endpoint.AbsolutePath is "/1/clouddrive/file/sort" or "/1/clouddrive/file/search")
+                    CloudAccountReply.CheckDirectory(Kind, result);
+                foreach (var value in result.Cookies)
+                {
+                    try { _jar.SetCookies(endpoint, value); }
+                    catch (CookieException) { /* A malformed response cookie grants no access. */ }
+                }
+            }
+            // The web home never issues a response here. Only provider-wide
+            // root cookies can match it; API-only updates stay in this jar.
+            merged = _jar.GetCookieHeader(_sharedOrigin);
+            if (!string.Equals(merged, _persisted, StringComparison.Ordinal))
             {
                 _persisted = merged;
                 toPersist = merged;
@@ -671,8 +717,8 @@ public sealed class QuarkCloudProvider : ICloudDriveProvider, IDisposable
             }
             finally { _persistLock.Release(); }
         }
-        // Return requestCookie (bound to the signed download URL from this API call); rotated cookies in _jar apply to subsequent API calls.
-        return (result, requestCookie);
+        // Ordinary account API rotation applies to later account calls.
+        return (result, shared);
     }
 
     private static bool IsMissingFileError(string message) =>
@@ -681,15 +727,14 @@ public sealed class QuarkCloudProvider : ICloudDriveProvider, IDisposable
         message.Contains("不存在", StringComparison.Ordinal) ||
         message.Contains("file_not_found", StringComparison.OrdinalIgnoreCase);
 
-    private void EnsureSuccess(CloudHttpResult result, string fallback)
+    private void EnsureSuccess(CloudHttpResult result, string fallback, bool account = true)
     {
-        if (result.StatusCode == HttpStatusCode.Unauthorized)
-            throw new CloudAuthenticationException(Kind, $"{CloudAccountInfo.DisplayName(Kind)}登录已失效，请重新扫码。");
+        CloudAccountReply.Check(Kind, result, account);
         var code = String(result.Json, "code");
         var message = First(String(result.Json, "message"), String(result.Json, "msg"), code);
-        if ((int)result.StatusCode >= 400) throw new InvalidOperationException($"{fallback}（HTTP {(int)result.StatusCode}）{message}");
-        if ((int.TryParse(code, out var number) && number != 0) || (result.Json.ValueKind == JsonValueKind.Object && result.Json.TryGetProperty("success", out var success) && success.ValueKind == JsonValueKind.False))
-            throw new InvalidOperationException($"{fallback}：{message}");
+        if ((int)result.StatusCode is < 200 or >= 300) throw new InvalidOperationException($"{fallback}（HTTP {(int)result.StatusCode}）。");
+        if (!CloudAccountReply.Accepted(result.Json))
+            throw new InvalidOperationException(IsMissingFileError(message) ? $"{fallback}，文件不存在。" : fallback);
     }
 
     private static bool IsMedia(JsonElement item, string name) =>

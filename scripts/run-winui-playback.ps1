@@ -174,6 +174,7 @@ foreach ($mode in $Modes) {
     $process = [Diagnostics.Process]::Start($start)
     try {
         $process.ProcessorAffinity = [IntPtr]((1L -shl $Processors) - 1)
+        & "$PSScriptRoot/Invoke-NoticeUi.ps1" -Process $process -Profile $root -Decision Accept
         $deadline = 115000 + 1000 * $SteadySeconds
         if ($TraceNative) {
             # Correlate the time of receipt with diagnostic.log. Never save raw URLs or header values.

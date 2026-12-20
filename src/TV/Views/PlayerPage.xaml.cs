@@ -69,6 +69,7 @@ public sealed partial class PlayerPage : Page, IDisposable
     private Flyout? _danmakuFlyout;
     private Flyout? _subtitleFlyout;
     private ContentDialog? _cloudLoginDialog;
+    private (PlayerViewModel Owner, long Generation)? _cloudLoginOwner;
     private BilibiliLoginDialog? _bilibiliLoginDialog;
     private ContentDialog? _sourceDialog;
     private ContentDialog? _colorPromptDialog;
@@ -490,10 +491,10 @@ public sealed partial class PlayerPage : Page, IDisposable
         _bilibiliLoginDialog?.Hide();
         if (_cloudLoginDialog is not null)
         {
-            App.Services.CloudLogin.Succeeded -= OnCloudLoginSucceeded;
-            App.Services.CloudLogin.Close();
+            (_cloudLoginDialog.Content as CloudLoginPanel)?.Release();
             _cloudLoginDialog.Hide();
             _cloudLoginDialog = null;
+            _cloudLoginOwner = null;
         }
         PlaylistFlyout.Hide();
         _danmakuFlyout?.Hide();
@@ -901,6 +902,13 @@ public sealed partial class PlayerPage : Page, IDisposable
     {
         OnMenuFlyoutOpening(sender, args);
         QualityFlyout.Items.Clear();
+        if (ViewModel.QualityVerification is { } challenge)
+        {
+            var verify = new MenuFlyoutItem { Text = challenge.ActionText + "并重试切换" };
+            verify.Click += OnVerifyPlayback;
+            QualityFlyout.Items.Add(verify);
+            QualityFlyout.Items.Add(new MenuFlyoutSeparator());
+        }
         foreach (var quality in ViewModel.QualityOptions)
         {
             var item = new ToggleMenuFlyoutItem
@@ -913,7 +921,7 @@ public sealed partial class PlayerPage : Page, IDisposable
             item.Click += async (_, _) => await ViewModel.ChangeQualityAsync(quality);
             QualityFlyout.Items.Add(item);
         }
-        if (ViewModel.IsBilibiliPlayback)
+        if (ViewModel.CanManageBilibiliAccount || ViewModel.IsBilibiliPlayback && ViewModel.BiliAudioChoices.Count > 0)
         {
             QualityFlyout.Items.Add(new MenuFlyoutSeparator());
             if (ViewModel.BiliAudioChoices is { Count:>0 } tracks)
@@ -929,6 +937,13 @@ public sealed partial class PlayerPage : Page, IDisposable
                 }
                 QualityFlyout.Items.Add(audio);
             }
+            if (!ViewModel.CanManageBilibiliAccount) return;
+            if (ViewModel.OfficialPageSite is { } site && App.Services.Bilibili.MayChooseAccount(site))
+            {
+                var consent = new MenuFlyoutItem { Text = "此站点的 B 站账号授权" };
+                consent.Click += async (_, _) => await ShowBilibiliPermissionAsync(site);
+                QualityFlyout.Items.Add(consent);
+            }
             var account = new MenuFlyoutItem { Text = App.Services.BilibiliAccount.HasLogin
                 ? "B 站账号与会员权益" : "登录 B 站，获取更多画质和音质" };
             account.Click += async (_, _) => await ShowBilibiliLoginAsync();
@@ -936,16 +951,40 @@ public sealed partial class PlayerPage : Page, IDisposable
         }
     }
 
+    private async Task ShowBilibiliPermissionAsync(SourceSite site)
+    {
+        if (XamlRoot is not { } root || !IsLoaded) return;
+        var owner = ViewModel;
+        var generation = owner.SourceDialogGeneration;
+        bool Current() => IsLoaded && ReferenceEquals(owner, _vm) && generation == owner.SourceDialogGeneration &&
+            ReferenceEquals(site, owner.OfficialPageSite);
+        if (!Current()) return;
+        _hideTimer.Stop();
+        try
+        {
+            var challenge = App.Services.Bilibili.ChooseAccount(site);
+            var dialog = new SiteVerificationDialog(App.Services, challenge, root);
+            if (await dialog.ShowAsync(this, Current) && Current()) await owner.RefreshBilibiliQualityAsync();
+        }
+        catch (Exception) { if (Current()) owner.QualityMessage = "暂时无法更改 B 站授权，请重试。"; }
+        finally { if (IsLoaded) ShowControls(); }
+    }
+
     private async Task ShowBilibiliLoginAsync()
     {
-        if (XamlRoot is null || _bilibiliLoginDialog is not null) return;
+        if (XamlRoot is null || _bilibiliLoginDialog is not null || !ViewModel.CanManageBilibiliAccount) return;
+        var owner = ViewModel;
+        var generation = owner.SourceDialogGeneration;
         _hideTimer.Stop();
         using var dialog = new BilibiliLoginDialog(App.Services.BilibiliAccount, XamlRoot);
         _bilibiliLoginDialog = dialog;
         try
         {
-            await DialogKit.ShowAsync(dialog);
-            if (dialog.AccountChanged && IsLoaded) await ViewModel.RefreshBilibiliQualityAsync();
+            bool Current() => IsLoaded && ReferenceEquals(owner, _vm) && generation == owner.SourceDialogGeneration &&
+                owner.CanManageBilibiliAccount;
+            await dialog.ShowForOwnerAsync(this, Current);
+            if ((dialog.AccountChanged || dialog.LoginConfirmed) && Current())
+                await owner.RefreshBilibiliQualityAsync();
         }
         catch (Exception) { ViewModel.QualityMessage = "B 站账号面板无法打开，请重试。"; }
         finally
@@ -980,8 +1019,11 @@ public sealed partial class PlayerPage : Page, IDisposable
         if (e.PropertyName == nameof(PlayerViewModel.IsMusicMode)) SyncMusicStage();
         if (_compactLayout && (ViewModel.IsMusicMode || ViewModel.IsCasting))
             ViewModel.CompactOverlayCommand.Execute(null);
-        if (e.PropertyName == nameof(PlayerViewModel.RequiredLoginProvider) && ViewModel.RequiredLoginProvider is not null && IsLoaded)
-            _ = ShowCloudLoginAsync();
+        if (e.PropertyName == nameof(PlayerViewModel.RequiredLoginProvider) && IsLoaded)
+        {
+            if (ViewModel.RequiredLoginProvider is not null) _ = ShowCloudLoginAsync();
+            else _cloudLoginDialog?.Hide();
+        }
         if (ViewModel.IsMusicMode) return;
         if (e.PropertyName is nameof(PlayerViewModel.IsRealtimeSubtitleActive) or nameof(PlayerViewModel.SubtitleDelayMs)
             or nameof(PlayerViewModel.SubtitleSpeed) or nameof(PlayerViewModel.HasTextOverlay) or nameof(PlayerViewModel.HasLiveCaption))
@@ -3191,14 +3233,31 @@ public sealed partial class PlayerPage : Page, IDisposable
 
     private void OnBackClick(object sender, RoutedEventArgs e) => PlaybackHost.GoBack();
 
+    private async void OnVerifyPlayback(object sender, RoutedEventArgs e)
+    {
+        var vm = ViewModel;
+        if (vm.RequiredVerification is not { } challenge || !IsLoaded || XamlRoot is not { } root) return;
+        bool Current() => ReferenceEquals(_vm, vm) && vm.CanVerifyPlayback(challenge);
+        _hideTimer.Stop();
+        try
+        {
+            var dialog = new SiteVerificationDialog(App.Services, challenge, root);
+            if (await dialog.ShowAsync(this, Current) && IsLoaded && Current())
+                await vm.ResumeAfterVerificationAsync(challenge);
+        }
+        catch (Exception)
+        {
+            if (IsLoaded && Current()) vm.QualityMessage = "暂时无法打开验证页，请重试。";
+        }
+        finally { if (IsLoaded) ShowControls(); }
+    }
+
     private void OnCloudLoginClick(object sender, RoutedEventArgs e) => _ = ShowCloudLoginAsync();
 
     private async Task ShowCloudLoginAsync()
     {
         if (_cloudLoginDialog is not null || ViewModel.RequiredLoginProvider is not { } provider || XamlRoot is null) return;
-        _hideTimer.Stop();
-        var coordinator = App.Services.CloudLogin;
-        var panel = new CloudLoginPanel { DataContext = coordinator };
+        var panel = new CloudLoginPanel();
         var dialog = DialogKit.Configure(new ContentDialog
         {
             Title = DialogKit.BuildHeader($"{CloudAccountInfo.DisplayName(provider)}登录", "CLOUD · 账号认证"),
@@ -3206,35 +3265,51 @@ public sealed partial class PlayerPage : Page, IDisposable
             CloseButtonText = "稍后",
             DefaultButton = ContentDialogButton.Close
         }, XamlRoot, ElementTheme.Dark, maxWidth: 420);
-        _cloudLoginDialog = dialog;
-        coordinator.Succeeded += OnCloudLoginSucceeded;
-        panel.CloseRequested += (_, _) => dialog.Hide();
-        dialog.Opened += async (_, _) =>
+        if (!panel.TryBind(App.Services.CloudLogin, provider, OnCloudLoginSucceeded))
         {
-            try { await coordinator.StartAsync(provider); }
-            catch (Exception ex)
-            {
-                ViewModel.QualityMessage = "登录面板无法打开：" + ex.Message;
-                dialog.Hide();
-            }
+            ViewModel.QualityMessage = "请先完成或关闭已打开的网盘登录窗口。";
+            return;
+        }
+        _hideTimer.Stop();
+        _cloudLoginDialog = dialog;
+        _cloudLoginOwner = (ViewModel, ViewModel.SourceDialogGeneration);
+        panel.CloseRequested += (_, _) => dialog.Hide();
+        dialog.Opened += (_, _) =>
+        {
+            if (IsLoaded && ReferenceEquals(dialog, _cloudLoginDialog) && panel.IsCurrent &&
+                _cloudLoginOwner is { } login && ReferenceEquals(login.Owner, _vm) &&
+                login.Generation == login.Owner.SourceDialogGeneration && login.Owner.RequiredLoginProvider == provider)
+                panel.Start();
+            else dialog.Hide();
         };
-        dialog.Closing += (_, _) => coordinator.Close();
+        dialog.Closing += (_, _) => panel.Release();
         try { await DialogKit.ShowAsync(dialog); }
-        catch (Exception ex) { ViewModel.QualityMessage = "登录面板无法打开：" + ex.Message; }
+        catch (Exception)
+        {
+            if (IsLoaded && ReferenceEquals(_cloudLoginDialog, dialog)) ViewModel.QualityMessage = "登录面板无法打开，请重试。";
+        }
         finally
         {
-            coordinator.Succeeded -= OnCloudLoginSucceeded;
-            coordinator.Close();
-            _cloudLoginDialog = null;
+            panel.Release();
+            if (ReferenceEquals(_cloudLoginDialog, dialog))
+            {
+                _cloudLoginDialog = null;
+                _cloudLoginOwner = null;
+            }
             if (IsLoaded) ShowControls();
         }
     }
 
     private async void OnCloudLoginSucceeded(object? sender, Models.CloudProviderKind provider)
     {
-        if (ViewModel.RequiredLoginProvider != provider) return;
-        _cloudLoginDialog?.Hide();
-        await ViewModel.ResumeAfterCloudLoginAsync();
+        if (_cloudLoginOwner is not { } login ||
+            _cloudLoginDialog is not { Content: CloudLoginPanel { IsCurrent: true } panel } dialog ||
+            !ReferenceEquals(sender, panel)) return;
+        _cloudLoginOwner = null;
+        dialog.Hide();
+        if (!IsLoaded || !ReferenceEquals(login.Owner, _vm) || login.Generation != login.Owner.SourceDialogGeneration ||
+            login.Owner.RequiredLoginProvider != provider) return;
+        await login.Owner.ResumeAfterCloudLoginAsync();
     }
 
     private async void OnSourceRecoveryOffered(object? sender, IReadOnlyList<VodItem> sources)

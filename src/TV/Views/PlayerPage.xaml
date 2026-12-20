@@ -211,6 +211,10 @@
                             <Button Content="扫码登录" Style="{StaticResource PrimaryButtonStyle}" Click="OnCloudLoginClick"
                                     Visibility="{Binding HasRequiredLogin, Converter={StaticResource BoolToVisibility}}"
                                     AutomationProperties.Name="网盘登录" />
+                            <Button Content="{Binding RequiredVerification.ActionText, FallbackValue=完成验证}"
+                                    Style="{StaticResource PrimaryButtonStyle}" Click="OnVerifyPlayback"
+                                    Visibility="{Binding HasRequiredVerification, Converter={StaticResource BoolToVisibility}}"
+                                    AutomationProperties.Name="完成原站验证并重试播放" />
                             <Button Content="打开酷狗原站" Style="{StaticResource PrimaryButtonStyle}"
                                     Command="{Binding OpenOfficialTrackCommand}"
                                     Visibility="{Binding CanOpenOfficialTrack, Converter={StaticResource BoolToVisibility}}" />
@@ -551,6 +555,7 @@
                                                                 </DataTemplate>
                                                             </ListView.ItemTemplate>
                                                         </ListView>
+                                                        <controls:FeedTopButton Target="{Binding ElementName=PlaylistEpisodes}" />
                                                         <TextBlock Text="未找到分集" x:Name="PlaylistEmpty" VerticalAlignment="Center" TextAlignment="Center" Visibility="Collapsed" Foreground="#D6FFFFFF" />
                                                         </Grid>
                                                     </Grid>

@@ -97,18 +97,40 @@ public sealed class VodClientRouter : IDisposable
     internal Func<bool>? ExternalCatalogsEnabled { get; init; }
     internal SiteLink? Phone { get; init; }
     internal Func<SourceHttpClient>? LinkedHttp { get; init; }
-    private readonly ConditionalWeakTable<SourceSite, SiteUnavailableException> _runtimeLimits = new();
-
-    internal bool UsePhone(SourceSite site, bool search = false)
+    // The desktop executable switch governs desktop adapters only. The phone
+    // advertises its own explicitly shared capabilities in each authenticated session.
+    internal object? PhoneSession(SourceSite site, bool search = false)
     {
-        if (Phone?.Supports(site, search) != true) return false;
-        try
-        {
-            var route = DesktopCatalog(site, out var notice);
-            return LinkIdentity.Eligible(notice) || notice is null && route == "Java CatVod" && _runtimeLimits.TryGetValue(site, out _);
-        }
-        catch (SiteUnavailableException ex) { return LinkIdentity.Eligible(ex); }
+        if (Phone?.CurrentSession is not { Ready: true } session || site.Tool == SourceTool.Push ||
+            string.IsNullOrWhiteSpace(site.Api) || search && (site.Searchable == 0 || PushVodProvider.Supports(site))) return null;
+        return session.Supports(LinkIdentity.Digest(site),search) ? session.CatalogStamp : null;
     }
+
+    internal bool UsePhone(SourceSite site, bool search = false) => PhoneSession(site,search) != null;
+
+    internal bool CanOpenBilibiliPage(SourceSite site) => !site.RequiresPhoneVideo && !UsePhone(site) &&
+        !BilibiliVodProvider.ReservedKey(site.Key) && !BilibiliVodProvider.IsBevaShelf(site) &&
+        site.Tool != SourceTool.Push;
+
+    internal bool UsesBilibiliAccount(SourceSite site)
+    {
+        if (UsePhone(site) || site.RequiresPhoneVideo || !site.IsPersonalBilibili && BilibiliVodProvider.ReservedKey(site.Key))
+            return false;
+        if (!BilibiliVodProvider.Supports(site) && _repoPack?.BilibiliRoute(site) == null) return false;
+        if (!TryResolvePlaybackProvider(site, out var route)) return false;
+        return route switch
+        {
+            BilibiliVodProvider => !BilibiliVodProvider.IsBevaShelf(site),
+            RepoPackVodProvider pack => pack.BilibiliRoute(site) is { } mapped && !BilibiliVodProvider.IsBevaShelf(mapped.Site),
+            _ => false
+        };
+    }
+
+    internal bool CurrentItem(SourceSite site, VodItem item) =>
+        item.FromLinkedDevice
+            ? item.LinkedCatalogSession is { } stamp && ReferenceEquals(stamp,PhoneSession(site)) &&
+                item.LinkedSiteDigest == LinkIdentity.Digest(site)
+            : !UsePhone(site);
 
     public string DescribeCatalog(SourceSite site) => DescribeCatalog(site, out _);
 
@@ -188,7 +210,9 @@ public sealed class VodClientRouter : IDisposable
 
     public bool CanSearch(SourceSite site)
     {
-        if (site.Searchable == 0 || site.Tool != SourceTool.None || PushVodProvider.Supports(site)) return false;
+        if (site.Searchable == 0 || PushVodProvider.Supports(site)) return false;
+        if (UsePhone(site)) return UsePhone(site,search:true);
+        if (site.Tool != SourceTool.None) return false;
         // Delegate to DescribeCatalog so working Priority 1-5 adapters always win, confirmed
         // unadaptable boundaries ("Unadaptable") are excluded even when a JAR is declared, and
         // ordinary info+JAR sites still resolve as "Java CatVod" and remain searchable.
@@ -213,6 +237,11 @@ public sealed class VodClientRouter : IDisposable
     // had a chance to match, so a working adapter is never downgraded to a notice page.
     private bool TryGetConfirmedUnadaptable(SourceSite site, out SiteUnavailableException unavailable)
     {
+        if (site.RequiresPhoneVideo)
+        {
+            unavailable = PhoneVideoNotice();
+            return true;
+        }
         if (string.IsNullOrWhiteSpace(site.Api))
         {
             unavailable = new SiteUnavailableException("请更新仓库，或让仓库作者补充站点接口。", "missing-site-api");
@@ -327,8 +356,14 @@ public sealed class VodClientRouter : IDisposable
             decoded[0] == 1 && (written - 1) % 16 == 0;
     }
 
+    private static SiteUnavailableException PhoneVideoNotice() => new(
+        "请在手机上导入同一仓库，核对并启用此视频扩展，再连接手机并授权站点目录。", "android-link-unavailable");
+
     private bool TryResolveProvider(SourceSite site, out INativeVodProvider provider)
     {
+        if (!site.IsPersonalBilibili && BilibiliVodProvider.ReservedKey(site.Key))
+            throw new SiteUnavailableException("仓库站点不能使用内置账号入口的标识。", "reserved-site-key");
+        if (site.RequiresPhoneVideo) throw PhoneVideoNotice();
         if (_packFallbacks.TryGetValue(site, out var cachedFallback) && cachedFallback.Expires > DateTimeOffset.UtcNow &&
             cachedFallback.Provider is { } previousFallback && previousFallback.CanHandle(site))
         {
@@ -427,7 +462,6 @@ public sealed class VodClientRouter : IDisposable
         }
         catch (SiteUnavailableException ex) when (LinkIdentity.Eligible(ex) && !cancellationToken.IsCancellationRequested)
         {
-            _runtimeLimits.AddOrUpdate(site, ex);
             if (!UsePhone(site)) throw;
             return await Phone!.ReadAsync(site, "home", "", 1, null, cancellationToken).ConfigureAwait(false);
         }
@@ -447,16 +481,54 @@ public sealed class VodClientRouter : IDisposable
             : _js is not null && JsSpiderClient.Supports(site) ? _js.GetCategoryAsync(site, categoryId, page, filters, token)
             : _py is not null && PySpiderClient.Supports(site) ? _py.GetCategoryAsync(site, categoryId, page, filters, token)
             : site.Type == 3 ? _spider.GetCategoryAsync(site, categoryId, page, filters, token)
-            : _cms.GetCategoryAsync(site, categoryId, page, token);
-        if (page is < 1 or > 3) return ReadAsync(cancellationToken);
+            : _cms.GetCategoryAsync(site, categoryId, page, filters, token);
+        if (page is < 1 or > 3) return ReadDesktopPageAsync(ReadAsync(cancellationToken));
         var key = JsonSerializer.Serialize(new { categoryId, page, Filters = filters?.OrderBy(pair => pair.Key, StringComparer.Ordinal) });
         return ReadCatalogAsync(site, key, ReadAsync, cancellationToken);
+    }
+
+    // An external CMS can supply arbitrary JSON fields. Only the authenticated
+    // link and the local library may assign authority or a stored site owner.
+    internal static VodItem DesktopCard(VodItem source) => DesktopCard(source, null);
+
+    private static VodItem DesktopCard(VodItem source, SourceSite? owner)
+    {
+        var item = source.Copy();
+        if (RepositorySiteKeyConverter.HostKey(item.SiteKey) ||
+            owner?.IsPersonalBilibili != true && BilibiliVodProvider.ReservedKey(item.SiteKey))
+        {
+            item.SiteKey = owner?.Key ?? "";
+            item.SiteName = owner?.Name ?? "";
+            item.BilibiliDetailRevision = null;
+            item.BilibiliRequestedPart = null;
+        }
+        item.LinkedCatalogSession = null;
+        item.SelectedLocalPath = null;
+        item.FromLinkedDevice = item.LinkedAction = item.LinkedFolder = item.LinkedTitle = false;
+        item.LinkedCard = item.LinkedNode = null;
+        item.LinkedSiteDigest = item.LibrarySiteDigest = null;
+        item.AmbiguousLibraryKey = false;
+        return item;
+    }
+
+    private static async Task<CmsResponse> ReadDesktopPageAsync(Task<CmsResponse> pending)
+    {
+        var response = await pending.ConfigureAwait(false);
+        for (var i = 0; i < response.List.Count; i++)
+        {
+            var item = response.List[i];
+            if (item.FromLinkedDevice || item.SelectedLocalPath != null || item.LinkedSiteDigest != null || item.LibrarySiteDigest != null ||
+                item.LinkedCatalogSession != null || item.LinkedTemporary || item.LinkedCard != null || item.LinkedNode != null ||
+                RepositorySiteKeyConverter.HostKey(item.SiteKey) || BilibiliVodProvider.ReservedKey(item.SiteKey))
+                response.List[i] = DesktopCard(item);
+        }
+        return response;
     }
 
     private static CmsResponse CloneResponse(CmsResponse response) => new()
     {
         Categories = response.Categories.Select(category => new VodCategory { Id = category.Id, Name = category.Name }).ToList(),
-        List = response.List.Select(item => item.Copy()).ToList(),
+        List = response.List.Select(DesktopCard).ToList(),
         HomeCategoryName = response.HomeCategoryName,
         HomeCategoryId = response.HomeCategoryId,
         Page = response.Page,
@@ -469,7 +541,8 @@ public sealed class VodClientRouter : IDisposable
     private async Task<CmsResponse> ReadCatalogAsync(SourceSite site, string key, Func<CancellationToken, Task<CmsResponse>> read, CancellationToken token)
     {
         token.ThrowIfCancellationRequested();
-        if (site.Tool != SourceTool.None || NativeVodProviderRouter.DynamicCatalog(site)) return await read(token).ConfigureAwait(false);
+        if (site.Tool != SourceTool.None || NativeVodProviderRouter.DynamicCatalog(site))
+            return await ReadDesktopPageAsync(read(token)).ConfigureAwait(false);
         var entries = _catalogs.GetOrCreateValue(site);
         var now = DateTimeOffset.UtcNow;
         if (entries.TryGetValue(key, out var cached) && cached.Expires > now) return CloneResponse(cached.Result);
@@ -491,7 +564,8 @@ public sealed class VodClientRouter : IDisposable
         try
         {
             return TryResolveProvider(site, out var native)
-                ? native is ICategoryFilterVodProvider : site.Type == 3;
+                ? native is ICategoryFilterVodProvider
+                : site.Type == 3 || site.Type is 0 or 1 or 4 && site.Filterable != 0;
         }
         catch (SiteUnavailableException) { return false; }
     }
@@ -523,7 +597,8 @@ public sealed class VodClientRouter : IDisposable
         }
         if (UsePhone(site, search: true))
             return await Phone!.ReadAsync(site, "search", keyword, page, null, token).ConfigureAwait(false);
-        if (DiyVodProvider.Supports(site) || PanSooVodProvider.Supports(site)) return await read(token).ConfigureAwait(false);
+        if (DiyVodProvider.Supports(site) || PanSooVodProvider.Supports(site))
+            return await ReadDesktopPageAsync(read(token)).ConfigureAwait(false);
         var key = $"{page}|{keyword}";
         var entries = _searches.GetOrCreateValue(site);
         if (entries.TryGetValue(key, out var cached) && cached.Expires > DateTimeOffset.UtcNow) return CloneResponse(cached.Result);
@@ -557,7 +632,6 @@ public sealed class VodClientRouter : IDisposable
         _searchReads.Remove(site);
         _detailReads.Remove(site);
         _packFallbacks.Remove(site);
-        _runtimeLimits.Remove(site);
         _spider.InvalidateSiteCache(site);
     }
 
@@ -568,7 +642,7 @@ public sealed class VodClientRouter : IDisposable
     internal bool HasSearchPlayback(SourceSite site, VodItem item, int revision) =>
         item.SiteKey == site.Key && revision == CatalogRevision(site) &&
         (item.FromLinkedDevice
-            ? Phone?.CurrentSearch(site,item) == true && UsePhone(site,search: true)
+            ? Phone?.CurrentSearch(site,item) == true && item.LinkedSiteDigest == LinkIdentity.Digest(site) && UsePhone(site,search: true)
             : site.Type is 0 or 1 && !UsePhone(site) && !NativeVodProviderRouter.DynamicCatalog(site)) &&
         !string.IsNullOrWhiteSpace(item.PlayFrom) && !string.IsNullOrWhiteSpace(item.PlayUrl) &&
         item.PlayUrl.Contains('#') && item.PlayUrl.Contains('$') &&
@@ -576,12 +650,28 @@ public sealed class VodClientRouter : IDisposable
 
     public void SeedDetailCache(SourceSite site, VodItem detail)
     {
-        if (site is null || UsePhone(site) || string.IsNullOrWhiteSpace(detail.Id) || string.IsNullOrWhiteSpace(detail.PlayUrl) ||
+        if (site is null || detail.FromLinkedDevice || UsePhone(site) || string.IsNullOrWhiteSpace(detail.Id) || string.IsNullOrWhiteSpace(detail.PlayUrl) ||
             NativeVodProviderRouter.DynamicCatalog(site)) return;
+        if (RepositorySiteKeyConverter.HostKey(detail.SiteKey) ||
+            BilibiliVodProvider.ReservedKey(detail.SiteKey) != site.IsPersonalBilibili ||
+            site.IsPersonalBilibili && !BilibiliVodProvider.ValidLibraryItem(detail)) return;
         var entries = _details.GetOrCreateValue(site);
         if (entries.Count >= 64)
             foreach (var item in entries.OrderBy(entry => entry.Value.Expires).Take(16)) entries.TryRemove(item.Key, out _);
         entries[detail.Id] = (DateTimeOffset.UtcNow + DetailCacheLifetime, detail.Copy());
+    }
+
+    internal async Task<VodItem> GetCardDetailAsync(SourceSite site, VodItem card, CancellationToken token)
+    {
+        token.ThrowIfCancellationRequested();
+        if (card.LinkedTitle || card.LinkedAction || card.LinkedFolder)
+            throw LinkSession.Unavailable("请从手机目录重新选择作品。");
+        if (card.LinkedCard != null && CurrentItem(site,card) && card.FromLinkedDevice)
+            return (await Phone!.ReadAsync(site, "detail", card.Id, 1, null, token, card).ConfigureAwait(false)).List.Single();
+        // A regular provider ID can be queried again after reconnection. A
+        // session-only alias has no meaning to another client or desktop adapter.
+        if (card.LinkedTemporary) throw LinkSession.Unavailable("目录已过期，请返回手机目录重新选择文件。");
+        return await GetDetailAsync(site,card.Id,token).ConfigureAwait(false);
     }
 
     public async Task<VodItem> GetDetailAsync(SourceSite site, string id, CancellationToken cancellationToken = default)
@@ -607,7 +697,7 @@ public sealed class VodClientRouter : IDisposable
         var raw = string.IsNullOrEmpty(id)
             ? await FetchAsync(cancellationToken).ConfigureAwait(false)
             : await SharedRequests.ReadAsync(pending, id, () => ReadSharedAsync(site, FetchAsync), cancellationToken).ConfigureAwait(false);
-        var detail = CompleteDetail(site, id, raw, null);
+        var detail = CompleteDetail(site, id, DesktopCard(raw, site), null);
         cancellationToken.ThrowIfCancellationRequested();
         // Reuse only fresh cards already read from this exact source instance. No extra
         // network requests or long-lived metadata cache are needed to complete a partial response.
@@ -646,6 +736,9 @@ public sealed class VodClientRouter : IDisposable
     // Playback deliberately has its own route. A catalog's Java fallback must not leak into it.
     private bool TryResolvePlaybackProvider(SourceSite site, out INativePlaybackProvider provider)
     {
+        if (!site.IsPersonalBilibili && BilibiliVodProvider.ReservedKey(site.Key))
+            throw new SiteUnavailableException("仓库站点不能使用内置账号入口的标识。", "reserved-site-key");
+        if (site.RequiresPhoneVideo) throw PhoneVideoNotice();
         var hasPack = _repoPack?.CanResolvePlayNatively(site) == true;
         if (_native.TryGet(site, out var native) && native is INativePlaybackProvider playback)
         {
@@ -664,6 +757,9 @@ public sealed class VodClientRouter : IDisposable
         return false;
     }
 
+    internal bool CanUseCloudLocator(SourceSite site) =>
+        site.Type == 3 && !site.RequiresPhoneVideo && !UsePhone(site) && !TryResolvePlaybackProvider(site, out _);
+
     internal static SpiderPlayResult NativeDirectPlay(SourceSite site, string id)
     {
         if (AndroidHostMedia.TryGetHlsTarget(id, out var target))
@@ -675,11 +771,17 @@ public sealed class VodClientRouter : IDisposable
         throw new SiteUnavailableException("该站点尚无可用的 C# 播放映射，请更新仓库或适配包，或更换线路。", "csharp-playback-unavailable");
     }
 
+    private static bool LinkedEpisode(string id) => id.StartsWith(LinkEpisode.PhoneMarker,StringComparison.Ordinal) ||
+        id.StartsWith(LinkEpisode.Marker,StringComparison.Ordinal);
+
     public async Task<SpiderPlayResult> ResolvePlayAsync(SourceSite site, string flag, string id, string? cloudProvider = null, CancellationToken cancellationToken = default)
     {
         cancellationToken.ThrowIfCancellationRequested();
-        if (UsePhone(site))
-            return await LinkEpisode.ResolveCurrentAsync(Phone?.CurrentSession, site, flag, id, LinkedHttp?.Invoke(), cancellationToken).ConfigureAwait(false);
+        if (site.RequiresPhoneVideo && !id.StartsWith(LinkEpisode.PhoneMarker, StringComparison.Ordinal)) throw PhoneVideoNotice();
+        if (LinkedEpisode(id) || UsePhone(site) && PlayUrlResolver.IsDirectMediaUrl(id))
+            return id.StartsWith(LinkEpisode.PhoneMarker,StringComparison.Ordinal)
+                ? await LinkEpisode.ResolvePhoneAsync(Phone?.CurrentSession, site, id, cancellationToken).ConfigureAwait(false)
+                : await LinkEpisode.ResolveCurrentAsync(Phone?.CurrentSession, site, flag, id, LinkedHttp?.Invoke(), cancellationToken).ConfigureAwait(false);
         if (!TryResolvePlaybackProvider(site, out var native)) return NativeDirectPlay(site, id);
         try { return await native.ResolvePlayAsync(site, flag, id, cancellationToken).ConfigureAwait(false); }
         catch (SiteAdapterMismatchException) when (!cancellationToken.IsCancellationRequested)
@@ -692,9 +794,11 @@ public sealed class VodClientRouter : IDisposable
 
     internal Task<SpiderPlayResult> ResolvePlayAsync(SourceSite site, string flag, string id, QualityOption quality,
         string? cloudProvider, bool forDownload, bool? hdrOutput, bool colorRestoration, CancellationToken cancellationToken) =>
-        TryResolvePlaybackProvider(site, out var native) ? native switch
+        !LinkedEpisode(id) && TryResolvePlaybackProvider(site, out var native) ? native switch
         {
             BilibiliVodProvider bilibili => bilibili.ResolvePlayAsync(site, flag, id, quality, forDownload, hdrOutput, colorRestoration, cancellationToken),
+            RepoPackVodProvider pack when pack.BilibiliRoute(site) is { } mapped =>
+                mapped.Provider.ResolvePlayAsync(mapped.Site, flag, id, quality, forDownload, hdrOutput, colorRestoration, cancellationToken),
             IQualityVodProvider selectable => selectable.ResolvePlayAsync(site, flag, id, quality, forDownload, cancellationToken),
             _ => ResolvePlayAsync(site, flag, id, cloudProvider, cancellationToken)
         } : ResolvePlayAsync(site, flag, id, cloudProvider, cancellationToken);

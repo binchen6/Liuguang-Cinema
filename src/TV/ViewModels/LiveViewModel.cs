@@ -12,7 +12,7 @@ public sealed class LiveChannelLine
     public LiveChannelLine(LiveChannel channel, int index)
     {
         Channel = channel;
-        Label = $"线路 {index + 1}";
+        Label = string.IsNullOrWhiteSpace(channel.LineName) ? $"线路 {index + 1}" : channel.LineName;
         Quality = DetectQuality(channel);
         Detail = !string.IsNullOrWhiteSpace(channel.SourceName) ? channel.SourceName :
             Uri.TryCreate(channel.Url, UriKind.Absolute, out var uri) ? uri.Host : "";
@@ -196,13 +196,10 @@ public sealed partial class LiveViewModel : ObservableObject, IDisposable
             token.ThrowIfCancellationRequested();
             var selectedSource = SelectedRepository;
             var mergedSources = new List<LiveSource>(config.Lives.Count);
-            var seenLiveUrls = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+            var seenLiveUrls = new HashSet<string>(StringComparer.Ordinal);
             foreach (var live in config.Lives.Concat(_services.RepoPacks.GetSupplementalLives()))
             {
-                var key = string.IsNullOrWhiteSpace(live.Url)
-                    ? $"{live.Name}|{(live.Channels.ValueKind == System.Text.Json.JsonValueKind.Array ? live.Channels.GetArrayLength() : 0)}"
-                    : live.Url.Trim();
-                if (seenLiveUrls.Add(key)) mergedSources.Add(live);
+                if (seenLiveUrls.Add(live.SelectionKey)) mergedSources.Add(live);
             }
             var fresh = mergedSources.ToArray();
             if (!AvailableSources.SequenceEqual(fresh))
@@ -211,7 +208,8 @@ public sealed partial class LiveViewModel : ObservableObject, IDisposable
                 try
                 {
                     AvailableSources = fresh;
-                    SelectedRepository = fresh.FirstOrDefault(source => source.Url == selectedSource?.Url && source.Name == selectedSource?.Name)
+                    var previous = selectedSource?.SelectionKey;
+                    SelectedRepository = fresh.FirstOrDefault(source => source.SelectionKey == previous)
                         ?? fresh.FirstOrDefault(source => !string.IsNullOrWhiteSpace(source.Url) && source.Url == selectedSource?.Url)
                         ?? fresh.FirstOrDefault();
                     OnPropertyChanged(nameof(EmptyHint));
@@ -221,7 +219,7 @@ public sealed partial class LiveViewModel : ObservableObject, IDisposable
             var sources = SelectedRepository is { } selected ? new[] { selected } : fresh;
             List<LiveChannel> channels = sources.Length > 0 ? await _services.Live.LoadAsync(sources, token) : [];
             token.ThrowIfCancellationRequested();
-            var sourceId = sources.Length == 0 ? "" : sources[0].Url + "\n" + sources[0].Name;
+            var sourceId = sources.Length == 0 ? "" : sources[0].SelectionKey + "\n" + sources[0].Name;
             var sameSource = string.Equals(sourceId, _loadedSource, StringComparison.Ordinal);
             var group = sameSource ? SelectedGroup : null;
             var name = sameSource ? SelectedItem?.Name : null;
@@ -271,7 +269,8 @@ public sealed partial class LiveViewModel : ObservableObject, IDisposable
         static List<LiveChannelItem> GroupItems(IEnumerable<LiveChannel> source)
         {
             var result = new List<LiveChannelItem>();
-            foreach (var grouped in source.GroupBy(ChannelName, StringComparer.CurrentCultureIgnoreCase))
+            foreach (var category in source.GroupBy(channel => channel.Group,StringComparer.Ordinal))
+            foreach (var grouped in category.GroupBy(ChannelName, StringComparer.CurrentCultureIgnoreCase))
             {
                 var lines = grouped
                     .GroupBy(channel => channel.Url, StringComparer.Ordinal)
@@ -304,7 +303,9 @@ public sealed partial class LiveViewModel : ObservableObject, IDisposable
             item.Name.Contains(keyword, StringComparison.CurrentCultureIgnoreCase) ||
             item.Group.Contains(keyword, StringComparison.CurrentCultureIgnoreCase)).ToArray();
         Channels = results;
-        SelectedItem = results.FirstOrDefault(item => item.Name.Equals(selectedName, StringComparison.OrdinalIgnoreCase))
+        var previousGroup = SelectedItem?.Group;
+        SelectedItem = results.FirstOrDefault(item => item.Group == previousGroup && item.Name.Equals(selectedName,StringComparison.OrdinalIgnoreCase))
+            ?? results.FirstOrDefault(item => item.Name.Equals(selectedName, StringComparison.OrdinalIgnoreCase))
             ?? (results.Count == 0 ? null : results[0]);
         HasChannels = results.Count > 0;
         ChannelsSummary = $"{results.Count} 个频道";
@@ -392,7 +393,8 @@ public sealed partial class LiveViewModel : ObservableObject, IDisposable
         channel ??= SelectedChannel;
         if (channel is null) return;
         var channelName = ChannelName(channel);
-        var alternatives = _allGrouped.FirstOrDefault(item => item.Name.Equals(channelName, StringComparison.OrdinalIgnoreCase))?.Lines;
+        var alternatives = _allGrouped.FirstOrDefault(item => item.Group == channel.Group &&
+            item.Name.Equals(channelName, StringComparison.OrdinalIgnoreCase))?.Lines;
         _play(new PlaybackRequest
         {
             Kind = PlaybackKind.Live, Title = channel.Name, Subtitle = $"{channel.Group} · 直播",
@@ -404,9 +406,10 @@ public sealed partial class LiveViewModel : ObservableObject, IDisposable
     [RelayCommand]
     private void PlayDirect()
     {
-        if (!Uri.TryCreate(DirectUrl.Trim(), UriKind.Absolute, out var uri) || uri.Scheme is not ("http" or "https" or "rtmp" or "rtsp"))
+        if (!Uri.TryCreate(DirectUrl.Trim(), UriKind.Absolute, out var uri) || uri.Host.Length == 0 ||
+            !Services.Playback.PlaybackResolver.IsRemoteMediaAddress(uri.AbsoluteUri))
         {
-            DirectError = "请输入 HTTP、HTTPS、RTMP 或 RTSP 地址";
+            DirectError = "请输入有效的网络串流地址，例如 HTTPS、RTMPS 或 RTSP";
             return;
         }
         DirectError = "";

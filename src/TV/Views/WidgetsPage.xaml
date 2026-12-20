@@ -149,6 +149,7 @@
                 <Button x:Name="ResetStoreFilter" Content="没有匹配的组件 · 清除筛选" HorizontalAlignment="Center" Click="OnClearFilter" Style="{StaticResource SecondaryButtonStyle}" Visibility="Collapsed" />
             </StackPanel>
         </ScrollViewer>
+        <controls:FeedTopButton Grid.Row="2" Target="{Binding ElementName=StoreScroll}" />
         <Grid x:Name="Desk" Grid.Row="2" Visibility="Collapsed" ColumnSpacing="20">
             <Grid.ColumnDefinitions><ColumnDefinition x:Name="Inspector" Width="320" /><ColumnDefinition Width="*" /></Grid.ColumnDefinitions>
             <controls:GlassSurface CornerRadius="{StaticResource RadiusPanel}" Padding="16,16,10,14">
@@ -164,6 +165,7 @@
 
                         </StackPanel>
                     </ScrollViewer>
+                    <controls:FeedTopButton Target="{Binding ElementName=OptionsScroll}" />
                     <Button Grid.Row="1" x:Name="Run" Style="{StaticResource PrimaryButtonStyle}" Content="加载片单" Click="OnRun" HorizontalAlignment="Stretch" Margin="0,0,6,0" />
                     <controls:WrapPanel Grid.Row="2" HorizontalSpacing="4">
                         <Button x:Name="Pin" Content="固定" Style="{StaticResource GhostButtonStyle}" Click="OnPin" />
@@ -197,6 +199,7 @@
                 </GridView.ItemContainerStyle>
 
             </GridView>
+            <controls:FeedTopButton Grid.Column="1" Target="{Binding ElementName=Results}" />
         </Grid>
     </Grid>
 </Page>

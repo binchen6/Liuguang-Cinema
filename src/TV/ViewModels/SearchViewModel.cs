@@ -25,6 +25,9 @@ public sealed partial class SearchGroup(SourceSite site) : ObservableObject
     internal SourceSite Site { get; } = site;
     internal bool MayBroaden { get; set; }
     internal bool Expanded { get; set; }
+    internal int Page { get; set; }
+    internal bool HasMore { get; set; }
+    internal string MatchedQuery { get; set; } = "";
     internal IReadOnlyList<VodCardViewModel> Hits { get; set; } = [];
     internal SiteSearchState State { get; set; }
     internal bool IsPending => State is SiteSearchState.Queued or SiteSearchState.Searching;
@@ -91,6 +94,10 @@ public sealed partial class SearchViewModel(AppServices services, Action<VodCard
     private readonly Microsoft.UI.Dispatching.DispatcherQueue _dispatcher = Microsoft.UI.Dispatching.DispatcherQueue.GetForCurrentThread();
     private bool _configSubscribed;
     private ConfigDocument? _scopeConfig;
+    private object? LinkStamp => services.SiteLink.CurrentSession is { Ready: true } session ? session.CatalogStamp : null;
+    private object? _scopeLink;
+    private string _scopePeer = "";
+    private HashSet<SourceSite> _linkedSites = [];
     private int _scopeRevision;
     internal event EventHandler? ScopesChanged;
     private int _maximumRequests = Services.Vod.SourceRecoveryService.DefaultSearchConcurrency;
@@ -132,7 +139,15 @@ public sealed partial class SearchViewModel(AppServices services, Action<VodCard
         catch (Exception ex) { Diagnostics.Log($"读取搜索并发设置失败: {ex.GetType().Name}"); }
     }
 
-    private void OnSiteLinkChanged() => OnConfigChanged(null, EventArgs.Empty);
+    private void OnSiteLinkChanged()
+    {
+        _dispatcher.TryEnqueue(() =>
+        {
+            if (!_configSubscribed || ReferenceEquals(_scopeLink,LinkStamp) ||
+                services.Config.Current is not { } config) return;
+            SetScopes(config,linkChanged:true);
+        });
+    }
 
     private void OnConfigChanged(object? sender, EventArgs e)
     {
@@ -217,6 +232,7 @@ public sealed partial class SearchViewModel(AppServices services, Action<VodCard
 
     internal void CancelPending()
     {
+        CancelPage();
         var run = _run;
         _run = null;
         if (run is null) return;
@@ -259,6 +275,7 @@ public sealed partial class SearchViewModel(AppServices services, Action<VodCard
             group.CanRetry = false;
             group.CanVerify = false;
             group.PendingVerification = null;
+            group.HasMore = false;
             group.State = SiteSearchState.Queued;
             group.Status = "等待搜索";
             try
@@ -271,7 +288,9 @@ public sealed partial class SearchViewModel(AppServices services, Action<VodCard
                     group.Status = "正在搜索";
                     IsSearching = true;
                     using var deadline = CancellationTokenSource.CreateLinkedTokenSource(token);
-                    var budget = TimeSpan.FromSeconds(Math.Clamp(group.Site.Timeout, 5, 35));
+                    var session = services.Vod.PhoneSession(group.Site,search:true);
+                    var budget = TimeSpan.FromSeconds(session == null ? Math.Clamp(group.Site.Timeout, 5, 35) :
+                        services.SiteLink.CurrentSession?.Bluetooth == true ? 41 : 25);
                     deadline.CancelAfter(budget);
                     var revision = services.Vod.CatalogRevision(group.Site);
                     var matcher = run.Relevance ??= new SearchRelevance(query);
@@ -283,7 +302,7 @@ public sealed partial class SearchViewModel(AppServices services, Action<VodCard
                     var items = await Task.Run(() => response.List.Where(item => !string.IsNullOrWhiteSpace(item.Id) &&
                             !string.IsNullOrWhiteSpace(item.Name) &&
                             !Services.Spider.SpiderVodClient.IsLoadingPlaceholderItem(item))
-                        .DistinctBy(item => item.Id, StringComparer.Ordinal).Take(80)
+                .DistinctBy(item => item.BrowseKey, StringComparer.Ordinal).Take(80)
                         .Select(item =>
                         {
                             token.ThrowIfCancellationRequested();
@@ -291,13 +310,17 @@ public sealed partial class SearchViewModel(AppServices services, Action<VodCard
                         }).Where(hit => !expanded || hit.Score >= 515)
                         .ToArray(), token);
                     token.ThrowIfCancellationRequested();
-                    if (!ReferenceEquals(run, _run) || revision != services.Vod.CatalogRevision(group.Site))
+                    if (!ReferenceEquals(run, _run) || revision != services.Vod.CatalogRevision(group.Site) ||
+                        !ReferenceEquals(session,services.Vod.PhoneSession(group.Site,search:true)) ||
+                        response.FromLinkedDevice != (session != null) || session != null &&
+                        items.Any(hit => !ReferenceEquals(hit.Item.LinkedCatalogSession,session)))
                     {
                         group.State = SiteSearchState.Paused;
                         group.Status = "站点已更新，请重试";
                         group.CanRetry = true;
                         return;
                     }
+                    var replacing = group.Hits.Count > 0;
                     foreach (var previous in group.Hits) _workKeys.Remove(previous);
                     var loaded = Environment.TickCount64;
                     group.Hits = items.Select(hit => new VodCardViewModel(hit.Item, services)
@@ -306,10 +329,14 @@ public sealed partial class SearchViewModel(AppServices services, Action<VodCard
                     }).ToArray();
                     for (var i = 0; i < items.Length; i++) _workKeys[group.Hits[i]] = items[i].Key;
                     _byTitle[group] = group.Hits.ToLookup(hit => _workKeys[hit]?.Name ?? string.Empty, StringComparer.Ordinal);
-                    HarvestSessionTitles(group.Hits.Take(20).Select(hit => hit.Item.Name));
+                    HarvestSessionTitles(group.Hits.Where(hit => !hit.Item.LinkedTemporary).Take(20).Select(hit => hit.Item.Name));
                     group.Expanded = expanded;
                     group.State = SiteSearchState.Finished;
-                    UpdateGroupRows(group);
+                    group.Page = 1;
+                    group.MatchedQuery = expanded ? matcher.Alternate() ?? query : query;
+                    group.HasMore = SearchAttempts.HasNext(response, 1, items.Length);
+                    if (replacing) ApplyFilters();
+                    else UpdateGroupRows(group);
                 }
                 finally { run.Requests.Release(); }
             }
@@ -322,7 +349,12 @@ public sealed partial class SearchViewModel(AppServices services, Action<VodCard
                 group.PendingVerification = ex;
                 group.CanVerify = true;
                 group.CanRetry = false;
-                group.Status = ex.Kind == SiteVerificationKind.ImageCaptcha ? "需要验证码" : "需要安全验证";
+                group.Status = ex.Kind switch
+                {
+                    SiteVerificationKind.ImageCaptcha => "需要验证码",
+                    SiteVerificationKind.BilibiliLogin => "需要登录 B 站",
+                    _ => "需要安全验证"
+                };
                 Diagnostics.Log($"站点搜索需要验证 ({group.Site.Key}): {ex.Kind}");
             }
             catch (Services.Vod.SiteUnavailableException ex)
@@ -369,16 +401,33 @@ public sealed partial class SearchViewModel(AppServices services, Action<VodCard
         finally { run.Exit(); }
     }
 
-    private void SetScopes(ConfigDocument config)
+    private void SetScopes(ConfigDocument config, bool linkChanged = false)
     {
         var selectedKey = Scope?.Site?.Key;
+        var stamp = LinkStamp;
+        var binding = services.SiteLink.Paired ? services.SiteLink.CertificateId : "";
+        var samePeer = binding.Length > 0 && _scopePeer == binding;
+        _scopePeer = binding;
+        var linked = config.Sites.Where(site => services.Vod.UsePhone(site)).ToHashSet();
         var available = config.Sites
             .Where(services.Vod.CanSearch)
             .Where(site => !services.SourceRecovery.IsUnsupportedNativeSite(site))
             .OrderBy(Services.Vod.SourceRecoveryService.ComputeSitePriority)
             .ToArray();
-        if (ReferenceEquals(config, _scopeConfig) && Scopes.Count == available.Length + 1 &&
+        var sameConfig = ReferenceEquals(config,_scopeConfig);
+        var routeChanged = !ReferenceEquals(stamp,_scopeLink) && (linked.Count > 0 || _linkedSites.Count > 0);
+        _scopeLink = stamp;
+        if (!routeChanged && sameConfig && Scopes.Count == available.Length + 1 &&
             Scopes.Skip(1).Select(entry => entry.Site).SequenceEqual(available)) return;
+        // A new session may advertise exactly the same keys. Keep completed
+        // desktop results, discard session-bound cards and cancel the old run.
+        var resume = linkChanged && samePeer && sameConfig && routeChanged && _run != null && !ShowsHistory &&
+            SubmittedQuery.Length != 0 && Query.Trim() == SubmittedQuery;
+        var retained = _groups.Where(group => resume && group.State == SiteSearchState.Finished &&
+                !_linkedSites.Contains(group.Site) && !linked.Contains(group.Site) &&
+                group.Hits.All(hit => hit.SourceRevision == services.Vod.CatalogRevision(group.Site)))
+            .ToDictionary(group => group.Site);
+        _linkedSites = linked;
         // A repository can reuse site keys. Neither pending groups nor suggestions belong to its replacement.
         if (_scopeConfig is not null)
         {
@@ -387,8 +436,11 @@ public sealed partial class SearchViewModel(AppServices services, Action<VodCard
             _byTitle.Clear();
             _workKeys.Clear();
             ClearRows();
-            ShowsHistory = true;
-            SubmittedQuery = Status = string.Empty;
+            if (!resume)
+            {
+                ShowsHistory = true;
+                SubmittedQuery = Status = string.Empty;
+            }
             _suggestCache.Clear();
             _slowSuggestSites.Clear();
             _sessionTitles.Clear();
@@ -401,19 +453,43 @@ public sealed partial class SearchViewModel(AppServices services, Action<VodCard
         Scopes.Add(_all);
         foreach (var site in available) Scopes.Add(new SearchScope(site.Name, site));
         Scope = Scopes.FirstOrDefault(entry => entry.Site?.Key == selectedKey) ?? _all;
+        if (resume)
+        {
+            var run = new SearchRun(new CancellationTokenSource(),new SemaphoreSlim(_maximumRequests,_maximumRequests))
+                { Relevance = new SearchRelevance(SubmittedQuery) };
+            _run = run;
+            foreach (var choice in Scopes.Where(entry => entry.Site != null).OrderByDescending(entry => entry == Scope))
+            {
+                var site = choice.Site!;
+                var group = retained.GetValueOrDefault(site) ?? new SearchGroup(site);
+                choice.Group = group;
+                _groups.Add(group);
+                if (group.State != SiteSearchState.Finished) continue;
+                foreach (var hit in group.Hits) _workKeys[hit] = GetWorkKey(hit.Item);
+                _byTitle[group] = group.Hits.ToLookup(hit => _workKeys[hit]?.Name ?? string.Empty,StringComparer.Ordinal);
+                HarvestSessionTitles(group.Hits.Where(hit => !hit.Item.LinkedTemporary).Take(20).Select(hit => hit.Item.Name));
+                UpdateGroupRows(group);
+            }
+            if (_groups.Count == 0) Status = "暂无可搜索站点";
+            else UpdateProgress();
+            foreach (var group in _groups.Where(group => group.IsPending).ToArray())
+                _ = SearchSiteAsync(group,run,run.Cancellation.Token);
+        }
         ScopesChanged?.Invoke(this, EventArgs.Empty);
     }
 
     [RelayCommand]
     private void OpenResult(VodCardViewModel card)
     {
+        if (card.Item.LinkedAction || card.Item.LinkedFolder) return;
         var sources = new List<VodCardViewModel> { card };
         var selectedKey = KeyFor(card);
         foreach (var group in _groups.Where(group => group.Site.Key != card.Item.SiteKey))
         {
             if (selectedKey is not { } key || !_byTitle.TryGetValue(group, out var index)) continue;
             var matches = index[key.Name].Where(hit => SameWork(card.Item, hit.Item, key, KeyFor(hit))).Take(2).ToArray();
-            if (matches.Length == 1 && ReferenceEquals(services.Config.FindSite(group.Site.Key), group.Site) &&
+            if (matches.Length == 1 && ReferenceEquals(Services.Link.LinkSync.SiteFor(services,matches[0].Item),group.Site) &&
+                services.Vod.CurrentItem(group.Site,matches[0].Item) &&
                 matches[0].SourceRevision == services.Vod.CatalogRevision(group.Site) &&
                 sources.All(other => SameWork(other.Item, matches[0].Item, KeyFor(other), KeyFor(matches[0]))))
                 sources.Add(matches[0]);
@@ -452,6 +528,7 @@ public sealed partial class SearchViewModel(AppServices services, Action<VodCard
 
     private static WorkKey? GetWorkKey(VodItem item)
     {
+        if (item.LinkedTemporary) return null;
         var folded = MediaMatching.FoldTraditionalChinese(PlaybackParsing.CleanTitle(item.Name));
         var (baseTitle, season) = MediaMatching.ExtractBaseAndSeason(folded);
         var name = SearchScoring.Normalize(baseTitle);
@@ -469,14 +546,16 @@ public sealed partial class SearchViewModel(AppServices services, Action<VodCard
         return normLeft.Length == 0 || normRight.Length == 0 || normLeft == normRight;
     }
 
-    private void UpdateGroupRows(SearchGroup group)
+    private void UpdateGroupRows(SearchGroup group, int previousCount = 0)
     {
         if (group.State != SiteSearchState.Finished) return;
         var year = Year.Trim();
-        var hits = group.Hits.Where(card => SearchScoring.MatchesType(card.Item, SelectedType) &&
-            (year.Length == 0 || card.Item.Year.Contains(year, StringComparison.Ordinal)));
-        var visible = hits.ToArray();
-        group.Status = visible.Length > 0 ? $"{visible.Length} 条{(group.Expanded ? "相关" : "")}结果" : group.Hits.Count > 0 ? "筛选无结果" : "无结果";
+        bool Matches(VodCardViewModel card) => SearchScoring.MatchesType(card.Item, SelectedType) &&
+            (year.Length == 0 || card.Item.Year.Contains(year, StringComparison.Ordinal));
+        var visible = group.Hits.Skip(previousCount).Where(Matches).ToArray();
+        var total = previousCount == 0 ? visible.Length : group.Hits.Count(Matches);
+        if (!group.CanRetry && !group.CanVerify)
+            group.Status = total > 0 ? $"{total} 条{(group.Expanded ? "相关" : "")}结果" : group.Hits.Count > 0 ? "筛选无结果" : "无结果";
         if (Scope?.Site is not null && Scope.Site != group.Site) return;
         var ambiguous = group.Hits.Select(KeyFor).Where(key => key.HasValue).Select(key => key.GetValueOrDefault())
             .GroupBy(key => key).Where(items => items.Skip(1).Any()).Select(items => items.Key).ToHashSet();
@@ -529,16 +608,22 @@ public sealed partial class SearchViewModel(AppServices services, Action<VodCard
 
     private void UpdateProgress()
     {
+        UpdateMoreSearch();
         var remaining = _groups.Count(group => group.IsPending);
         IsSearching = remaining > 0;
         var hits = Rows.Count;
         var completed = _groups.Count - remaining;
+        var failed = _groups.Count(group => group.State == SiteSearchState.Failed);
         Status = Scope?.Site is not null ? $"{Scope.Name} · {Scope.Group?.Status ?? $"{hits} 条结果"}"
-            : IsSearching ? $"{completed} / {_groups.Count} 站 · {hits} 条结果" : $"{hits} 条结果 · {_groups.Count} 个站点";
+            : IsSearching ? $"{completed} / {_groups.Count} 站 · {hits} 条结果"
+            : failed == 1 && _groups.Count == 1 ? $"{_groups[0].Name} · {_groups[0].Status}"
+            : failed > 0 ? $"{hits} 条结果 · {failed} 个站点未完成，可切换站点查看原因"
+            : $"{hits} 条结果 · {_groups.Count} 个站点";
     }
 
     partial void OnScopeChanged(SearchScope? value)
     {
+        CancelPage();
         _scopeRevision++;
         ApplyFilters();
     }
@@ -548,6 +633,8 @@ public sealed partial class SearchViewModel(AppServices services, Action<VodCard
 
     partial void OnQueryChanged(string value)
     {
+        if (value.Trim() != SubmittedQuery) CancelPage();
+        UpdateMoreSearch();
         if (!string.IsNullOrWhiteSpace(value)) return;
         CancelPending();
         ShowsHistory = true;
@@ -713,15 +800,13 @@ public sealed partial class SearchViewModel(AppServices services, Action<VodCard
         var remoteTasks = new List<Task<IReadOnlyList<string>>>();
 
         // Source A: Douban lightweight JSON suggest (~80-180ms, skips immediately when douban.enabled=false)
-        remoteTasks.Add(FetchDoubanSuggestionsAsync(trimmed, token));
+        if (Scope?.Site is null) remoteTasks.Add(FetchDoubanSuggestionsAsync(trimmed, token));
 
         // Source B: Up to 2 healthy searchable sites (prioritizing fast native endpoints, skipping recently-timed-out sites)
         if (services.Config.Current is { } config)
         {
-            var candidates = Scope?.Site is { } selected && services.Vod.CanSearch(selected) &&
-                !services.SourceRecovery.IsUnsupportedNativeSite(selected)
-                ? [selected]
-                : config.Sites
+            var candidates = (Scope?.Site is { } selected ? new[] { selected }.AsEnumerable() : config.Sites)
+                    .Where(site => site.Tool == SourceTool.None && site.QuickSearch != 0)
                     .Where(services.Vod.CanSearch)
                     .Where(site => !services.SourceRecovery.IsUnsupportedNativeSite(site))
                     .Where(site => !_slowSuggestSites.TryGetValue(site.Key, out var until) || until <= now)
@@ -730,11 +815,8 @@ public sealed partial class SearchViewModel(AppServices services, Action<VodCard
                     .Take(2)
                     .ToArray();
 
-            foreach (var site in candidates)
-                if (!services.Vod.UsePhone(site,search:true)) remoteTasks.Add(FetchSiteSuggestionsAsync(site, trimmed, token));
+            foreach (var site in candidates) remoteTasks.Add(FetchSiteSuggestionsAsync(site, trimmed, revision, token));
         }
-
-        if (remoteTasks.Count == 0) return;
 
         var remoteAccumulated = new List<string>();
         var remoteSeen = new HashSet<string>(StringComparer.CurrentCultureIgnoreCase);
@@ -803,14 +885,19 @@ public sealed partial class SearchViewModel(AppServices services, Action<VodCard
         }
     }
 
-    private async Task<IReadOnlyList<string>> FetchSiteSuggestionsAsync(SourceSite site, string query, CancellationToken token)
+    private async Task<IReadOnlyList<string>> FetchSiteSuggestionsAsync(SourceSite site, string query, int revision, CancellationToken token)
     {
+        var session = services.Vod.PhoneSession(site,search:true);
         try
         {
+            if (session != null) await Task.Delay(220,token);
+            if (revision != _scopeRevision || !ReferenceEquals(session,services.Vod.PhoneSession(site,search:true))) return [];
             using var deadline = CancellationTokenSource.CreateLinkedTokenSource(token);
-            deadline.CancelAfter(TimeSpan.FromMilliseconds(1800));
+            deadline.CancelAfter(TimeSpan.FromMilliseconds(session == null ? 1800 : 3200));
             var response = await services.Vod.SearchAsync(site, query, 1, deadline.Token);
+            if (revision != _scopeRevision || !ReferenceEquals(session,services.Vod.PhoneSession(site,search:true))) return [];
             return response.List
+                .Where(item => !item.LinkedTemporary && !Services.Spider.SpiderVodClient.IsLoadingPlaceholderItem(item))
                 .Select(item => item.Name)
                 .Where(name => !string.IsNullOrWhiteSpace(name))
                 .Take(6)
@@ -818,7 +905,7 @@ public sealed partial class SearchViewModel(AppServices services, Action<VodCard
         }
         catch (Exception ex) when (!token.IsCancellationRequested)
         {
-            if (ex is OperationCanceledException or TimeoutException)
+            if (revision == _scopeRevision && ex is (OperationCanceledException or TimeoutException))
                 _slowSuggestSites[site.Key] = DateTimeOffset.UtcNow.AddMinutes(3);
             Diagnostics.Log($"搜索建议不可用 ({site.Key}): {ex.GetType().Name}");
             return [];

@@ -114,7 +114,7 @@ public sealed partial class VodPage : Page
         VodStage.Visibility = welcome ? Visibility.Collapsed : Visibility.Visible;
         var alert = !ViewModel.IsLoading && !string.IsNullOrWhiteSpace(ViewModel.StatusMessage);
         BrowseFooter.Visibility = !welcome && !ViewModel.ShowSpecialSiteJumpPage && !ViewModel.ShowSiteUnavailablePage &&
-            (alert || ViewModel.HasSiteTool || ViewModel.IsPushSite || ViewModel.HasPendingVerification)
+            (alert || ViewModel.HasSiteTool || ViewModel.ShowPhoneSettingsGuide || ViewModel.IsPushSite || ViewModel.HasPendingVerification)
                 ? Visibility.Visible : Visibility.Collapsed;
     }
 
@@ -184,9 +184,12 @@ public sealed partial class VodPage : Page
     private void OnVodViewModelPropertyChanged(object? sender, PropertyChangedEventArgs e)
     {
         if (e.PropertyName is nameof(VodViewModel.ShowEmptyRepositoryState) or nameof(VodViewModel.ShowSiteUnavailablePage)
+            or nameof(VodViewModel.ShowPhoneSettingsGuide)
             or nameof(VodViewModel.IsLoading) or nameof(VodViewModel.HasSiteTool) or nameof(VodViewModel.HasPendingVerification)
             or nameof(VodViewModel.StatusMessage) or nameof(VodViewModel.ShowSpecialSiteJumpPage)) UpdateWelcome();
         if (e.PropertyName == nameof(VodViewModel.ShowGallery)) SyncShowcase();
+        if (e.PropertyName is nameof(VodViewModel.SelectedCategory) or nameof(VodViewModel.SelectedSite))
+            FilterButton.Flyout?.Hide();
         if (e.PropertyName == nameof(VodViewModel.SelectedCategory))
         {
             // 若 ListView 已指向同一选中项（由用户直接点击触发），保留正在滑行的弹簧动画不被 animate:false 覆盖
@@ -278,6 +281,12 @@ public sealed partial class VodPage : Page
 
     private void OnSiteCastClick(object sender, RoutedEventArgs e) => App.Window.Navigate("cast");
 
+    private async void OnPhoneGuideClick(object sender, RoutedEventArgs e)
+    {
+        if (XamlRoot != null && ViewModel.ShowPhoneSettingsGuide && ViewModel.SelectedSite is { } site)
+            await LinkedSiteDialog.ShowPhoneGuideAsync(XamlRoot,site);
+    }
+
     private async void OnSiteToolClick(object sender, RoutedEventArgs e)
     {
         switch (ViewModel.SelectedSite?.Tool)
@@ -344,6 +353,14 @@ public sealed partial class VodPage : Page
     private void OnRefreshRepositoryClick(object sender, RoutedEventArgs e) =>
         ViewModel.RefreshRepositoryCommand.Execute(null);
 
+    private void OnFiltersOpening(object? sender, object e)
+    {
+        if (sender is not Flyout { Content: ScrollViewer panel }) return;
+        panel.DataContext = ViewModel;
+        panel.MaxHeight = Math.Clamp((XamlRoot?.Size.Height ?? 720) - 120, 160, 560);
+        panel.ChangeView(null, 0, null, true);
+    }
+
     private void OnRepoMenuOpening(object? sender, object e)
     {
         RepoSwitcherFlyout.Items.Clear();
@@ -367,18 +384,18 @@ public sealed partial class VodPage : Page
 
     private async void OnVerifySiteClick(object sender, RoutedEventArgs e)
     {
-        if (ViewModel.PendingVerification is not { } challenge || XamlRoot is null) return;
+        var vm = ViewModel;
+        if (vm.PendingVerification is not { } challenge || vm.SelectedSite is not { } site || XamlRoot is null) return;
+        var stamp = App.Services.Vod.PhoneSession(site);
+        bool Current() => ReferenceEquals(DataContext, vm) && ReferenceEquals(site, vm.SelectedSite) &&
+            ReferenceEquals(challenge, vm.PendingVerification) && ReferenceEquals(stamp, App.Services.Vod.PhoneSession(site));
         try
         {
             var dialog = new SiteVerificationDialog(App.Services, challenge, XamlRoot);
-            if (await dialog.ShowAsync() && IsLoaded)
-            {
-                App.Services.Vod.InvalidateSiteCache(ViewModel.SelectedSite);
-                ViewModel.PendingVerification = null;
-                ViewModel.ReloadCommand.Execute(null);
-            }
+            if (await dialog.ShowAsync(this, Current) && IsLoaded && Current())
+                await vm.RetryVerifiedBrowseAsync(challenge);
         }
-        catch (Exception ex) { ViewModel.StatusMessage = "验证面板打开失败：" + ex.Message; }
+        catch (Exception) { if (IsLoaded && Current()) vm.StatusMessage = "暂时无法打开验证页，请重试。"; }
     }
 
     private (SourceSite? Site, string? Category) _savedShelf;
@@ -454,13 +471,14 @@ public sealed partial class VodPage : Page
         if (_syncingCategory) return;
         if (CategoryNavList.SelectedItem is not VodCategory category) return;
 
-        if (ViewModel.SelectedSite is { } site && BilibiliVodProvider.Supports(site) && BilibiliVodProvider.IsLoginCategory(category.Id))
+        if (ViewModel.SelectedSite is { } site && BilibiliVodProvider.IsLoginCategory(category.Id) &&
+            App.Services.Vod.UsesBilibiliAccount(site))
         {
             _syncingCategory = true;
             try { CategoryNavList.SelectedItem = ViewModel.SelectedCategory; }
             finally { _syncingCategory = false; }
             _categoryNav.Sync(animate: false);
-            App.Window.OpenBilibiliLibrary();
+            _ = ManageBilibiliAsync(site);
             return;
         }
 
@@ -469,6 +487,21 @@ public sealed partial class VodPage : Page
             ViewModel.SelectedCategory = category;
             _postersScroll?.ChangeView(null, 0, null, disableAnimation: false);
         }
+    }
+
+    private async Task ManageBilibiliAsync(SourceSite site)
+    {
+        if (!IsLoaded || XamlRoot is null) return;
+        var vm = ViewModel;
+        bool Current() => IsLoaded && ReferenceEquals(vm, DataContext) && ReferenceEquals(site, vm.SelectedSite) &&
+            App.Services.Vod.UsesBilibiliAccount(site);
+        try
+        {
+            using var dialog = new BilibiliLoginDialog(App.Services.BilibiliAccount, XamlRoot);
+            await dialog.ShowForOwnerAsync(this, Current);
+            if (Current() && (dialog.AccountChanged || dialog.LoginConfirmed)) vm.ReloadCommand.Execute(null);
+        }
+        catch (Exception) { if (Current()) vm.StatusMessage = "暂时无法打开 B 站账号，请重试。"; }
     }
 
     [System.Diagnostics.CodeAnalysis.SuppressMessage("Performance", "CA1822:Mark members as static", Justification = "XAML event handler requires instance binding")]
@@ -636,9 +669,23 @@ public sealed partial class VodPage : Page
         if (Math.Abs(panel.ItemHeight - layout.CellHeight) > .01) panel.ItemHeight = layout.CellHeight;
     }
 
-    private void OnCardClick(object sender, RoutedEventArgs e)
+    private async void OnCardClick(object sender, RoutedEventArgs e)
     {
-        if (sender is Button { DataContext: VodCardViewModel card }) ViewModel.SelectedCard = card;
+        if (sender is not Button { DataContext: VodCardViewModel clicked }) return;
+        var card = await LinkedFolderDialog.ChooseAsync(XamlRoot,clicked);
+        if (card == null || !IsLoaded) return;
+        if (card.Item.LinkedAction) {
+            await LinkedSiteDialog.ShowAsync(XamlRoot,card.Item);
+            return;
+        }
+        // A native recommendation can reveal that it is metadata-only after
+        // the phone reads its detail. Keep the original shelf intact even if
+        // the title search subsequently selects a different provider.
+        ViewModel.SelectedCard = card.Item.LinkedTitle || card.Item.LinkedCard != null
+            ? new VodCardViewModel(card.Item.Copy(),App.Services)
+            {
+                Poster = card.Poster, Rating = card.Rating, SourceRevision = card.SourceRevision
+            } : card;
     }
 
     private void OnFeaturedIn(object sender, PointerRoutedEventArgs e) => _galleryCards.SetHovered(sender, true);

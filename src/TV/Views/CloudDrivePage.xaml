@@ -89,7 +89,7 @@
 
         <!-- 文件列表（专用透明细线行容器，不混用侧边导航栏样式） -->
         <Grid x:Name="EntriesHost" Grid.Row="1">
-            <ListView ItemsSource="{Binding Entries}"
+            <ListView x:Name="DriveEntries" ItemsSource="{Binding Entries}"
                       controls:ViewportPaging.Command="{Binding LoadMoreCommand}" controls:ViewportPaging.More="{Binding HasMore}"
                       controls:ViewportPaging.Busy="{Binding IsLoading}" SelectionMode="None" IsItemClickEnabled="True" ItemClick="OnEntryClick"
                       Background="Transparent" BorderThickness="0" Padding="0,0,12,0" AutomationProperties.Name="云盘文件"
@@ -141,6 +141,7 @@
                     </DataTemplate>
                 </ListView.ItemTemplate>
             </ListView>
+            <controls:FeedTopButton Target="{Binding ElementName=DriveEntries}" />
             <ScrollViewer VerticalScrollBarVisibility="Auto" HorizontalScrollMode="Disabled" VerticalAlignment="Center"
                           Visibility="{Binding EmptyText, Converter={StaticResource StringToVisibility}}">
                 <StackPanel HorizontalAlignment="Center" VerticalAlignment="Center" MaxWidth="440" Spacing="10" Padding="0,8">

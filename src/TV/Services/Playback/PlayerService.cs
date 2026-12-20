@@ -1107,7 +1107,8 @@ public sealed partial class PlayerService : IDisposable
             }
             if (isLocalFile || _currentInput is not null)
             {
-                media.AddOption(isIso ? ":file-caching=600" : ":file-caching=300");
+                media.AddOption(request.PhoneMedia != null ? ":file-caching=1250" :
+                    isIso ? ":file-caching=600" : ":file-caching=300");
             }
             else
             {
@@ -1770,6 +1771,7 @@ public sealed partial class PlayerService : IDisposable
         var current = _currentMedia;
         var magnet = _currentMagnet;
         magnet?.CancelReads();
+        if (_currentInput is TV.Services.Link.LinkRangeInput phone) phone.CancelPending();
         if (CurrentRequest is { Kind: PlaybackKind.Vod } stopping)
             OnStoppingVod?.Invoke(stopping.Url);
         Diagnostics.Log($"Playback stop: generation={_playbackGeneration}, native begin");
@@ -1843,6 +1845,7 @@ public sealed partial class PlayerService : IDisposable
             if (_stopTask is { IsCompleted: false } pending) return pending;
             Interlocked.Increment(ref _stopping);
             _currentMagnet?.CancelReads();
+            if (Volatile.Read(ref _currentInput) is TV.Services.Link.LinkRangeInput phone) phone.CancelPending();
             var task = stopTimeout is { } timeout
                 ? StopForExitAsync(timeout)
                 : RunNativeAsync(StopCore, CancellationToken.None);
@@ -2315,6 +2318,7 @@ public sealed partial class PlayerService : IDisposable
         }
         Diagnostics.Log("PlayerService dispose: stop core");
         _currentMagnet?.CancelReads();
+        if (Volatile.Read(ref _currentInput) is TV.Services.Link.LinkRangeInput phone) phone.CancelPending();
         // A native call that does not return (e.g. a network read inside libvlc) must not block exit:
         // its objects are then simply left to the operating system instead of being released under it.
         var gated = false;

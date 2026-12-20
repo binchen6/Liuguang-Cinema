@@ -116,6 +116,35 @@ public sealed partial class MainWindow
             .Where(p => p.IsOpen && p.Child != null)
             .SelectMany(p => LayoutElements(p.Child).Prepend(p.Child));
 
+        async Task CheckServerEditorAsync()
+        {
+            // Only inspect a fresh dialog. Do not load, test or save a user's server.
+            var seed = new MediaServerConfig { Kind = MediaServerKind.WebDav, Address = "https://library.example.invalid/dav",
+                Username = "sample", ProtectedSecret = Services.Persistence.SecretStore.Protect(Guid.NewGuid().ToString("N")) };
+            var editor = new MediaServerDialog(App.Services.MediaServers, seed) { IsPrimaryButtonEnabled = false };
+            ((Button)editor.FindName("TestButton")).IsEnabled = false;
+            DialogKit.Configure(editor, ShellRoot.XamlRoot, ShellRoot.ActualTheme);
+            var shown = DialogKit.ShowAsync(editor);
+            try
+            {
+                await WaitUntil(() => editor.IsLoaded, "open private media editor");
+                var address = (TextBox)editor.FindName("AddressBox");
+                var username = (TextBox)editor.FindName("UsernameBox");
+                var secret = (PasswordBox)editor.FindName("SecretBox");
+                bool Hint(string text) => secret.Password.Length == 0 && secret.PlaceholderText.Contains(text, StringComparison.Ordinal);
+                await WaitUntil(() => Hint("保持不变"), "retained login hint");
+                address.Text = "https://library.example.invalid/alternate";
+                await WaitUntil(() => Hint("不使用旧凭据"), "new service path hint");
+                address.Text = seed.Address;
+                await WaitUntil(() => Hint("保持不变"), "restored login hint");
+                username.Text = "another";
+                await WaitUntil(() => Hint("不使用旧凭据"), "new account hint");
+            }
+            finally { editor.Hide(); await shown; }
+            if (editor.SavedServer != null) throw new InvalidOperationException("unexpected server write");
+            Write(new { serverEditor = "address, account, hidden secret, cancel" });
+        }
+
         async Task InspectFlyouts(string pageName)
         {
             if (ContentFrame.Content is not FrameworkElement page) return;
@@ -571,6 +600,7 @@ public sealed partial class MainWindow
             await Task.Delay(300);
             if (((LibraryPage)ContentFrame.Content).FindName("BiliLibraryEntry") is not Button { IsLoaded: true, ActualWidth: > 0 })
                 throw new InvalidOperationException("No Bilibili library entry");
+            await CheckServerEditorAsync();
             OpenBilibiliLibrary(0);
             await Capture("summer-favorites");
             if (ContentFrame.Content is not BilibiliLibraryPage || NavList.SelectedItem is not ListViewItem { Tag: "library" } ||

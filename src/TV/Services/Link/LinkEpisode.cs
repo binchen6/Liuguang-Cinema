@@ -12,6 +12,58 @@ namespace TV.Services.Link;
 internal static class LinkEpisode
 {
     internal const string Marker = "lgc-id:";
+    internal const string PhoneMarker = "lgc-phone:";
+    internal static bool ValidHandle(string value) => value.Length == 32 && value.All(c => c is >= '0' and <= '9' or >= 'a' and <= 'f');
+
+    internal static async Task<SpiderPlayResult> ResolvePhoneAsync(LinkSession? session, SourceSite? site,
+        string value, CancellationToken token)
+    {
+        token.ThrowIfCancellationRequested();
+        if (site == null || session == null) throw LinkSession.Unavailable();
+        var digest = LinkIdentity.Digest(site);
+        var prefix = PhoneMarker + digest + ":";
+        if (!session.SupportsPlayback(digest) || !value.StartsWith(prefix,StringComparison.Ordinal) ||
+            !ValidHandle(value[prefix.Length..])) throw LinkSession.Unavailable("分集已失效，请重新打开详情。");
+        var data = await session.QueryAsync(digest,"play",value[prefix.Length..],1,null,token).ConfigureAwait(false);
+        token.ThrowIfCancellationRequested();
+        if (!session.SupportsPlayback(digest) || digest != LinkIdentity.Digest(site)) throw LinkSession.Unavailable();
+        if (data.ValueKind == JsonValueKind.Object && data.TryGetProperty("mediaRange",out _))
+        {
+            var source = LinkRangeMedia.Create(session,site,digest,value,data);
+            return new(value,new Dictionary<string,string>(),0,0) { PhoneMedia = source };
+        }
+        return ReadPhoneMedia(data,site);
+    }
+
+    internal static SpiderPlayResult ReadPhoneMedia(JsonElement data, SourceSite site)
+    {
+        static Uri Track(string value, bool audio)
+        {
+            var url = LinkCatalog.PublicUrl(value);
+            if (url.Length == 0 || url.Contains("$$$",StringComparison.Ordinal)) throw Unavailable();
+            var uri = new Uri(url);
+            var extension = Path.GetExtension(uri.AbsolutePath).ToLowerInvariant();
+            if (uri.Fragment.Length != 0 || !(PlayUrlResolver.IsDirectMediaUrl(url) ||
+                extension is ".m4s" or ".webm" || audio && extension is ".m4a" or ".aac" or ".opus"))
+                throw Unavailable();
+            return uri;
+        }
+        if (data.ValueKind != JsonValueKind.Object) throw Unavailable();
+        var url = Track(data.String("url"),false);
+        Uri? audio = null;
+        if (data.TryGetProperty("audio",out var companion))
+        {
+            if (companion.ValueKind != JsonValueKind.String) throw Unavailable();
+            audio = Track(companion.GetString()!,true);
+            if (audio == url) throw Unavailable();
+        }
+        var headers = LinkCatalog.MediaHeaders(site,true);
+        if (data.TryGetProperty("headers",out var fields) && fields.ValueKind == JsonValueKind.Object)
+            foreach (var field in fields.EnumerateObject().Take(16))
+                if (field.Value.ValueKind == JsonValueKind.String) LinkCatalog.AddPublicHeader(headers,field.Name,field.Value.GetString()!);
+        return new(url.AbsoluteUri,headers,0,0,AudioTracks:audio == null ? null : [audio]);
+    }
+
     internal static bool ValidId(string id) => id.Length is > 0 and <= 512 && id[0] is not ('.' or '=') &&
         id.All(c => char.IsAsciiLetterOrDigit(c) || c is '_' or '-' or '.' or '~' or '=');
 

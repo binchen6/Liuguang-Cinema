@@ -59,15 +59,13 @@ public sealed class MyDriveVodProvider(CloudDriveService cloud) : INativeVodProv
         return Task.FromResult(new VodItem
         {
             Id = id, SiteKey = site.Key, SiteName = site.Name, Name = name,
-            TypeName = "我的云盘", PlayFrom = "我的云盘", PlayUrl = name + "$" + id
+            TypeName = "我的云盘", PlayFrom = "我的云盘", PlayUrl = CloudDriveService.SafeEpisodeName(name) + "$" + id
         });
     }
 
-    private static VodItem Item(SourceSite site, CloudDriveItem item)
+    private VodItem Item(SourceSite site, CloudDriveItem item)
     {
-        var file = new CloudFile(item.Provider, "drive", item.Id, item.Token, item.Name, item.Size,
-            ParentDirectoryId: item.ParentId, DrivePath: item.Path);
-        var id = CloudDriveService.GetPlaybackId(file);
+        var id = cloud.PersonalFiles.Issue(item);
         return new VodItem
         {
             Id = id, SiteKey = site.Key, SiteName = site.Name, Name = item.Name,

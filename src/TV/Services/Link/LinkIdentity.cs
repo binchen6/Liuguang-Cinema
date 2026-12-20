@@ -17,7 +17,9 @@ internal static class LinkIdentity
 
     public static string Digest(SourceSite site)
     {
-        if (site.Tool != SourceTool.None || site.Key.Length == 0 || site.Api.Length == 0) return "";
+        // A settings, drive or marketplace component can provide its own directory.
+        // This digest alone grants no access. The phone must announce the exact match.
+        if (site.Tool == SourceTool.Push || site.Key.Length == 0 || site.Api.Length == 0) return "";
         var source = site.RepositoryUrl.Trim();
         if (!Uri.TryCreate(source, UriKind.Absolute, out var uri) || uri.Scheme is not ("https" or "http"))
         {
@@ -29,6 +31,7 @@ internal static class LinkIdentity
 
     internal static string Digest(SourceSite site, string source)
     {
+        if (Vod.Native.BilibiliVodProvider.ReservedKey(site.Key)) return "";
         var text = new StringBuilder("LGC1");
         void Field(string value) => text.Append(Encoding.UTF8.GetByteCount(value).ToString(CultureInfo.InvariantCulture)).Append(':').Append(value);
         void Append(JsonElement item)
@@ -58,7 +61,7 @@ internal static class LinkIdentity
         }
 
         Field(source);
-        Field(site.Key.Trim());
+        Field(site.RepositoryKey.Trim());
         Field(site.Type.ToString(CultureInfo.InvariantCulture));
         Field(site.Api.Trim());
         Field(site.EffectiveJar);

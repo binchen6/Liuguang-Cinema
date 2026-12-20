@@ -34,7 +34,9 @@ public static class WindowMotion {
 '@
 $watch=[Diagnostics.Stopwatch]::StartNew()
 do {
-    $match=@(Get-Process -Name TV -ErrorAction SilentlyContinue | Where-Object { $_.Path -eq $exe -and $_.MainWindowHandle -ne 0 })
+    $match=@(Get-Process -Name TV -ErrorAction SilentlyContinue | Where-Object {
+        $_.Path -eq $exe -and $_.MainWindowHandle -ne 0 -and $_.MainWindowTitle -eq '流光影院'
+    })
     if ($match.Count -eq 1) { break }
     if ($match.Count -gt 1 -or $watch.Elapsed.TotalSeconds -gt 32) { throw 'Expect one active QA window.' }
     Start-Sleep -Milliseconds 120

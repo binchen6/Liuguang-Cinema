@@ -101,6 +101,7 @@ internal static class WidgetRegressions
     internal static async Task RunAsync(Action<bool, string> check, bool verifyNetwork, bool verifyPublished)
     {
         var ct = CancellationToken.None;
+        var workerCanConnect = TV.Services.Persistence.NoticeConsent.AllowsNetwork();
         check(WidgetWorker.ResponseIssue(401, "https://api.themoviedb.org/3/movie/popular") == "tmdb-auth" &&
             WidgetWorker.ResponseIssue(401, "https://api.themoviedb.org.example.com") == "auth" &&
             WidgetWorker.ResponseIssue(403, "https://example.org") == "forbidden" &&
@@ -111,6 +112,7 @@ internal static class WidgetRegressions
         await VerifyNetworkRetryAsync(check, ct);
         if (verifyNetwork)
         {
+            check(workerCanConnect, "Live widget tests use a profile approved through the actual application dialogs");
             var catalog = await WidgetNetwork.DownloadAsync("https://raw.githubusercontent.com/InchStudio/ForwardWidgets/master/forward-widgets.fwd", ct);
             check(WidgetFormat.Catalog(catalog).Length > 0, "Forward public FWD can be fetched and parsed");
             var calendar = await WidgetNetwork.SendAsync("https://api.bgm.tv/calendar", null, default, 2097152, ct);
@@ -121,6 +123,18 @@ internal static class WidgetRegressions
             try { await action(); }
             catch (InvalidDataException) { check(true, purpose); return; }
             check(false, purpose);
+        }
+        async Task RejectBridge(Func<Task> action, string purpose)
+        {
+            try { await action(); }
+            catch (InvalidDataException error)
+            {
+                var reason = workerCanConnect ? "地址、重定向" : "当前处于离线模式";
+                check(error.Message.StartsWith(reason,StringComparison.Ordinal),
+                    purpose + (workerCanConnect ? " (private destination policy)" : " (no network consent)"));
+                return;
+            }
+            check(false,purpose);
         }
         await Reject(() => WidgetNetwork.DownloadAsync("http://example.org/catalog.js", ct), "widget installation requires TLS");
         await Reject(() => WidgetNetwork.DownloadAsync("https://127.0.0.1/catalog.js", ct), "widget installation rejects local destinations before a proxy lookup");
@@ -266,11 +280,11 @@ internal static class WidgetRegressions
         check((await WidgetStore.RunAsync(parsed, parsed.Info.Modules[1], blank, 1, ct)).Single().Title == "无记录",
             "removal purges per-component session storage");
         await WidgetStore.RemoveAsync(parsed, ct);
-        await Reject(() => WidgetWorker.EvaluateAsync("async function check(){ await fetch('http://localhost/'); return [] }", "check", "{}", ct),
+        await RejectBridge(() => WidgetWorker.EvaluateAsync("async function check(){ await fetch('http://localhost/'); return [] }", "check", "{}", ct),
             "fetch shares the same network restrictions");
         await Reject(() => WidgetStore.PreviewAsync("var WidgetMetadata={title:'bad',modules:[{functionName:'absent'}]}", "", ct), "widget missing named function");
         await Reject(() => WidgetStore.PreviewAsync("while(true){}", "", ct), "unbounded script stopped by worker");
-        await Reject(() => WidgetWorker.EvaluateAsync("async function test(){await Widget.http.get('http://127.0.0.1/');return []}", "test", "{}", ct), "private network blocked inside JS bridge");
+        await RejectBridge(() => WidgetWorker.EvaluateAsync("async function test(){await Widget.http.get('http://127.0.0.1/');return []}", "test", "{}", ct), "private network blocked inside JS bridge");
         var globals = await WidgetWorker.EvaluateAsync("function test(){return [typeof System,typeof require,typeof process,typeof importNamespace]}", "test","{}", ct);
         check(globals.EnumerateArray().All(v=>v.GetString()=="undefined"),"no CLR, Node globals or imports");
         using var cancellation = new CancellationTokenSource(80);

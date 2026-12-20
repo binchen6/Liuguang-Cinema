@@ -76,37 +76,102 @@ public sealed class MediaServerService : IDisposable
     {
         if (string.IsNullOrWhiteSpace(id)) return null;
         var list = await GetServersAsync(cancellationToken).ConfigureAwait(false);
-        return list.FirstOrDefault(s => string.Equals(s.Id, id, StringComparison.OrdinalIgnoreCase));
+        var matches = list.Where(s => string.Equals(s.Id, id, StringComparison.OrdinalIgnoreCase)).Take(2).ToArray();
+        return matches.Length == 1 ? matches[0] : null;
     }
 
-    public async Task<bool> IsAllowedNasPathAsync(string localPath, CancellationToken cancellationToken = default)
+    // An editable label or default folder does not change the credential
+    // owner. An origin, service path, account or authentication mode does.
+    private static bool SamePrincipal(MediaServerConfig saved, MediaServerConfig next) =>
+        string.Equals(saved.Id, next.Id, StringComparison.OrdinalIgnoreCase) &&
+        saved.Kind == next.Kind && saved.Username == next.Username && saved.UseApiKey == next.UseApiKey &&
+        string.Equals(saved.Address, next.Address, saved.Kind == MediaServerKind.Nas ? StringComparison.OrdinalIgnoreCase : StringComparison.Ordinal) &&
+        (string.IsNullOrEmpty(saved.UserId) || string.IsNullOrEmpty(next.UserId) || saved.UserId == next.UserId);
+
+    internal static bool CanReuseLogin(MediaServerConfig saved, MediaServerConfig draft)
     {
-        if (string.IsNullOrWhiteSpace(localPath)) return false;
-        var servers = await GetServersAsync(cancellationToken).ConfigureAwait(false);
-        foreach (var server in servers)
-        {
-            if (server.Kind != MediaServerKind.Nas) continue;
-            if (NasShareConnector.IsPathWithinRoot(localPath, server.Address)) return true;
-        }
-        return false;
+        try { return SamePrincipal(saved, NormalizeConfig(draft, null, null)); }
+        catch (InvalidDataException) { return false; }
     }
 
-    public async Task<MediaServerConfig> SaveServerAsync(MediaServerConfig input, string? plainSecret = null,
-        string? plainAccessToken = null, CancellationToken cancellationToken = default)
+    private static bool ServerSource(PlaybackRequest source) =>
+        source is { Kind: PlaybackKind.Vod, IsIncomingCast: false, LinkedSiteDigest: null, Headers.Count: 0 } &&
+        RepositorySiteKeyConverter.ServerKey(source.SiteKey);
+
+    private static bool WithinNasRoot(MediaServerConfig server, string path) =>
+        server.Kind == MediaServerKind.Nas && !string.IsNullOrEmpty(path) && Path.IsPathFullyQualified(path) &&
+        !path.AsSpan(2).Contains(':') && LocalMediaService.IsLocalLaunchMedia(path) &&
+        NasShareConnector.IsPathWithinRoot(path, CombineNasPath(server.Address, server.RootPath));
+
+    internal async Task<bool> IsAllowedNasPathAsync(PlaybackRequest source, CancellationToken cancellationToken = default)
+    {
+        if (!ServerSource(source) || source.Item != null || !Uri.TryCreate(source.Url, UriKind.Absolute, out var file) ||
+            !file.IsFile || file.Query.Length != 0 || file.Fragment.Length != 0) return false;
+        var server = await FindServerAsync(source.SiteKey[RepositorySiteKeyConverter.ServerPrefix.Length..], cancellationToken).ConfigureAwait(false);
+        if (server == null || !WithinNasRoot(server, file.LocalPath)) return false;
+        if (source.SelectedLocalFiles is { } selected) return selected.Contains(source.Url);
+        // Older NAS playlists retained the first file as the series id after
+        // changing episodes. Only its own selected sibling can be resumed.
+        if (!source.RecoverMissingSource || !WithinNasRoot(server, source.VodId)) return false;
+        return string.Equals(source.VodId, file.LocalPath, StringComparison.OrdinalIgnoreCase) ||
+            source.Lines is [{ Name: "同目录文件" } line] && source.LineIndex == 0 &&
+            line.Episodes.ElementAtOrDefault(source.EpisodeIndex)?.Url == source.Url &&
+            string.Equals(Path.GetDirectoryName(source.VodId), Path.GetDirectoryName(file.LocalPath), StringComparison.OrdinalIgnoreCase);
+    }
+
+    private static void CheckItem(MediaServerConfig config, MediaServerItem item)
+    {
+        if (string.IsNullOrEmpty(config.Id) || item.ServerId != config.Id || item.ServerKind != config.Kind || item.IsFolder)
+            throw new InvalidDataException("所选媒体与当前影视库不匹配，请重新打开。");
+    }
+
+    private async Task ConfirmOwnerAsync(MediaServerConfig config, PlaybackRequest pending, CancellationToken token)
+    {
+        try
+        {
+            var latest = await FindServerAsync(config.Id, token).ConfigureAwait(false);
+            token.ThrowIfCancellationRequested();
+            if (latest == null || !config.SameConnection(latest))
+                throw new InvalidDataException("影视库或账号已更改，请从媒体库重新打开。");
+        }
+        catch
+        {
+            ReleasePendingPlayback(pending);
+            throw;
+        }
+    }
+
+    public Task<MediaServerConfig> SaveServerAsync(MediaServerConfig input, string? plainSecret = null,
+        string? plainAccessToken = null, CancellationToken cancellationToken = default) =>
+        SaveDraftAsync(input, plainSecret, plainAccessToken, null, cancellationToken);
+
+    internal async Task<MediaServerConfig> SaveDraftAsync(MediaServerConfig input, string? plainSecret,
+        string? plainAccessToken, MediaServerConfig? editing, CancellationToken cancellationToken)
     {
         var normalized = NormalizeConfig(input, plainSecret, plainAccessToken);
         await _configGate.WaitAsync(cancellationToken).ConfigureAwait(false);
         try
         {
-            var list = await ReadConfigsLockedAsync(cancellationToken).ConfigureAwait(false);
+            var list = (await ReadConfigsLockedAsync(cancellationToken).ConfigureAwait(false)).ToList();
             var existingIdx = list.FindIndex(c => string.Equals(c.Id, normalized.Id, StringComparison.OrdinalIgnoreCase));
+            if (editing != null && (existingIdx < 0 || !list[existingIdx].SameConnection(editing) || list[existingIdx].Name != editing.Name))
+                throw new InvalidDataException("影视库已移除或在其他窗口更改，请重新打开后再保存。");
             if (existingIdx >= 0)
             {
                 var prev = list[existingIdx];
-                if (plainSecret is null && string.IsNullOrEmpty(normalized.ProtectedSecret))
-                    normalized.ProtectedSecret = prev.ProtectedSecret;
-                if (plainAccessToken is null && string.IsNullOrEmpty(normalized.ProtectedToken))
-                    normalized.ProtectedToken = prev.ProtectedToken;
+                var same = SamePrincipal(prev, normalized);
+                if (!same)
+                {
+                    // Old histories and issued episode URIs keep their old
+                    // owner. They may never address this replacement account.
+                    normalized.Id = Guid.NewGuid().ToString("N");
+                    if (plainSecret is null && !string.IsNullOrEmpty(prev.ProtectedSecret))
+                        throw new InvalidDataException("服务器或账号已更改，请重新填写凭据。");
+                    if (plainAccessToken is null) normalized.UserId = "";
+                }
+                if (plainSecret is null) normalized.ProtectedSecret = same ? prev.ProtectedSecret : "";
+                if (plainAccessToken is null) normalized.ProtectedToken = same && plainSecret is null ? prev.ProtectedToken : "";
+                if (same && string.IsNullOrEmpty(normalized.UserId)) normalized.UserId = prev.UserId;
                 normalized.CreatedAt = prev.CreatedAt;
                 list[existingIdx] = normalized;
             }
@@ -127,7 +192,7 @@ public sealed class MediaServerService : IDisposable
         await _configGate.WaitAsync(cancellationToken).ConfigureAwait(false);
         try
         {
-            var list = await ReadConfigsLockedAsync(cancellationToken).ConfigureAwait(false);
+            var list = (await ReadConfigsLockedAsync(cancellationToken).ConfigureAwait(false)).ToList();
             if (list.RemoveAll(c => string.Equals(c.Id, id, StringComparison.OrdinalIgnoreCase)) > 0)
                 await WriteConfigsLockedAsync(list, cancellationToken).ConfigureAwait(false);
         }
@@ -143,8 +208,8 @@ public sealed class MediaServerService : IDisposable
         await _configGate.WaitAsync(cancellationToken).ConfigureAwait(false);
         try
         {
-            _cachedConfigs = [];
             await _database.DeleteSettingsByPrefixAsync("mediaserver.", cancellationToken).ConfigureAwait(false);
+            _cachedConfigs = [];
         }
         finally { _configGate.Release(); }
         ServersChanged?.Invoke(this, EventArgs.Empty);
@@ -157,6 +222,10 @@ public sealed class MediaServerService : IDisposable
         try
         {
             var config = NormalizeConfig(draft, plainSecret, null);
+            if (plainSecret is null && !string.IsNullOrEmpty(config.ProtectedSecret) &&
+                (await FindServerAsync(config.Id, cancellationToken).ConfigureAwait(false) is not { } owner ||
+                 !SamePrincipal(owner, config) || owner.ProtectedSecret != config.ProtectedSecret))
+                return new MediaServerTestResult(false, "服务器或账号已更改，请重新填写凭据。");
             var secret = ResolveSecret(config, plainSecret);
             var result = config.Kind switch
             {
@@ -242,6 +311,7 @@ public sealed class MediaServerService : IDisposable
     public async Task<VodItem> BuildSeriesVodItemAsync(MediaServerConfig config, MediaServerItem series,
         CancellationToken cancellationToken = default)
     {
+        CheckItem(config, series);
         if (config.Kind is not (MediaServerKind.Emby or MediaServerKind.Jellyfin))
             throw new InvalidOperationException("仅 Emby / Jellyfin 剧集支持分季详情解析。");
         var (token, userId) = await EnsureEmbySessionAsync(config, forceReauth: false, cancellationToken).ConfigureAwait(false);
@@ -302,6 +372,7 @@ public sealed class MediaServerService : IDisposable
     public async Task<PlaybackRequest> CreatePlaybackRequestAsync(MediaServerConfig config, MediaServerItem item,
         CancellationToken cancellationToken = default)
     {
+        CheckItem(config, item);
         return config.Kind switch
         {
             MediaServerKind.Emby or MediaServerKind.Jellyfin =>
@@ -317,12 +388,22 @@ public sealed class MediaServerService : IDisposable
 
     public async Task<PlaybackRequest> ResolveMediaServerUriAsync(PlaybackRequest source, CancellationToken cancellationToken = default)
     {
-        if (!TryParseMediaServerItemUri(source.Url, out var serverId, out var itemId, out var mediaSourceId, out var isAudio))
+        if (!ServerSource(source) ||
+            !TryParseMediaServerItemUri(source.Url, out var serverId, out var itemId, out var mediaSourceId, out var isAudio) ||
+            !string.Equals(source.SiteKey, RepositorySiteKeyConverter.ServerPrefix + serverId, StringComparison.OrdinalIgnoreCase) ||
+            source.Item is not { FromLinkedDevice: false, LinkedSiteDigest: null, LibrarySiteDigest: null, Id.Length: > 0 } item ||
+            item.SiteKey != source.SiteKey || item.Id != source.VodId ||
+            source.Lines.ElementAtOrDefault(source.LineIndex)?.Episodes.ElementAtOrDefault(source.EpisodeIndex)?.Url != source.Url ||
+            !PlaybackParsing.ParseLines(item).Any(line => line.Episodes.Any(episode => episode.Url == source.Url)))
             throw new InvalidDataException("自建影视库播放标识无效。");
         var config = await FindServerAsync(serverId, cancellationToken).ConfigureAwait(false)
             ?? throw new InvalidOperationException("关联的自建影视库已移除，请重新添加。");
+        if (config.Kind is not (MediaServerKind.Emby or MediaServerKind.Jellyfin) ||
+            source.Url != BuildMediaServerItemUri(config.Id, itemId, mediaSourceId, isAudio))
+            throw new InvalidDataException("该分集与当前影视库不匹配。");
         var resolved = await CreateEmbyPlaybackRequestAsync(config, itemId, source.Title, source.Subtitle,
             source.Picture ?? string.Empty, mediaSourceId, isAudio, cancellationToken).ConfigureAwait(false);
+        await ConfirmOwnerAsync(config, resolved, cancellationToken).ConfigureAwait(false);
         resolved.Lines = source.Lines;
         resolved.LineIndex = source.LineIndex;
         resolved.EpisodeIndex = source.EpisodeIndex;
@@ -331,6 +412,44 @@ public sealed class MediaServerService : IDisposable
         resolved.StartPositionMs = source.StartPositionMs;
         return resolved;
     }
+
+    // Loopback aliases are scoped to one playback. A direct library file has
+    // no episode URI, so on explicit resume rebuild it from the original item.
+    internal async Task<PlaybackRequest> ResolveSavedFileAsync(PlaybackRequest source, CancellationToken token)
+    {
+        if (!ServerSource(source) || !source.RecoverMissingSource || source.Item != null || source.Lines.Count != 0 ||
+            string.IsNullOrWhiteSpace(source.VodId))
+            throw new InvalidDataException("无法核对影视库播放记录，请重新选择文件。");
+        var config = await FindServerAsync(source.SiteKey[RepositorySiteKeyConverter.ServerPrefix.Length..], token).ConfigureAwait(false)
+            ?? throw new InvalidOperationException("原影视库或账号已更改，请重新选择文件。");
+        PlaybackRequest resolved;
+        if (config.Kind == MediaServerKind.WebDav)
+        {
+            var root = BuildWebDavUri(config.Address, config.RootPath);
+            if (!Uri.TryCreate(source.VodId, UriKind.Absolute, out var file) || !MediaRequestHeaders.IsHttpAddress(file) ||
+                !MediaRequestHeaders.SameOrigin(root, file) || !root.IsBaseOf(file))
+                throw new InvalidDataException("文件不在原 WebDAV 目录中。");
+            var folder = BuildWebDavUri(config.Address, "").MakeRelativeUri(new Uri(file, ".")).OriginalString;
+            var listing = await BrowseWebDavAsync(config, folder, null, 0, MaxWebDavScanEntries, token).ConfigureAwait(false);
+            var matches = listing.Items.Where(entry => !entry.IsFolder && entry.PathOrUrl == source.VodId).Take(2).ToArray();
+            if (matches.Length != 1) throw new InvalidDataException("未能在原 WebDAV 目录中确认唯一文件，请重新选择。");
+            resolved = await CreateWebDavPlaybackRequestAsync(config, matches[0], token).ConfigureAwait(false);
+        }
+        else if (config.Kind is MediaServerKind.Emby or MediaServerKind.Jellyfin && ValidItemId(source.VodId))
+        {
+            resolved = await CreateEmbyPlaybackRequestAsync(config, source.VodId, source.Title, source.Subtitle,
+                source.Picture ?? "", null, source.IsMusic, token, verifyId: true).ConfigureAwait(false);
+        }
+        else throw new InvalidDataException("播放记录与当前影视库不匹配。");
+        await ConfirmOwnerAsync(config, resolved, token).ConfigureAwait(false);
+        resolved.StartPositionMs = source.StartPositionMs;
+        resolved.KnownDurationMs = source.KnownDurationMs;
+        resolved.PreserveRequestedPosition = source.PreserveRequestedPosition;
+        return resolved;
+    }
+
+    private static bool ValidItemId(string value) =>
+        !string.IsNullOrWhiteSpace(value) && value is not ("." or "..") && !value.Any(char.IsControl);
 
     public static bool IsMediaServerUri(string? url) =>
         !string.IsNullOrWhiteSpace(url) && url.StartsWith("mediaserver://", StringComparison.OrdinalIgnoreCase);
@@ -369,7 +488,7 @@ public sealed class MediaServerService : IDisposable
                 else if (key.Equals("audio", StringComparison.OrdinalIgnoreCase)) isAudio = val == "1";
             }
         }
-        return !string.IsNullOrWhiteSpace(serverId) && !string.IsNullOrWhiteSpace(itemId);
+        return !string.IsNullOrWhiteSpace(serverId) && ValidItemId(itemId);
     }
 
     // -------------------------------------------------------------------------
@@ -420,9 +539,9 @@ public sealed class MediaServerService : IDisposable
                     var name = ReadString(u, "Name");
                     var id = ReadString(u, "Id");
                     if (string.IsNullOrEmpty(id)) continue;
-                    userId ??= id;
-                    if (!string.IsNullOrWhiteSpace(config.Username) &&
-                        name.Equals(config.Username.Trim(), StringComparison.OrdinalIgnoreCase))
+                    if (string.IsNullOrWhiteSpace(config.Username)
+                        ? string.IsNullOrEmpty(config.UserId) || id == config.UserId
+                        : name.Equals(config.Username.Trim(), StringComparison.OrdinalIgnoreCase))
                     {
                         userId = id;
                         break;
@@ -430,7 +549,7 @@ public sealed class MediaServerService : IDisposable
                 }
             }
             if (string.IsNullOrEmpty(userId))
-                return new MediaServerTestResult(false, "API Key 已连通，但未获取到可用用户 ID。");
+                return new MediaServerTestResult(false, "API Key 已连通，但未找到匹配的用户，请核对账号。");
             var info = string.IsNullOrWhiteSpace(serverName) ? config.KindLabel : $"{serverName} ({serverVersion})";
             return new MediaServerTestResult(true, $"连接成功：{info}", serverName, serverVersion, userId, secret);
         }
@@ -482,9 +601,7 @@ public sealed class MediaServerService : IDisposable
             var test = await TestEmbyJellyfinAsync(config, apiKey, token).ConfigureAwait(false);
             if (!test.Ok || string.IsNullOrWhiteSpace(test.UserId))
                 throw new MediaServerAuthException(config.Id, test.Message);
-            config.UserId = test.UserId;
-            await PersistSessionTokenAsync(config.Id, test.UserId, apiKey, token).ConfigureAwait(false);
-            return (apiKey, test.UserId);
+            return await PersistSessionTokenAsync(config, test.UserId, apiKey, token).ConfigureAwait(false);
         }
 
         if (!forceReauth)
@@ -498,10 +615,7 @@ public sealed class MediaServerService : IDisposable
         if (string.IsNullOrWhiteSpace(config.Username))
             throw new MediaServerAuthException(config.Id, "登录已过期，请编辑媒体库重新登录。");
         var (freshToken, userId) = await AuthenticateEmbyByNameAsync(config, config.Username.Trim(), password, token).ConfigureAwait(false);
-        config.UserId = userId;
-        config.ProtectedToken = SecretStore.Protect(freshToken);
-        await PersistSessionTokenAsync(config.Id, userId, freshToken, token).ConfigureAwait(false);
-        return (freshToken, userId);
+        return await PersistSessionTokenAsync(config, userId, freshToken, token).ConfigureAwait(false);
     }
 
     private async Task<(JsonDocument Document, string AccessToken)> SendEmbyJsonAsync(MediaServerConfig config, HttpMethod method, string url,
@@ -621,11 +735,11 @@ public sealed class MediaServerService : IDisposable
 
     private async Task<PlaybackRequest> CreateEmbyPlaybackRequestAsync(
         MediaServerConfig config, string itemId, string title, string subtitle, string picture,
-        string? mediaSourceId, bool isAudio, CancellationToken token)
+        string? mediaSourceId, bool isAudio, CancellationToken token, bool verifyId = false)
     {
         var (accessToken, userId) = await EnsureEmbySessionAsync(config, forceReauth: false, token).ConfigureAwait(false);
         var baseUrl = TrimTrailingSlash(config.Address);
-        var subtitles = new List<Uri>();
+        var subtitles = new List<(string Address, string Extension)>();
         string? fileExt = null;
 
         // Fetch full item metadata to get exact MediaSourceId + external subtitles (SRT/ASS/VTT).
@@ -635,6 +749,8 @@ public sealed class MediaServerService : IDisposable
             var (doc, effectiveToken) = await SendEmbyJsonAsync(config, HttpMethod.Get, detailUrl, accessToken, null, token).ConfigureAwait(false);
             accessToken = effectiveToken;
             using var _ = doc;
+            if (verifyId && ReadString(doc.RootElement, "Id") != itemId)
+                throw new InvalidDataException("影视库中的文件标识已变化，请重新选择。");
             if (string.IsNullOrWhiteSpace(title)) title = ReadString(doc.RootElement, "Name");
             if (doc.RootElement.TryGetProperty("MediaSources", out var sources) && sources.ValueKind == JsonValueKind.Array && sources.GetArrayLength() > 0)
             {
@@ -661,8 +777,7 @@ public sealed class MediaServerService : IDisposable
                             if (idx.HasValue && !string.IsNullOrEmpty(mediaSourceId))
                             {
                                 var subUrl = $"{baseUrl}/Videos/{Uri.EscapeDataString(itemId)}/{Uri.EscapeDataString(mediaSourceId)}/Subtitles/{idx.Value.ToString(CultureInfo.InvariantCulture)}/Stream.{subExt}";
-                                var proxiedSub = ProxyProtectedUrl(subUrl, BuildEmbyStreamHeaders(config.Kind, accessToken), "." + subExt);
-                                if (Uri.TryCreate(proxiedSub, UriKind.Absolute, out var subUri)) subtitles.Add(subUri);
+                                subtitles.Add((subUrl, "." + subExt));
                             }
                         }
                     }
@@ -670,7 +785,8 @@ public sealed class MediaServerService : IDisposable
             }
         }
         catch (MediaServerAuthException) { throw; }
-        catch (Exception ex) { Diagnostics.Log($"Emby/Jellyfin 媒体元数据读取降级: {ex.GetType().Name}"); }
+        catch (Exception ex) when (!verifyId && !token.IsCancellationRequested)
+        { Diagnostics.Log($"Emby/Jellyfin 媒体元数据读取降级: {ex.GetType().Name}"); }
 
         var streamPath = isAudio
             ? $"{baseUrl}/Audio/{Uri.EscapeDataString(itemId)}/stream?static=true"
@@ -679,9 +795,7 @@ public sealed class MediaServerService : IDisposable
             streamPath += "&MediaSourceId=" + Uri.EscapeDataString(mediaSourceId);
 
         var headers = BuildEmbyStreamHeaders(config.Kind, accessToken);
-        var playUrl = ProxyProtectedUrl(streamPath, headers, fileExt ?? (isAudio ? ".flac" : ".mkv"), useBoundedRanges: true);
-
-        return new PlaybackRequest
+        var request = new PlaybackRequest
         {
             Kind = PlaybackKind.Vod,
             SiteKey = $"mediaserver:{config.Id}",
@@ -689,11 +803,27 @@ public sealed class MediaServerService : IDisposable
             Title = title,
             Subtitle = string.IsNullOrWhiteSpace(subtitle) ? config.DisplayName : subtitle,
             Picture = StripApiKeyFromUrl(picture),
-            Url = playUrl,
             IsMusic = isAudio,
-            Subtitles = subtitles,
             HasFixedVideoTrack = !isAudio
         };
+        try
+        {
+            token.ThrowIfCancellationRequested();
+            request.Url = ProxyProtectedUrl(streamPath, headers, fileExt ?? (isAudio ? ".flac" : ".mkv"), useBoundedRanges: true);
+            foreach (var (address, extension) in subtitles)
+            {
+                token.ThrowIfCancellationRequested();
+                var proxied = ProxyProtectedUrl(address, headers, extension);
+                if (Uri.TryCreate(proxied, UriKind.Absolute, out var subtitleUri)) request.Subtitles.Add(subtitleUri);
+            }
+            token.ThrowIfCancellationRequested();
+            return request;
+        }
+        catch
+        {
+            ReleasePendingPlayback(request);
+            throw;
+        }
     }
 
     internal static string StripApiKeyFromUrl(string? url)
@@ -733,6 +863,11 @@ public sealed class MediaServerService : IDisposable
                 if (Uri.TryCreate(current, loc, out var next) && next.Scheme is "http" or "https" &&
                     !(current.Scheme == "https" && next.Scheme == "http"))
                 {
+                    if (req.Method.Method == "PROPFIND" && next.UserInfo.Length != 0)
+                    {
+                        resp.Dispose();
+                        throw new HttpRequestException("WebDAV 重定向不能包含登录信息。");
+                    }
                     if (!MediaRequestHeaders.SameOrigin(origin, next) && req.Content is not null)
                     {
                         resp.Dispose();
@@ -964,9 +1099,14 @@ public sealed class MediaServerService : IDisposable
         return folders;
     }
 
-    private Task<PlaybackRequest> CreateWebDavPlaybackRequestAsync(MediaServerConfig config, MediaServerItem item, CancellationToken token)
+    private async Task<PlaybackRequest> CreateWebDavPlaybackRequestAsync(MediaServerConfig config, MediaServerItem item, CancellationToken token)
     {
         token.ThrowIfCancellationRequested();
+        if (item.ServerId != config.Id || item.ServerKind != MediaServerKind.WebDav ||
+            !Uri.TryCreate(config.Address, UriKind.Absolute, out var origin) || !MediaRequestHeaders.IsHttpAddress(origin) ||
+            !Uri.TryCreate(item.PathOrUrl, UriKind.Absolute, out var media) ||
+            !MediaRequestHeaders.IsHttpAddress(media) || !MediaRequestHeaders.SameOrigin(origin, media))
+            throw new InvalidDataException("WebDAV 文件与当前服务器不匹配。");
         var password = SecretStore.Unprotect(config.ProtectedSecret);
         var headers = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
         if (!string.IsNullOrWhiteSpace(config.Username))
@@ -974,16 +1114,9 @@ public sealed class MediaServerService : IDisposable
             var raw = Encoding.UTF8.GetBytes($"{config.Username.Trim()}:{password}");
             headers["Authorization"] = "Basic " + Convert.ToBase64String(raw);
         }
-        var ext = Path.GetExtension(Uri.TryCreate(item.PathOrUrl, UriKind.Absolute, out var u) ? Uri.UnescapeDataString(u.AbsolutePath) : item.PathOrUrl);
-        var proxiedUrl = ProxyProtectedUrl(item.PathOrUrl, headers, string.IsNullOrEmpty(ext) ? null : ext, useBoundedRanges: true);
-        var subtitles = new List<Uri>();
-        foreach (var subUrl in item.SubtitleUrls)
-        {
-            var subExt = Path.GetExtension(Uri.TryCreate(subUrl, UriKind.Absolute, out var su) ? Uri.UnescapeDataString(su.AbsolutePath) : ".srt");
-            var proxiedSub = ProxyProtectedUrl(subUrl, headers, subExt);
-            if (Uri.TryCreate(proxiedSub, UriKind.Absolute, out var subUri)) subtitles.Add(subUri);
-        }
-
+        var ext = Path.GetExtension(Uri.UnescapeDataString(media.AbsolutePath));
+        var proxiedUrl = _cloud is null ? item.PathOrUrl : await _cloud.ProxyWebDavAsync(
+            new CloudPlayResult(item.PathOrUrl, headers, FileExtension: string.IsNullOrEmpty(ext) ? null : ext), token).ConfigureAwait(false);
         var request = new PlaybackRequest
         {
             Kind = PlaybackKind.Vod,
@@ -994,10 +1127,37 @@ public sealed class MediaServerService : IDisposable
             Url = proxiedUrl,
             IsMusic = item.IsMusic,
             IsDiscImage = IsoMediaReader.IsIsoPath(item.PathOrUrl),
-            Subtitles = subtitles,
             HasFixedVideoTrack = !item.IsMusic
         };
-        return Task.FromResult(request);
+        try
+        {
+            foreach (var subUrl in item.SubtitleUrls)
+            {
+                token.ThrowIfCancellationRequested();
+                if (!Uri.TryCreate(subUrl, UriKind.Absolute, out var su) || !MediaRequestHeaders.IsHttpAddress(su) ||
+                    !MediaRequestHeaders.SameOrigin(origin, su)) continue;
+                var subExt = Path.GetExtension(Uri.UnescapeDataString(su.AbsolutePath));
+                var proxiedSub = ProxyProtectedUrl(subUrl, headers, subExt);
+                if (Uri.TryCreate(proxiedSub, UriKind.Absolute, out var subUri)) request.Subtitles.Add(subUri);
+            }
+            token.ThrowIfCancellationRequested();
+            return request;
+        }
+        catch
+        {
+            ReleasePendingPlayback(request);
+            throw;
+        }
+    }
+
+    // After handoff the player owns these local aliases and its ordinary
+    // playback teardown releases them. Before then a cancelled opener owns them.
+    internal void ReleasePendingPlayback(PlaybackRequest request)
+    {
+        if (_cloud == null) return;
+        _cloud.ReleaseMedia(request.Url);
+        foreach (var subtitle in request.Subtitles)
+            if (subtitle.IsAbsoluteUri) _cloud.ReleaseMedia(subtitle.AbsoluteUri);
     }
 
     internal static Uri BuildWebDavUri(string baseAddress, string? relativePath)
@@ -1005,6 +1165,8 @@ public sealed class MediaServerService : IDisposable
         if (!Uri.TryCreate(baseAddress.Trim(), UriKind.Absolute, out var baseUri) ||
             baseUri.Scheme is not ("http" or "https"))
             throw new InvalidDataException("WebDAV 地址必须以 http:// 或 https:// 开头。");
+        if (baseUri.UserInfo.Length > 0)
+            throw new InvalidDataException("请从 WebDAV 地址中移除登录信息，改用用户名和密码栏。");
 
         var basePath = NormalizeDecodedPath(baseUri.AbsolutePath);
         var rel = NormalizeRelativeWebDavPath(relativePath);
@@ -1148,6 +1310,7 @@ public sealed class MediaServerService : IDisposable
     {
         var password = SecretStore.Unprotect(config.ProtectedSecret);
         var filePath = NasShareConnector.NormalizePath(item.PathOrUrl);
+        if (!WithinNasRoot(config, filePath)) throw new InvalidDataException("文件不在当前 NAS 的已选目录内。");
         var dir = Path.GetDirectoryName(filePath) ?? config.Address;
         await NasShareConnector.EnsureConnectedAsync(config.Id, dir, config.Username, password, token).ConfigureAwait(false);
         var request = LocalMediaService.CreateRequest(filePath);
@@ -1205,6 +1368,8 @@ public sealed class MediaServerService : IDisposable
                 rawUrl = "http://" + rawUrl;
             if (!Uri.TryCreate(rawUrl, UriKind.Absolute, out var uri) || uri.Scheme is not ("http" or "https") || string.IsNullOrWhiteSpace(uri.Host))
                 throw new InvalidDataException("请输入有效的服务器地址（例如 http://192.168.1.10:8096）。");
+            if (copy.Kind == MediaServerKind.WebDav && uri.UserInfo.Length > 0)
+                throw new InvalidDataException("请从 WebDAV 地址中移除登录信息，改用用户名和密码栏。");
             copy.Address = uri.AbsoluteUri.TrimEnd('/');
         }
 
@@ -1218,17 +1383,33 @@ public sealed class MediaServerService : IDisposable
     private static string ResolveSecret(MediaServerConfig config, string? plainSecret) =>
         plainSecret is not null ? plainSecret : SecretStore.Unprotect(config.ProtectedSecret);
 
-    private async Task PersistSessionTokenAsync(string serverId, string userId, string accessToken, CancellationToken token)
+    private async Task<(string Token, string UserId)> PersistSessionTokenAsync(
+        MediaServerConfig config, string userId, string accessToken, CancellationToken token)
     {
         await _configGate.WaitAsync(token).ConfigureAwait(false);
         try
         {
-            var list = await ReadConfigsLockedAsync(token).ConfigureAwait(false);
-            var match = list.FirstOrDefault(c => string.Equals(c.Id, serverId, StringComparison.OrdinalIgnoreCase));
-            if (match is null) return;
-            match.UserId = userId;
-            match.ProtectedToken = SecretStore.Protect(accessToken);
-            await WriteConfigsLockedAsync(list, token).ConfigureAwait(false);
+            var list = (await ReadConfigsLockedAsync(token).ConfigureAwait(false)).ToList();
+            var index = list.FindIndex(c => string.Equals(c.Id, config.Id, StringComparison.OrdinalIgnoreCase));
+            if (index < 0 || !SamePrincipal(list[index], config) || list[index].ProtectedSecret != config.ProtectedSecret ||
+                !string.IsNullOrEmpty(list[index].UserId) && list[index].UserId != userId)
+                throw new MediaServerAuthException(config.Id, "影视库账号已更改，请重新打开。");
+            var latest = list[index];
+            if (latest.ProtectedToken != config.ProtectedToken && !string.IsNullOrEmpty(latest.ProtectedToken))
+            {
+                // A concurrent refresh won. Never replace it with an older reply.
+                accessToken = SecretStore.Unprotect(latest.ProtectedToken);
+            }
+            else
+            {
+                latest = list[index] = latest.Copy();
+                latest.UserId = userId;
+                latest.ProtectedToken = SecretStore.Protect(accessToken);
+                await WriteConfigsLockedAsync(list, token).ConfigureAwait(false);
+            }
+            config.UserId = userId;
+            config.ProtectedToken = latest.ProtectedToken;
+            return (accessToken, userId);
         }
         finally { _configGate.Release(); }
     }
@@ -1253,11 +1434,11 @@ public sealed class MediaServerService : IDisposable
         return _cachedConfigs;
     }
 
-    private Task WriteConfigsLockedAsync(List<MediaServerConfig> configs, CancellationToken token)
+    private async Task WriteConfigsLockedAsync(List<MediaServerConfig> configs, CancellationToken token)
     {
-        _cachedConfigs = configs;
         var json = JsonSerializer.Serialize(configs, JsonUtil.Options);
-        return _database.SetSettingAsync(ConfigSettingKey, json, token);
+        await _database.SetSettingAsync(ConfigSettingKey, json, token).ConfigureAwait(false);
+        _cachedConfigs = configs;
     }
 
     private async Task<string> GetDeviceIdAsync(CancellationToken token)

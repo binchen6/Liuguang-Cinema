@@ -51,6 +51,7 @@ for ($i = 1; $i -le $Repeat; $i++) {
     if ($loss -or $recovery -or $playerLayout -or $pairedCast -or $reception) { $start.Environment['TV_QA_MEDIA'] = $mediaFile.FullName }
     $process = [Diagnostics.Process]::Start($start)
     try {
+        & "$PSScriptRoot/Invoke-NoticeUi.ps1" -Process $process -Profile $root -Decision Accept
         $timeout = if ($Scenario -eq 'DesktopLayout' -and $env:TV_QA_BOARD_EDIT -eq '1') { 220000 } else { 115000 }
         if (!$process.WaitForExit($timeout)) { throw "Window did not close, PID $($process.Id)." }
         if ($process.ExitCode -ne 0) { throw "TV.exe exited with code $($process.ExitCode)." }
@@ -188,8 +189,11 @@ for ($i = 1; $i -le $Repeat; $i++) {
         if (!$events[-1].entries -or !$events[-1].categories) { throw 'No visible fixtures in rendered sports page' }
         "PASS $Scenario $i ($($events[-1].entries) matches, $($events[-1].categories) categories, exit 0)"
     } elseif ($Scenario -eq 'SeedVerification') {
-        if (!$events[-1].blocked -or !$events[-1].crossOriginRejected -or $events[-1].distinct -ne 2) { throw 'Seed browser guard failed.' }
-        "PASS $Scenario $i (challenge, cross-origin, duplicate links, dynamic catalog, exit 0)"
+        if (!$events[-1].blocked -or !$events[-1].crossOriginRejected -or $events[-1].distinct -ne 2 -or
+            !$events[-1].privateVerification -or !$events[-1].cookieScope -or !$events[-1].browserReleased) {
+            throw 'Seed browser guard, isolation or clean exit failed.'
+        }
+        "PASS $Scenario $i (challenge, cross-origin, dynamic catalog, private profile, cookie scope, browser exit, exit 0)"
     } elseif ($Scenario -eq 'CoverReuse') {
         $grid = $events | Where-Object images | Select-Object -First 1
         if (!$events[-1].coverReuse -or !$events[0].diskRepair -or !$events[0].concurrency -or

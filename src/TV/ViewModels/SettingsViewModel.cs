@@ -28,6 +28,10 @@ public sealed partial class SettingsViewModel : ObservableObject, IDisposable
     private bool _syncingRepository;
     private readonly Microsoft.UI.Dispatching.DispatcherQueueTimer _saveTimer;
     private readonly Dictionary<string, string> _pendingWrites = [];
+    private readonly CloudAccountChecks _cloudChecks = new();
+    private int _cloudRefresh;
+    private bool _closed;
+    private CloudAccountInfo? _cloudNotice;
     private readonly SemaphoreSlim _settingsWriteGate = new(1, 1);
     private const long StorageUsageCacheTtlMs = 10_000;
     private StorageUsageSnapshot? _storageUsageCache;
@@ -47,6 +51,7 @@ public sealed partial class SettingsViewModel : ObservableObject, IDisposable
 
     public void Dispose()
     {
+        _closed = true;
         _services.Config.Changed -= OnSourceConfigChanged;
         _services.Cloud.AccountChanged -= OnCloudAccountChanged;
         try { _saveTimer.Stop(); } catch { }
@@ -57,7 +62,7 @@ public sealed partial class SettingsViewModel : ObservableObject, IDisposable
     {
         _dispatcher.TryEnqueue(async () =>
         {
-            if (!_hasLoaded) return;
+            if (_closed || !_hasLoaded && _cloudRefresh == 0) return;
             try { await RefreshCloudAccountsAsync(); }
             catch (Exception ex) { Diagnostics.Log($"刷新网盘账号状态失败: {ex.GetType().Name}"); }
         });
@@ -214,8 +219,33 @@ public sealed partial class SettingsViewModel : ObservableObject, IDisposable
     [ObservableProperty] private bool _autoSwitchLine = true;
     [ObservableProperty] private int _searchConcurrency = Services.Vod.SourceRecoveryService.DefaultSearchConcurrency;
     [ObservableProperty] private bool _cloudAcceleration = true;
-    [ObservableProperty] private int _cloudThreads = 3;
-    [ObservableProperty] private int _cloudChunkMb = 2;
+    [ObservableProperty] private int _cloudThreads = CloudReadAhead.DefaultConnections;
+    [ObservableProperty] private int _cloudChunkMb = CloudReadAhead.DefaultChunkMiB;
+    private bool _manualReadAhead;
+    private bool _changingReadAhead;
+    public int ReadAheadIndex
+    {
+        get => _manualReadAhead ? CloudReadAhead.Custom : CloudReadAhead.Profile(CloudThreads, CloudChunkMb);
+        set
+        {
+            if (value is < 0 or > CloudReadAhead.Custom || value == ReadAheadIndex || _changingReadAhead) return;
+            _manualReadAhead = value == CloudReadAhead.Custom;
+            if (!_manualReadAhead) ApplyReadAhead(value);
+            else OnPropertyChanged();
+        }
+    }
+
+    private void ApplyReadAhead(int index)
+    {
+        _changingReadAhead = true;
+        try
+        {
+            _manualReadAhead = false;
+            (CloudThreads, CloudChunkMb) = CloudReadAhead.Preset(index);
+        }
+        finally { _changingReadAhead = false; }
+        OnPropertyChanged(nameof(ReadAheadIndex));
+    }
     [ObservableProperty] private int _themeIndex;
     [ObservableProperty] private int _systemLightIndex;
     [ObservableProperty] private int _systemDarkIndex;
@@ -343,8 +373,10 @@ public sealed partial class SettingsViewModel : ObservableObject, IDisposable
             AutoSwitchLine = Bool("playback.autoSwitchLine", true);
             SearchConcurrency = Int("search.concurrency", Services.Vod.SourceRecoveryService.DefaultSearchConcurrency);
             CloudAcceleration = Bool("playback.cloudAcceleration", true);
-            CloudThreads = Int("playback.cloudThreads", 3);
-            CloudChunkMb = Int("playback.cloudChunkMb", 2);
+            _manualReadAhead = false;
+            CloudThreads = Math.Clamp(Int("playback.cloudThreads", CloudReadAhead.DefaultConnections), 1, CloudReadAhead.MaxConnections);
+            CloudChunkMb = Math.Clamp(Int("playback.cloudChunkMb", CloudReadAhead.DefaultChunkMiB), 1, CloudReadAhead.MaxChunkMiB);
+            OnPropertyChanged(nameof(ReadAheadIndex));
             ThemeIndex = Math.Clamp(Int("ui.theme", 4), 0, 4);
             AutoCheckUpdates = Bool("updates.autoCheck", true);
             SeparatePlayback=Bool("playback.separatePage",false);
@@ -366,6 +398,7 @@ public sealed partial class SettingsViewModel : ObservableObject, IDisposable
 
     public async Task LoadAsync()
     {
+        _cloudChecks.ClearCompleted();
         if (_hasLoaded)
         {
             ActiveSource = _services.Config.ActiveUrl;
@@ -1052,10 +1085,28 @@ public sealed partial class SettingsViewModel : ObservableObject, IDisposable
     [RelayCommand]
     private async Task RefreshCloudAccountsAsync()
     {
+        if (_closed) return;
+        var generation = ++_cloudRefresh;
         // Task.WhenAll preserves provider order in the result array; each account is
         // an independent persisted read, so there is no reason to serialize them.
-        var accounts = await Task.WhenAll(Enum.GetValues<CloudProviderKind>()
-            .Select(provider => _services.Cloud.GetAccountAsync(provider)));
+        var cloud = _services.Cloud;
+        var providers = Enum.GetValues<CloudProviderKind>();
+        var revisions = providers.Select(cloud.CredentialRevision).ToArray();
+        var accounts = await Task.WhenAll(providers.Select(provider => cloud.GetAccountAsync(provider)));
+        if (_closed || generation != _cloudRefresh) return;
+        for (var i = 0; i < accounts.Length; i++)
+        {
+            // A credential change queues a new refresh. Don't publish an older read
+            // or consume the new account's verification while waiting for that read.
+            if (cloud.CredentialRevision(providers[i]) != revisions[i]) return;
+        }
+        for (var i = 0; i < accounts.Length; i++)
+            accounts[i] = _cloudChecks.Display(accounts[i], revisions[i]);
+        if (_cloudNotice is { } old && !accounts.Any(row => ReferenceEquals(row, old)))
+        {
+            if (StatusMessage == $"{old.Name}：{old.Status}") StatusMessage = string.Empty;
+            _cloudNotice = null;
+        }
         PanSooConfigured = !string.IsNullOrEmpty(_services.Database.TryGetCachedSetting(PanSooVodProvider.Setting));
         CloudAccounts.Clear();
         foreach (var account in accounts) CloudAccounts.Add(account);
@@ -1064,20 +1115,41 @@ public sealed partial class SettingsViewModel : ObservableObject, IDisposable
     [RelayCommand]
     private async Task VerifyCloudAsync(CloudProviderKind provider)
     {
+        if (_closed) return;
         var index = CloudAccounts.ToList().FindIndex(account => account.Provider == provider);
-        if (index >= 0) CloudAccounts[index] = CloudAccounts[index] with { State = CloudAccountState.Checking, Status = "正在验证…" };
+        if (index < 0 || !CloudAccounts[index].HasCredentials) return;
+        var cloud = _services.Cloud;
+        var revision = cloud.CredentialRevision(provider);
+        CancellationToken owner;
+        try { owner = cloud.AccountSession(provider); }
+        catch (CloudShareDecisionException) { StatusMessage = "正在切换网盘账号，请稍后重试。"; return; }
+        if (revision != cloud.CredentialRevision(provider)) return;
+        var pending = _cloudChecks.Begin(provider, revision);
+        CloudAccounts[index] = pending;
+        CloudAccountInfo account;
         try
         {
-            var account = await _services.Cloud.VerifyAccountAsync(provider);
-            if (index >= 0 && index < CloudAccounts.Count && CloudAccounts[index].Provider == provider) CloudAccounts[index] = account;
-            StatusMessage = $"{account.Name}：{account.Status}";
+            account = await cloud.VerifyAccountAsync(provider, owner);
         }
-        catch (Exception ex)
+        catch (Exception)
         {
-            if (index >= 0 && index < CloudAccounts.Count) CloudAccounts[index] = CloudAccounts[index] with
-            { State = CloudAccountState.Error, Status = "验证失败，请稍后重试" };
-            StatusMessage = "网盘账号验证失败：" + ex.Message;
+            account = new CloudAccountInfo(provider, CloudAccountState.Error, "验证失败，请稍后重试");
         }
+        if (_closed) return;
+        if (owner.IsCancellationRequested || cloud.CredentialRevision(provider) != revision)
+        {
+            // A cancelled or failed replacement need not emit AccountChanged. Clear
+            // this attempt even then, without replacing a newer attempt's result.
+            if (index < CloudAccounts.Count && ReferenceEquals(CloudAccounts[index], pending))
+                await RefreshCloudAccountsAsync();
+            return;
+        }
+        if (index >= CloudAccounts.Count ||
+            !ReferenceEquals(CloudAccounts[index], pending) ||
+            !_cloudChecks.Complete(pending, account, cloud.CredentialRevision(provider))) return;
+        CloudAccounts[index] = account;
+        _cloudNotice = account;
+        StatusMessage = $"{account.Name}：{account.Status}";
     }
 
     [RelayCommand]
@@ -1091,8 +1163,7 @@ public sealed partial class SettingsViewModel : ObservableObject, IDisposable
     private void ResetCloudAcceleration()
     {
         CloudAcceleration = true;
-        CloudThreads = 3;
-        CloudChunkMb = 2;
+        ApplyReadAhead(1);
         StatusMessage = "已恢复安全加速默认值";
     }
 
@@ -1251,13 +1322,6 @@ public sealed partial class SettingsViewModel : ObservableObject, IDisposable
             StatusMessage = "网盘凭据已加密保存，输入框已清空";
         }
         catch (Exception ex) { StatusMessage = "网盘凭据保存失败：" + ex.Message; }
-    }
-
-    [RelayCommand(AllowConcurrentExecutions = true)]
-    private async Task StartCloudLoginAsync(string? provider)
-    {
-        var kind = CloudDriveService.ParseProvider(provider ?? string.Empty);
-        await CloudLogin.StartAsync(kind);
     }
 
     [RelayCommand]
@@ -1665,8 +1729,16 @@ public sealed partial class SettingsViewModel : ObservableObject, IDisposable
     partial void OnAutoSwitchLineChanged(bool value) => Save("playback.autoSwitchLine", value);
     partial void OnSearchConcurrencyChanged(int value) => Save("search.concurrency", Math.Clamp(value, 1, 36));
     partial void OnCloudAccelerationChanged(bool value) => Save("playback.cloudAcceleration", value);
-    partial void OnCloudThreadsChanged(int value) => Save("playback.cloudThreads", Math.Clamp(value, 1, 6));
-    partial void OnCloudChunkMbChanged(int value) => Save("playback.cloudChunkMb", Math.Clamp(value, 1, 8));
+    partial void OnCloudThreadsChanged(int value)
+    {
+        Save("playback.cloudThreads", Math.Clamp(value, 1, CloudReadAhead.MaxConnections));
+        if (!_changingReadAhead) OnPropertyChanged(nameof(ReadAheadIndex));
+    }
+    partial void OnCloudChunkMbChanged(int value)
+    {
+        Save("playback.cloudChunkMb", Math.Clamp(value, 1, CloudReadAhead.MaxChunkMiB));
+        if (!_changingReadAhead) OnPropertyChanged(nameof(ReadAheadIndex));
+    }
 
     partial void OnAnimationsEnabledChanged(bool value)
     {

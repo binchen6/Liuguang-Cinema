@@ -2,6 +2,7 @@ using TV.Controls;
 using TV.Models;
 using TV.Services;
 using TV.Services.Vod.Native;
+using TV.Services.Link;
 using Microsoft.UI.Xaml.Automation;
 using Microsoft.UI.Xaml.Media.Imaging;
 using Microsoft.UI.Dispatching;
@@ -26,6 +27,11 @@ public sealed partial class DetailPage : Page
         MotionService.AttachTactile(DownloadAction, 1.02f, 0.965f, -1f);
         MotionService.AttachTactile(SearchAction, 1.02f, 0.965f, -1f);
         MotionService.AttachTactile(FindSourcesButton, 1.02f, 0.96f, -1f);
+    }
+
+    private async void OnReloadLinkedNotice(object sender, RoutedEventArgs e)
+    {
+        if (_observed is { LinkedNotice: { } notice } vm) await vm.ReloadLinkedNoticeAsync(notice);
     }
 
     private void OnLoaded(object sender, RoutedEventArgs e)
@@ -224,7 +230,8 @@ public sealed partial class DetailPage : Page
         if (e.PropertyName is nameof(VodViewModel.SelectedLine) or nameof(VodViewModel.SelectedCard)
             or nameof(VodViewModel.Detail) or nameof(VodViewModel.CurrentEpisode) or nameof(VodViewModel.IsDetailLoading)
             or nameof(VodViewModel.PrimaryPlayText) or nameof(VodViewModel.IsFindingSources) or nameof(VodViewModel.DetailSources)
-            or nameof(VodViewModel.IsDownloading) or nameof(VodViewModel.EpisodeFilter))
+            or nameof(VodViewModel.IsDownloading) or nameof(VodViewModel.EpisodeFilter) or nameof(VodViewModel.HasLinkedNotice)
+            or nameof(VodViewModel.DetailVerification))
             UpdatePlayback();
     }
 
@@ -265,9 +272,10 @@ public sealed partial class DetailPage : Page
         var count = vm.SelectedLine?.Episodes.Count ?? 0;
         var many = count > 1;
         var play = count > 0;
-        var original = !play && !vm.IsDetailLoading && !vm.IsLocalDetail
+        var notice = vm.HasLinkedNotice || vm.DetailVerification != null;
+        var original = !notice && !play && !vm.IsDetailLoading && !vm.IsLocalDetail
             ? NativeVodProviderRouter.CatalogPage(vm.SelectedCard?.SourceSite, vm.Detail) : null;
-        var search = !play && !vm.IsDetailLoading && !vm.IsLocalDetail && original is null;
+        var search = !notice && !play && !vm.IsDetailLoading && !vm.IsLocalDetail && original is null;
         var local = vm.IsLocalDetail;
         var live = NativeVodProviderRouter.IsLiveRoom(vm.SelectedCard?.SourceSite);
         var showSources = !many && !local;
@@ -289,8 +297,11 @@ public sealed partial class DetailPage : Page
         FindSourcesButton.IsEnabled = !vm.IsFindingSources && !vm.IsDetailLoading;
         DownloadAction.Visibility = vm.IsDownloading || play && !local && !live && !DjMusicProvider.Supports(vm.SelectedCard?.SourceSite) && !NetEaseMusicProvider.Supports(vm.SelectedCard?.SourceSite) ? Visibility.Visible : Visibility.Collapsed;
         SearchAction.Visibility = search || local ? Visibility.Collapsed : Visibility.Visible;
-        PlayAction.IsEnabled = play || search || original != null;
-        PlayText.Text = original is not null ? "打开原站" : search ? "全站找片" :
+        PlayAction.IsEnabled = notice || play || search || original != null;
+        if (play && vm.SelectedCard?.SourceSite?.IsPersonalBilibili == true && vm.CurrentEpisode == null)
+            PlayAction.IsEnabled = false;
+        PlayText.Text = vm.DetailVerification is { } verification ? verification.ActionText :
+            notice ? "查看站点要求" : original is not null ? "打开原站" : search ? "全站找片" :
             vm.IsDetailLoading && !play ? "加载中" : vm.PrimaryPlayText;
         if (!Equals(ToolTipService.GetToolTip(PlayAction), original?.IdnHost))
             ToolTipService.SetToolTip(PlayAction, original?.IdnHost);
@@ -301,8 +312,8 @@ public sealed partial class DetailPage : Page
             AutomationProperties.SetName(OverviewAction, heading);
         }
         AutomationProperties.SetName(PlayAction, PlayText.Text);
-        PlayGlyph.IsFilled = !search && original is null;
-        PlayGlyph.PathData = ThemeResources.TryGet<string>(original is not null ? "IconOpenSite" :
+        PlayGlyph.IsFilled = !notice && !search && original is null;
+        PlayGlyph.PathData = ThemeResources.TryGet<string>(notice ? "IconInfo" : original is not null ? "IconOpenSite" :
             search ? "IconSearch" : "IconPlaySolid") ?? "";
         ResizeChapters();
     }
@@ -358,7 +369,8 @@ public sealed partial class DetailPage : Page
             VisualTreeHelpers.FindDescendant<ScrollViewer>(RelatedList)?.ChangeView(0, null, null, true);
         }
         var cards = Array.Empty<VodCardViewModel>();
-        if (_subject is { } card && card.Item.SiteKey is not ("" or "local"))
+        if (_subject is { } card && !card.Item.LinkedTemporary && card.Item.SiteKey is not ("" or "local") &&
+            (card.SourceSite is { } owner ? CurrentOrigin(owner,card) : !card.Item.FromLinkedDevice))
         {
             var shell = App.Window.ViewModel;
             IEnumerable<VodCardViewModel> pool = vm.Items;
@@ -367,15 +379,17 @@ public sealed partial class DetailPage : Page
                 pool = pool.Concat(bili.Videos);
             var focus = vm.Detail is { } loaded && loaded.SiteKey == card.Item.SiteKey && loaded.Id == card.Item.Id ? loaded : card.Item;
             cards = pool.Concat(_home)
-                .Where(c => ReferenceEquals(c.SourceSite, card.SourceSite) && c.Item.SiteKey == card.Item.SiteKey &&
+                .Where(c => !c.Item.LinkedTemporary && ReferenceEquals(c.SourceSite, card.SourceSite) &&
+                    c.Item.FromLinkedDevice == card.Item.FromLinkedDevice &&
+                    ReferenceEquals(c.Item.LinkedCatalogSession,card.Item.LinkedCatalogSession) &&
+                    c.Item.SiteKey == card.Item.SiteKey &&
                     !string.IsNullOrWhiteSpace(c.Item.Id) && c.Item.Id != card.Item.Id && !string.IsNullOrWhiteSpace(c.Item.Name) &&
                     !string.Equals(c.Item.Name.Trim(), card.Item.Name.Trim(), StringComparison.OrdinalIgnoreCase))
                 .DistinctBy(c => c.Item.Id).DistinctBy(c => c.Item.Name.Trim(), StringComparer.OrdinalIgnoreCase)
                 .OrderByDescending(c => Affinity(focus, c.Item)).Take(48).ToArray();
             if (!_attempted && !vm.IsDetailLoading && vm.Detail != null && cards.Length < 8 &&
                 card.SourceSite is { PickerAvailable: true, Tool: SourceTool.None } site &&
-                !MusicChartCatalogProvider.Supports(site) && !NativeVodProviderRouter.IsLiveRoom(site) &&
-                ReferenceEquals(App.Services.Config.FindSite(site.Key), site))
+                !MusicChartCatalogProvider.Supports(site) && !NativeVodProviderRouter.IsLiveRoom(site))
             {
                 _attempted = true;
                 _ = SupplementAsync(site, card);
@@ -397,22 +411,32 @@ public sealed partial class DetailPage : Page
              + (Same(a.Area, b.Area) ? 2 : 0) + (Same(a.Year, b.Year) ? 1 : 0);
     }
 
+    private static bool CurrentOrigin(SourceSite site, VodCardViewModel card) =>
+        ReferenceEquals(LinkSync.SiteFor(App.Services,card.Item),site) && App.Services.Vod.CurrentItem(site,card.Item);
+
     private async Task SupplementAsync(SourceSite site, VodCardViewModel subject)
     {
+        var session = App.Services.Vod.PhoneSession(site);
+        var revision = App.Services.Vod.CatalogRevision(site);
         using var request = new CancellationTokenSource(TimeSpan.FromSeconds(6));
         _suggestions = request;
+        bool Current() => IsLoaded && !request.IsCancellationRequested && ReferenceEquals(_subject,subject) &&
+            revision == App.Services.Vod.CatalogRevision(site) && ReferenceEquals(session,App.Services.Vod.PhoneSession(site)) &&
+            CurrentOrigin(site,subject);
         try
         {
             await Task.Delay(200, request.Token);
+            if (!Current()) return;
             var home = await App.Services.Vod.GetHomeAsync(site, request.Token);
-            if (!IsLoaded || request.IsCancellationRequested || !ReferenceEquals(_subject, subject) ||
-                !ReferenceEquals(App.Services.Config.FindSite(site.Key), site)) return;
-            _home = home.List.Where(item => string.IsNullOrEmpty(item.SiteKey) || item.SiteKey == site.Key).Take(80).Select(item =>
+            if (!Current()) return;
+            _home = home.List.Where(item => !item.LinkedTemporary && (string.IsNullOrEmpty(item.SiteKey) || item.SiteKey == site.Key) &&
+                item.FromLinkedDevice == (session != null) && ReferenceEquals(item.LinkedCatalogSession,session)).Take(80).Select(item =>
             {
                 var copy = item.Copy();
                 copy.SiteKey = site.Key;
                 copy.SiteName = site.Name;
-                return new VodCardViewModel(copy, App.Services);
+                LinkSync.BindLibraryItem(App.Services,site,copy);
+                return new VodCardViewModel(copy, App.Services) { SourceRevision = revision };
             }).ToArray();
             UpdateRelated();
         }
@@ -500,6 +524,24 @@ public sealed partial class DetailPage : Page
     {
         MotionService.PulseElement(PlayAction, 0.94f);
         if (_observed is not { } vm) return;
+        if (vm.DetailVerification is { } challenge && XamlRoot is { } root)
+        {
+            bool Current() => ReferenceEquals(vm, _observed) && vm.CanVerifyDetail(challenge);
+            try
+            {
+                var dialog = new SiteVerificationDialog(App.Services, challenge, root);
+                if (await dialog.ShowAsync(this, Current) && IsLoaded && Current())
+                    await vm.RetryVerifiedDetailAsync(challenge);
+            }
+            catch (Exception) { if (IsLoaded && Current()) vm.DetailStatus = "暂时无法打开验证页，请重试。"; }
+            return;
+        }
+        if (vm.LinkedNotice is { } notice)
+        {
+            await LinkedSiteDialog.ShowAsync(XamlRoot,notice);
+            return;
+        }
+        if (vm.SelectedCard?.SourceSite?.IsPersonalBilibili == true && vm.CurrentEpisode == null) return;
         if ((vm.CurrentEpisode ?? vm.FirstOrderedEpisode) is { } episode)
             vm.PlayEpisodeCommand.Execute(episode);
         else if (!vm.IsDetailLoading && !vm.IsLocalDetail)
@@ -551,7 +593,8 @@ public sealed partial class DetailPage : Page
             if (TangDouVodProvider.Supports(site))
                 return ("课程信息", "标签", "发布者", "演示");
             if (AcFunVodProvider.Supports(site) || (BilibiliVodProvider.Supports(site) ||
-                    site.Key == BilibiliVodProvider.LibraryKey) && item?.Id.StartsWith("ss", StringComparison.Ordinal) != true)
+                    site.Key == BilibiliVodProvider.LibraryKey) && item?.Id.StartsWith("ss", StringComparison.Ordinal) != true &&
+                item?.Id.StartsWith("ep", StringComparison.Ordinal) != true)
                 return ("视频信息", "简介", "UP 主", "UP 主");
             if (FirstAidVodProvider.Supports(site))
                 return ("内容信息", "简介", "发布者", "讲解");

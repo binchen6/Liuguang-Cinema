@@ -37,6 +37,9 @@ public sealed partial class DatabaseService : IDisposable
                     subtitle TEXT NOT NULL, position INTEGER NOT NULL, duration INTEGER NOT NULL,
                     updated INTEGER NOT NULL, request TEXT NOT NULL);
                 CREATE INDEX IF NOT EXISTS idx_history_updated ON history(updated DESC);
+                CREATE TABLE IF NOT EXISTS history_observation (
+                    history_id TEXT PRIMARY KEY REFERENCES history(id) ON DELETE CASCADE,
+                    updated INTEGER NOT NULL, observed_ticks INTEGER NOT NULL);
                 CREATE TABLE IF NOT EXISTS episode_history (
                     history_id TEXT NOT NULL REFERENCES history(id) ON DELETE CASCADE,
                     episode_key TEXT NOT NULL, name TEXT NOT NULL, line_index INTEGER NOT NULL, episode_index INTEGER NOT NULL,
@@ -65,6 +68,7 @@ public sealed partial class DatabaseService : IDisposable
             await using var reader = await read.ExecuteReaderAsync(cancellationToken).ConfigureAwait(false);
             while (await reader.ReadAsync(cancellationToken).ConfigureAwait(false)) _settings[reader.GetString(0)] = reader.GetString(1);
             await reader.DisposeAsync().ConfigureAwait(false);
+            await EnsureLinkedHistoryAsync(connection,cancellationToken).ConfigureAwait(false);
             await ReadChoicesAsync(connection,cancellationToken).ConfigureAwait(false);
             _initialized = true;
         }
@@ -343,16 +347,45 @@ public sealed partial class DatabaseService : IDisposable
         RequestJson = reader.GetString(8)
     };
 
-    public async Task SaveHistoryAsync(PlaybackRequest request, long positionMs, long durationMs, CancellationToken cancellationToken = default)
+    public Task SaveHistoryAsync(PlaybackRequest request, long positionMs, long durationMs, CancellationToken cancellationToken = default) =>
+        SaveHistorySnapshotAsync(request, positionMs, durationMs, null, cancellationToken);
+
+    internal async Task SaveHistorySnapshotAsync(PlaybackRequest request, long positionMs, long durationMs,
+        DateTimeOffset? capturedAt, CancellationToken cancellationToken)
     {
+        if (request.Item?.LinkedTemporary == true) return;
         await InitializeAsync(cancellationToken).ConfigureAwait(false);
         await _writeLock.WaitAsync(cancellationToken).ConfigureAwait(false);
         try
         {
             await using var connection = await OpenAsync(cancellationToken).ConfigureAwait(false);
             await using var transaction = connection.BeginTransaction();
-            var id = GetRequestId(request);
-            var updated = DateTimeOffset.UtcNow;
+            var id = request.Kind == PlaybackKind.Vod
+                ? await ResolveRecordIdAsync(connection,transaction,VodOwner.Of(request),true,true,cancellationToken).ConfigureAwait(false)
+                    ?? throw new InvalidDataException("无法确认播放记录的来源，已保留原记录。")
+                : GetRequestId(request);
+            var sample = capturedAt ?? DateTimeOffset.UtcNow;
+            var updated = sample;
+            if (request.Kind == PlaybackKind.Vod)
+            {
+                // A delayed save must not be dated at flush time. Only the
+                // exact history ID and version can establish a local ordering.
+                await using var check = connection.CreateCommand();
+                check.Transaction = transaction;
+                check.CommandText = """
+                    SELECT h.updated,o.observed_ticks FROM history h
+                    LEFT JOIN history_observation o ON o.history_id=h.id AND o.updated=h.updated
+                    WHERE h.id=$id
+                    """;
+                check.Parameters.AddWithValue("$id", id);
+                await using var previous = await check.ExecuteReaderAsync(cancellationToken).ConfigureAwait(false);
+                if (await previous.ReadAsync(cancellationToken).ConfigureAwait(false))
+                {
+                    var next = NextHistoryRevision(sample,previous.GetInt64(0),previous.IsDBNull(1) ? null : previous.GetInt64(1));
+                    if (next == null) return;
+                    if (next.Value > sample.ToUnixTimeMilliseconds()) updated = DateTimeOffset.FromUnixTimeMilliseconds(next.Value);
+                }
+            }
             var episode = WatchedEpisode.Capture(request, positionMs, durationMs, updated);
             if (episode is not null && await ReadLegacyEpisodeAsync(connection, id, transaction, cancellationToken).ConfigureAwait(false) is { } legacy)
                 await WriteEpisodeAsync(connection, transaction, id, legacy, recording: false, cancellationToken).ConfigureAwait(false);
@@ -375,6 +408,8 @@ public sealed partial class DatabaseService : IDisposable
             command.Parameters.AddWithValue("$updated", updated.ToUnixTimeMilliseconds());
             command.Parameters.AddWithValue("$request", System.Text.Json.JsonSerializer.Serialize(request, JsonUtil.Options));
             await command.ExecuteNonQueryAsync(cancellationToken).ConfigureAwait(false);
+            if (updated > sample)
+                await ObserveHistoryAsync(connection,transaction,id,updated.ToUnixTimeMilliseconds(),sample,cancellationToken).ConfigureAwait(false);
             if (episode is not null)
             {
                 await WriteEpisodeAsync(connection, transaction, id, episode, recording: true, cancellationToken).ConfigureAwait(false);
@@ -382,10 +417,20 @@ public sealed partial class DatabaseService : IDisposable
             }
             await using var trim = connection.CreateCommand();
             trim.Transaction = transaction;
-            trim.CommandText = "DELETE FROM history WHERE id NOT IN (SELECT id FROM history ORDER BY updated DESC,rowid DESC LIMIT 200)";
+            // A local playback takes ownership of that entry. The UI's 200-item
+            // window must not erase the phone's 300-item history on the next save.
+            trim.CommandText = """
+                DELETE FROM linked_history WHERE history_id=$id;
+                DELETE FROM history WHERE id IN (
+                    SELECT h.id FROM history h LEFT JOIN linked_history l ON l.history_id=h.id AND l.updated=h.updated
+                    WHERE l.history_id IS NULL ORDER BY h.updated DESC,h.rowid DESC LIMIT -1 OFFSET 200
+                );
+                """;
+            trim.Parameters.AddWithValue("$id", id);
             await trim.ExecuteNonQueryAsync(cancellationToken).ConfigureAwait(false);
             await transaction.CommitAsync(cancellationToken).ConfigureAwait(false);
-            LinkChanged?.Invoke();
+            if (request.Kind == PlaybackKind.Vod && request.SiteKey != "local" && !request.IsIncomingCast &&
+                LinkSyncPolicy.PortableId(request.VodId)) ProgressChanged?.Invoke();
         }
         finally { _writeLock.Release(); }
     }
@@ -565,14 +610,30 @@ public sealed partial class DatabaseService : IDisposable
         return Convert.ToInt64(value, System.Globalization.CultureInfo.InvariantCulture) == 1;
     }
 
-    public async Task SetFavoriteAsync(string id, string title, string picture, string kind, string subtitle, string dataJson, bool favorite, CancellationToken cancellationToken = default)
+    public Task SetFavoriteAsync(string id, string title, string picture, string kind, string subtitle, string dataJson, bool favorite, CancellationToken cancellationToken = default)
+    {
+        var item = kind == "Vod" && dataJson.Length > 0 ? VodOwner.Read(dataJson,false) : null;
+        if (item is { } owner && id != owner.Basic && id != owner.Scoped) item = null;
+        if (!favorite && item is { Digest: not null } saved) item = saved with { Ambiguous = true };
+        return SetFavoriteCoreAsync(id,title,picture,kind,subtitle,dataJson,favorite,item,cancellationToken);
+    }
+
+    private async Task SetFavoriteCoreAsync(string id,string title,string picture,string kind,string subtitle,string dataJson,
+        bool favorite,VodOwner? owner,CancellationToken cancellationToken)
     {
         await InitializeAsync(cancellationToken).ConfigureAwait(false);
         await _writeLock.WaitAsync(cancellationToken).ConfigureAwait(false);
         try
         {
             await using var connection = await OpenAsync(cancellationToken).ConfigureAwait(false);
+            await using var transaction = connection.BeginTransaction();
+            if (owner is { } record)
+                id = await ResolveRecordIdAsync(connection,transaction,record,false,favorite,cancellationToken).ConfigureAwait(false)
+                    ?? throw new InvalidDataException("收藏属于其他仓库，已保留原记录。");
+            else if (favorite || dataJson.Length != 0)
+                id = await RestoreRecordIdAsync(connection,transaction,id,dataJson,false,cancellationToken).ConfigureAwait(false);
             await using var command = connection.CreateCommand();
+            command.Transaction = transaction;
             command.CommandText = favorite
                 ? "INSERT INTO favorites VALUES($id,$title,$picture,$kind,$subtitle,$added,$data) ON CONFLICT(id) DO UPDATE SET title=excluded.title,picture=excluded.picture,kind=excluded.kind,subtitle=excluded.subtitle,data=excluded.data"
                 : "DELETE FROM favorites WHERE id=$id";
@@ -584,6 +645,7 @@ public sealed partial class DatabaseService : IDisposable
             command.Parameters.AddWithValue("$added", DateTimeOffset.UtcNow.ToUnixTimeMilliseconds());
             command.Parameters.AddWithValue("$data", dataJson);
             await command.ExecuteNonQueryAsync(cancellationToken).ConfigureAwait(false);
+            await transaction.CommitAsync(cancellationToken).ConfigureAwait(false);
             LinkChanged?.Invoke();
         }
         finally { _writeLock.Release(); }
@@ -710,6 +772,9 @@ public sealed partial class DatabaseService : IDisposable
         public DateTimeOffset ExportedAt { get; set; } = DateTimeOffset.UtcNow;
         public Dictionary<string, string> Settings { get; set; } = new(StringComparer.OrdinalIgnoreCase);
         public List<HistoryEntry> History { get; set; } = [];
+        // Optional for schema 1. A newer phone position on a local row still
+        // consumes the desktop history budget after export and restore.
+        public HashSet<string>? LinkedHistoryIds { get; set; }
         public Dictionary<string, List<WatchedEpisode>> EpisodeHistory { get; set; } = new(StringComparer.Ordinal);
         public List<FavoriteEntry> Favorites { get; set; } = [];
     }
@@ -722,20 +787,33 @@ public sealed partial class DatabaseService : IDisposable
     {
         if (string.IsNullOrWhiteSpace(destinationPath)) throw new ArgumentException("备份路径不能为空。", nameof(destinationPath));
         await InitializeAsync(cancellationToken).ConfigureAwait(false);
-        var doc = new UserDataBackupDocument
+        var doc = new UserDataBackupDocument { ExportedAt = DateTimeOffset.UtcNow, LinkedHistoryIds = [] };
+        await _writeLock.WaitAsync(cancellationToken).ConfigureAwait(false);
+        try
         {
-            ExportedAt = DateTimeOffset.UtcNow,
-            History = await GetHistoryAsync(cancellationToken).ConfigureAwait(false),
-            Favorites = await GetFavoritesAsync(cancellationToken).ConfigureAwait(false)
-        };
-        await using (var connection = await OpenAsync(cancellationToken).ConfigureAwait(false))
-        {
+            if (await CountRowsAsync("history",cancellationToken).ConfigureAwait(false) > LinkQueryLimit ||
+                await CountRowsAsync("favorites",cancellationToken).ConfigureAwait(false) > LinkQueryLimit)
+                throw new InvalidDataException("播放记录或收藏超过可恢复的条数上限，未写入文件。");
+            doc.History = await GetHistoryAsync(LinkQueryLimit,cancellationToken).ConfigureAwait(false);
+            doc.Favorites = await GetFavoritesAsync(LinkQueryLimit,cancellationToken).ConfigureAwait(false);
+            await using var connection = await OpenAsync(cancellationToken).ConfigureAwait(false);
+            await using var markers = connection.CreateCommand();
+            markers.CommandText = "SELECT h.id FROM history h JOIN linked_history l ON l.history_id=h.id AND l.updated=h.updated";
+            await using (var reader = await markers.ExecuteReaderAsync(cancellationToken).ConfigureAwait(false))
+                while (await reader.ReadAsync(cancellationToken).ConfigureAwait(false))
+                    doc.LinkedHistoryIds.Add(StripUrlCredentials(reader.GetString(0)));
             foreach (var series in doc.History.Where(entry => entry.Kind == "Vod"))
             {
                 var episodes = await ReadEpisodeHistoryAsync(connection, series.Id, cancellationToken).ConfigureAwait(false);
                 if (episodes.Count > 0) doc.EpisodeHistory[series.Id] = episodes;
             }
+            foreach (var (key, value) in _settings)
+            {
+                if (value is null || IsSensitiveCredentialKey(key) || key.StartsWith("link.",StringComparison.OrdinalIgnoreCase)) continue;
+                doc.Settings[key] = value;
+            }
         }
+        finally { _writeLock.Release(); }
         foreach (var entry in doc.History)
         {
             var originalId = entry.Id;
@@ -751,14 +829,11 @@ public sealed partial class DatabaseService : IDisposable
             entry.Picture = StripUrlCredentials(entry.Picture);
             entry.DataJson = BackupMediaJson(entry.DataJson);
         }
-        foreach (var (key, value) in _settings)
-        {
-            if (value is null || IsSensitiveCredentialKey(key) || key.StartsWith("link.",StringComparison.OrdinalIgnoreCase)) continue;
-            doc.Settings[key] = value;
-        }
         var dir = Path.GetDirectoryName(destinationPath);
         if (!string.IsNullOrWhiteSpace(dir)) Directory.CreateDirectory(dir);
         var json = System.Text.Json.JsonSerializer.Serialize(doc, BackupJsonOptions);
+        if (System.Text.Encoding.UTF8.GetByteCount(json) + System.Text.Encoding.UTF8.GetPreamble().Length > 16 * 1024 * 1024)
+            throw new InvalidDataException("备份超过可恢复的 16 MB 安全上限，未写入文件。");
         await File.WriteAllTextAsync(destinationPath, json, System.Text.Encoding.UTF8, cancellationToken).ConfigureAwait(false);
         return new UserDataBackupSummary(doc.Settings.Count, doc.History.Count, doc.Favorites.Count);
     }
@@ -778,7 +853,8 @@ public sealed partial class DatabaseService : IDisposable
             ?? throw new InvalidDataException("备份文件格式无效。");
         if (doc.SchemaVersion != 1)
             throw new InvalidDataException($"不支持的备份版本（Schema v{doc.SchemaVersion}）。");
-        if (doc.Settings.Count > 4096 || doc.History.Count > 10_000 || doc.Favorites.Count > 10_000)
+        if (doc.Settings.Count > 4096 || doc.History.Count > LinkQueryLimit || doc.Favorites.Count > LinkQueryLimit ||
+            doc.LinkedHistoryIds?.Count > LinkQueryLimit)
             throw new InvalidDataException("备份条目数量超过安全上限。");
 
         var settingsCount = 0;
@@ -824,12 +900,13 @@ public sealed partial class DatabaseService : IDisposable
                 var pDur = cmd.Parameters.Add("$duration", SqliteType.Integer);
                 var pUpd = cmd.Parameters.Add("$updated", SqliteType.Integer);
                 var pReq = cmd.Parameters.Add("$request", SqliteType.Text);
-                foreach (var entry in doc.History.Take(200))
+                foreach (var entry in doc.History)
                 {
                     if (string.IsNullOrWhiteSpace(entry.Id) || string.IsNullOrWhiteSpace(entry.Title)) continue;
                     var originalId = entry.Id;
                     entry.Id = StripUrlCredentials(entry.Id);
                     entry.RequestJson = BackupMediaJson(entry.RequestJson);
+                    entry.Id = await RestoreRecordIdAsync(connection,transaction,entry.Id,entry.RequestJson,true,cancellationToken).ConfigureAwait(false);
                     if (await ReadLegacyEpisodeAsync(connection, entry.Id, transaction, cancellationToken).ConfigureAwait(false) is { } legacy)
                         await WriteEpisodeAsync(connection, transaction, entry.Id, legacy, recording: false, cancellationToken).ConfigureAwait(false);
                     pId.Value = entry.Id;
@@ -840,8 +917,11 @@ public sealed partial class DatabaseService : IDisposable
                     pPos.Value = Math.Max(0, entry.PositionMs);
                     pDur.Value = Math.Max(0, entry.DurationMs);
                     pUpd.Value = entry.UpdatedAt.ToUnixTimeMilliseconds();
-                    pReq.Value = BackupMediaJson(entry.RequestJson);
-                    await cmd.ExecuteNonQueryAsync(cancellationToken).ConfigureAwait(false);
+                    pReq.Value = entry.RequestJson;
+                    var written = await cmd.ExecuteNonQueryAsync(cancellationToken).ConfigureAwait(false);
+                    if (written != 0 && (doc.LinkedHistoryIds == null || doc.LinkedHistoryIds.Contains(originalId)) &&
+                        IsImportedHistory(entry.RequestJson))
+                        await MarkLinkedHistoryAsync(connection,transaction,entry.Id,entry.UpdatedAt.ToUnixTimeMilliseconds(),cancellationToken).ConfigureAwait(false);
                     historyCount++;
                     if (CaptureLegacyEpisode(entry) is { } imported)
                         await WriteEpisodeAsync(connection, transaction, entry.Id, imported, recording: false, cancellationToken).ConfigureAwait(false);
@@ -872,17 +952,19 @@ public sealed partial class DatabaseService : IDisposable
                 var pSub = cmd.Parameters.Add("$subtitle", SqliteType.Text);
                 var pAdd = cmd.Parameters.Add("$added", SqliteType.Integer);
                 var pData = cmd.Parameters.Add("$data", SqliteType.Text);
-                foreach (var entry in doc.Favorites.Take(200))
+                foreach (var entry in doc.Favorites)
                 {
                     if (string.IsNullOrWhiteSpace(entry.Id) || string.IsNullOrWhiteSpace(entry.Title)) continue;
                     entry.Id = StripUrlCredentials(entry.Id);
+                    entry.DataJson = BackupMediaJson(entry.DataJson);
+                    entry.Id = await RestoreRecordIdAsync(connection,transaction,entry.Id,entry.DataJson,false,cancellationToken).ConfigureAwait(false);
                     pId.Value = entry.Id;
                     pTitle.Value = entry.Title;
                     pPic.Value = StripUrlCredentials(entry.Picture);
                     pKind.Value = string.IsNullOrWhiteSpace(entry.Kind) ? "Vod" : entry.Kind;
                     pSub.Value = entry.Subtitle ?? string.Empty;
                     pAdd.Value = entry.AddedAt.ToUnixTimeMilliseconds();
-                    pData.Value = BackupMediaJson(entry.DataJson);
+                    pData.Value = entry.DataJson;
                     await cmd.ExecuteNonQueryAsync(cancellationToken).ConfigureAwait(false);
                     favoritesCount++;
                 }

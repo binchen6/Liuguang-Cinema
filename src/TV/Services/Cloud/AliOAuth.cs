@@ -1,3 +1,4 @@
+using System.Text.Json;
 using TV.Models;
 
 namespace TV.Services.Cloud;
@@ -11,7 +12,20 @@ public sealed record AliOAuthToken(
     string ResourceDriveId = "",
     string BackupDriveId = "",
     string UserId = "",
-    string DeviceId = "");
+    string DeviceId = "")
+{
+    public override string ToString() => nameof(AliOAuthToken);
+
+    internal DateTimeOffset IssuedAt { get; init; } = DateTimeOffset.UtcNow;
+    internal DateTimeOffset UsableUntil => IssuedAt.AddSeconds(AliCloudProvider.CacheSeconds(ExpiresIn));
+    internal string PreviousOwner { get; init; } = "";
+
+    internal AliOAuthToken WithScope(JsonElement payload)
+    {
+        var (primary, resource, backup, owner) = AliCloudProvider.DriveInfo(this, payload);
+        return this with { DefaultDriveId = primary, ResourceDriveId = resource, BackupDriveId = backup, UserId = owner };
+    }
+}
 
 public static class AliOAuth
 {
@@ -36,28 +50,19 @@ public static class AliOAuth
         {
             try
             {
+                var issued = DateTimeOffset.UtcNow;
                 var result = await http.PostJsonAsync(url,
                     new { grant_type = "refresh_token", refresh_token = refreshToken }, TokenHeaders, cancellationToken).ConfigureAwait(false);
-                var access = String(result.Json, "access_token");
-                if (result.StatusCode != System.Net.HttpStatusCode.OK || access.Length == 0)
+                CloudAccountReply.Check(CloudProviderKind.Ali, result);
+                if (result.StatusCode != System.Net.HttpStatusCode.OK)
                 {
                     Diagnostics.Log($"阿里官方 Token 接口 {new Uri(url).Host}: HTTP {(int)result.StatusCode}");
                     continue;
                 }
-                var rotated = String(result.Json, "refresh_token");
-                var expires = String(result.Json, "expires_in");
-                _ = int.TryParse(expires, out var seconds);
-                return new AliOAuthToken(
-                    access,
-                    rotated.Length > 0 ? rotated : refreshToken,
-                    seconds,
-                    openApi,
-                    DefaultDriveId: String(result.Json, "default_drive_id"),
-                    ResourceDriveId: String(result.Json, "resource_drive_id"),
-                    BackupDriveId: String(result.Json, "backup_drive_id"),
-                    UserId: String(result.Json, "user_id"),
-                    DeviceId: String(result.Json, "device_id"));
+                return Read(result.Json, refreshToken, openApi) with { IssuedAt = issued };
             }
+            catch (CloudAuthenticationException) { throw; }
+            catch (CloudShareDecisionException) { throw; }
             catch (Exception ex) when (!cancellationToken.IsCancellationRequested)
             {
                 Diagnostics.Log($"阿里官方 Token 接口 {new Uri(url).Host}: {ex.GetType().Name}");
@@ -66,9 +71,27 @@ public static class AliOAuth
         return null;
     }
 
-    private static string String(System.Text.Json.JsonElement element, string name) => element.ValueKind == System.Text.Json.JsonValueKind.Object &&
-        element.TryGetProperty(name, out var value)
-        ? value.ValueKind == System.Text.Json.JsonValueKind.String ? value.GetString() ?? string.Empty
-            : value.ValueKind == System.Text.Json.JsonValueKind.Number ? value.GetRawText() : string.Empty
-        : string.Empty;
+    private static CloudAuthenticationException Refused() =>
+        new(CloudProviderKind.Ali, "阿里云盘未签发可核对的授权信息，请重新登录。");
+
+    internal static string Credential(string value) =>
+        value.Length is > 0 and <= 8192 && value.All(c => c is >= '!' and <= '~') ? value : throw Refused();
+
+    internal static AliOAuthToken Read(JsonElement payload, string refresh, bool openApi)
+    {
+        try
+        {
+            var layers = AliReply.Identity(payload);
+            var access = Credential(AliReply.Text(layers,"access_token","accessToken"));
+            var rotated = AliReply.Text(layers,"refresh_token","refreshToken");
+            var expires = AliReply.Value(layers,"expires_in","expiresIn");
+            var seconds = 1800;
+            if (expires.Length != 0 && (!int.TryParse(expires, out seconds) || seconds <= 0)) throw Refused();
+            var device = AliReply.Text(layers,"device_id","deviceId");
+            if (device.Length > 256 || device.Any(char.IsControl)) throw Refused();
+            var token = new AliOAuthToken(access, Credential(rotated.Length != 0 ? rotated : refresh), seconds, openApi, DeviceId: device);
+            return token.WithScope(payload);
+        }
+        catch (InvalidDataException) { throw Refused(); }
+    }
 }

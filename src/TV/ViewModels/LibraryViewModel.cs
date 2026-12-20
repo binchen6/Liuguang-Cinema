@@ -15,6 +15,8 @@ public sealed partial class LibraryViewModel : ObservableObject, IDisposable
     private readonly Microsoft.UI.Dispatching.DispatcherQueue _dispatcher;
     private readonly SemaphoreSlim _loadGate = new(1, 1);
     private int _disposed;
+    private bool _pageVisible;
+    private readonly LinkedLibraryRefresh _linkedRefresh = new();
     private int _mediaServerOffset;
     private CancellationTokenSource? _mediaServerCts;
     private CancellationTokenSource? _mediaServerSearchDebounce;
@@ -32,6 +34,8 @@ public sealed partial class LibraryViewModel : ObservableObject, IDisposable
         _openDetail = openDetail;
         _dispatcher = Microsoft.UI.Dispatching.DispatcherQueue.GetForCurrentThread();
         _services.LocalMedia.Changed += OnLocalMediaChanged;
+        _services.SiteLink.ProgressSynced += OnProgressSynced;
+        if (!_services.PlayerOnly) _services.BilibiliAccount.SessionChanged += OnBilibiliChanged;
         _services.MediaServers.ServersChanged += OnMediaServersChanged;
     }
 
@@ -39,6 +43,9 @@ public sealed partial class LibraryViewModel : ObservableObject, IDisposable
     {
         if (Interlocked.Exchange(ref _disposed, 1) != 0) return;
         _services.LocalMedia.Changed -= OnLocalMediaChanged;
+        _services.SiteLink.ProgressSynced -= OnProgressSynced;
+        if (!_services.PlayerOnly) _services.BilibiliAccount.SessionChanged -= OnBilibiliChanged;
+        ClearAccount();
         _services.MediaServers.ServersChanged -= OnMediaServersChanged;
         try { _mediaServerCts?.Cancel(); _mediaServerCts?.Dispose(); } catch (ObjectDisposedException) { }
         try { _mediaServerSearchDebounce?.Cancel(); _mediaServerSearchDebounce?.Dispose(); } catch (ObjectDisposedException) { }
@@ -112,8 +119,63 @@ public sealed partial class LibraryViewModel : ObservableObject, IDisposable
     public bool IsDownloadsTab => SelectedTab == 2;
     public bool IsLocalTab => SelectedTab == 3;
     public bool IsMediaServerTab => SelectedTab == 4;
+    internal void SetLibraryVisible(bool visible)
+    {
+        _pageVisible = visible;
+        if (visible && IsHistoryTab) _services.SiteLink.RequestProgress();
+        if (!visible) RestartAccount();
+    }
+
+    private void OnProgressSynced() => _dispatcher.TryEnqueue(() => _ = RefreshProgressAsync());
+
+    internal Task RefreshLinkedLibraryAsync() => RefreshProgressAsync(includeFavorites: true);
+
+    private Task RefreshProgressAsync(bool includeFavorites = false)
+    {
+        if (!_pageVisible || !includeFavorites && !IsHistoryTab || Volatile.Read(ref _disposed) != 0)
+            return Task.CompletedTask;
+        return _linkedRefresh.QueueAsync(_loadGate, includeFavorites, ReadLinkedLibraryAsync);
+    }
+
+    private async Task ReadLinkedLibraryAsync(bool includeFavorites)
+    {
+        try
+        {
+            if (!_pageVisible || Volatile.Read(ref _disposed) != 0) return;
+            if (includeFavorites)
+            {
+                var favorites = await _services.Database.GetFavoritesAsync();
+                if (!_pageVisible || Volatile.Read(ref _disposed) != 0) return;
+                _favorites = favorites;
+            }
+            if (IsHistoryTab)
+            {
+                var entries = await _services.Database.GetHistoryAsync();
+                if (!_pageVisible || Volatile.Read(ref _disposed) != 0) return;
+                // Reuse unaffected cards. No local media scan, focus reset or
+                // outbound request is needed to display incoming progress.
+                var old = _history.ToDictionary(item => item.Id, StringComparer.Ordinal);
+                _history = entries.Select(item => old.TryGetValue(item.Id,out var row) && row.UpdatedAt == item.UpdatedAt
+                    ? row : item).ToList();
+                if (!includeFavorites && IsHistoryTab)
+                {
+                    ApplyHistory(SearchQuery.Split((char[]?)null, StringSplitOptions.TrimEntries | StringSplitOptions.RemoveEmptyEntries));
+                    OnPropertyChanged(nameof(VisibleCount));
+                }
+            }
+            if (includeFavorites) ApplySearch();
+        }
+        catch (Exception ex) { Diagnostics.Log($"联动进度刷新失败: {ex.GetType().Name}"); }
+    }
+
     partial void OnSelectedTabChanged(int value)
     {
+        if (_pageVisible) RestartAccount();
+        if (value == 0 && _pageVisible)
+        {
+            _services.SiteLink.RequestProgress();
+            _ = RefreshProgressAsync();
+        }
         OnPropertyChanged(nameof(IsHistoryTab));
         OnPropertyChanged(nameof(IsFavoritesTab));
         OnPropertyChanged(nameof(IsDownloadsTab));
@@ -193,6 +255,7 @@ public sealed partial class LibraryViewModel : ObservableObject, IDisposable
             ApplySearch();
             _statusIsError = false;
             StatusMessage = string.Empty;
+            if (_pageVisible) RestartAccount();
         }
         catch (Exception ex) { _statusIsError = true; StatusMessage = ex.Message; }
         finally { _loadGate.Release(); }
@@ -217,12 +280,22 @@ public sealed partial class LibraryViewModel : ObservableObject, IDisposable
     [ObservableProperty] private int _localMediaFilter;
     partial void OnLocalMediaFilterChanged(int value) => ApplySearch();
 
+    private void ApplyHistory(string[] terms)
+    {
+        var rows = _accountHistory.Count == 0 ? _history :
+            BilibiliLibraryMerge.History(_history, _accountHistory, _services.BilibiliAccount.AccountRevision);
+        ReplaceItems(History, rows.Where(item => Matches(item.Title, item.Subtitle, terms)));
+        OnPropertyChanged(nameof(HasHistory));
+        EmptyHistory = EmptyLabel(History.Count, terms.Length, "暂无播放记录");
+    }
+
     private void ApplySearch()
     {
         var terms = SearchQuery.Split((char[]?)null, StringSplitOptions.TrimEntries | StringSplitOptions.RemoveEmptyEntries);
-        ReplaceItems(History, _history.Where(item => Matches(item.Title, item.Subtitle, terms)));
-        OnPropertyChanged(nameof(HasHistory));
-        ReplaceItems(Favorites, _favorites.Where(item => Matches(item.Title, item.Subtitle, terms)));
+        ApplyHistory(terms);
+        var favorites = _accountFavorites.Count == 0 ? _favorites :
+            BilibiliLibraryMerge.Favorites(_favorites, _accountFavorites, _services.BilibiliAccount.AccountRevision);
+        ReplaceItems(Favorites, favorites.Where(item => Matches(item.Title, item.Subtitle, terms)));
         ReplaceItems(Downloads, _downloads.Where(item => Matches(item.Title, item.Episode, terms)));
         ReplaceItems(LocalFiles, _localFiles.Where(item =>
             (LocalMediaFilter is not (1 or 2) || item.IsMusic == (LocalMediaFilter == 2)) && Matches(item.Title, item.Path, terms)));
@@ -230,7 +303,6 @@ public sealed partial class LibraryViewModel : ObservableObject, IDisposable
         {
             1 => "暂无本地视频", 2 => "暂无本地音乐", _ => "尚未导入本地媒体"
         });
-        EmptyHistory = EmptyLabel(History.Count, terms.Length, "暂无播放记录");
         EmptyFavorites = EmptyLabel(Favorites.Count, terms.Length, "暂无收藏");
         EmptyDownloads = EmptyLabel(Downloads.Count, terms.Length, "暂无下载");
         OnPropertyChanged(nameof(VisibleCount));
@@ -250,6 +322,7 @@ public sealed partial class LibraryViewModel : ObservableObject, IDisposable
     private void OpenHistory(HistoryEntry? entry)
     {
         if (entry is null) return;
+        if (entry.AccountRevision is { } revision) { OpenAccountItem(entry.AccountItem, revision); return; }
         try
         {
             if (entry.CreateResumeRequest() is { } request) _play(request);
@@ -284,7 +357,7 @@ public sealed partial class LibraryViewModel : ObservableObject, IDisposable
 
     internal async Task<bool> DeleteHistoryEntriesAsync(IEnumerable<HistoryEntry> entries)
     {
-        var ids = entries.Select(item => item.Id).ToHashSet(StringComparer.Ordinal);
+        var ids = entries.Where(item => item.AccountRevision == null).Select(item => item.Id).ToHashSet(StringComparer.Ordinal);
         if (ids.Count == 0) return false;
         await _loadGate.WaitAsync();
         try
@@ -302,12 +375,14 @@ public sealed partial class LibraryViewModel : ObservableObject, IDisposable
 
     internal void OpenHistoryDetail(HistoryEntry entry)
     {
+        if (entry.AccountRevision is { } revision) { OpenAccountItem(entry.AccountItem, revision); return; }
         try
         {
             if (entry.ReadRequest() is not { Kind: PlaybackKind.Vod } request) return;
-            if (request.SiteKey == "local" && entry.LocalMediaPath is { } path)
+            if (request.SiteKey == "local")
             {
-                OpenLocalDetail(path, entry.Title, entry.Picture);
+                if (LocalMediaService.CanRestoreLocal(entry.Id, request)) OpenLocalDetail(request.VodId, entry.Title, entry.Picture);
+                else ReportError("无法确认本地文件，请从本地媒体重新打开。");
                 return;
             }
             var item = request.Item?.Copy() ?? new VodItem
@@ -316,7 +391,14 @@ public sealed partial class LibraryViewModel : ObservableObject, IDisposable
                 PlayFrom = string.Join("$$$", request.Lines.Select(line => line.Name)),
                 PlayUrl = string.Join("$$$", request.Lines.Select(line => string.Join('#', line.Episodes.Select(episode => $"{episode.Name}${episode.Url}"))))
             };
-            if (!string.IsNullOrWhiteSpace(item.Id)) _openDetail(item);
+            if (string.IsNullOrEmpty(item.SiteKey)) item.SiteKey = request.SiteKey;
+            item.LinkedSiteDigest ??= request.LinkedSiteDigest;
+            if (item.SiteKey != request.SiteKey || request.LinkedSiteDigest is { } digest && item.LinkedSiteDigest != digest)
+            {
+                ReportError("播放记录的来源不一致，请从原仓库重新打开作品。");
+                return;
+            }
+            if (!string.IsNullOrWhiteSpace(item.Id)) OpenSavedDetail(item);
         }
         catch (Exception ex) { ReportError("无法打开观看记录详情。" + ex.Message); }
     }
@@ -328,13 +410,14 @@ public sealed partial class LibraryViewModel : ObservableObject, IDisposable
             ReportError("本地文件已移动、删除或格式不受支持。");
             return;
         }
-        _openDetail(new VodItem { Id = path, SiteKey = "local", SiteName = "本地媒体", Name = title, Picture = picture ?? "" });
+        _openDetail(new VodItem { Id = path, SelectedLocalPath = path, SiteKey = "local", SiteName = "本地媒体", Name = title, Picture = picture ?? "" });
     }
 
     [RelayCommand]
     private void OpenFavorite(FavoriteEntry? entry)
     {
         if (entry is null) return;
+        if (entry.AccountRevision is { } revision) { OpenAccountItem(entry.AccountItem, revision); return; }
         try
         {
             if (entry.Kind == "Live")
@@ -345,10 +428,29 @@ public sealed partial class LibraryViewModel : ObservableObject, IDisposable
             else
             {
                 var item = System.Text.Json.JsonSerializer.Deserialize<VodItem>(entry.DataJson, JsonUtil.Options);
-                if (item is not null) _openDetail(item);
+                if (item is { SiteKey: "local" })
+                {
+                    if (LocalMediaService.IsSavedLocalItem(item) && entry.Id == Services.Persistence.DatabaseService.GetVodId("local", item.Id))
+                        OpenLocalDetail(item.Id, item.Name, item.Picture);
+                    else ReportError("无法确认收藏的本地文件，请从本地媒体重新打开。");
+                }
+                else if (item is not null) OpenSavedDetail(item);
             }
         }
         catch (Exception ex) { _statusIsError = true; StatusMessage = "无法打开收藏：" + ex.Message; }
+    }
+
+    private void OpenSavedDetail(VodItem item)
+    {
+        if (!Services.Vod.Native.BilibiliVodProvider.ValidLibraryItem(item) ||
+            !Services.Link.LinkSync.CanOpenSaved(_services,item.SiteKey,item.LinkedSiteDigest ?? item.LibrarySiteDigest))
+        {
+            ReportError("无法唯一确认原仓库，请检查片源配置或从原站重新打开作品。");
+            return;
+        }
+        if (item.SiteKey == Services.Vod.Native.BilibiliVodProvider.LibraryKey)
+            item = new VodItem { SiteKey = item.SiteKey, SiteName = item.SiteName, Id = item.Id, Name = item.Name };
+        _openDetail(item);
     }
 
     [RelayCommand]
@@ -478,17 +580,13 @@ public sealed partial class LibraryViewModel : ObservableObject, IDisposable
             _play(LocalMediaService.CreateRequest(path));
             return;
         }
-        _play(new PlaybackRequest
-        {
-            Kind = PlaybackKind.Vod, Url = new Uri(path).AbsoluteUri, Title = title,
-            SiteKey = "local", VodId = path, Subtitle = subtitle
-        });
+        _play(LocalMediaService.OpenChosenFile(path, title, subtitle));
     }
 
     [RelayCommand]
     private async Task RemoveFavoriteAsync(FavoriteEntry? entry)
     {
-        if (entry is null) return;
+        if (entry is null || entry.AccountRevision != null) return;
         try
         {
             await _services.Database.SetFavoriteAsync(entry.Id, entry.Title, entry.Picture, entry.Kind, entry.Subtitle, entry.DataJson, false);
@@ -716,7 +814,7 @@ public sealed partial class LibraryViewModel : ObservableObject, IDisposable
 
     internal async Task OpenMediaServerItemAsync(MediaServerItem? item)
     {
-        if (item is null || SelectedMediaServer is not { } server || item.ServerId != server.Id) return;
+        if (item is null || SelectedMediaServer is not { } server || item.ServerId != server.Id || item.ServerKind != server.Kind) return;
         if (item.IsFolder)
         {
             await BrowseMediaServerAsync(server, item.PathOrUrl, reset: true);
@@ -727,18 +825,23 @@ public sealed partial class LibraryViewModel : ObservableObject, IDisposable
         _mediaServerCts?.Dispose();
         var cts = _mediaServerCts = new CancellationTokenSource();
         var token = cts.Token;
+        bool Current() => !token.IsCancellationRequested && ReferenceEquals(cts, _mediaServerCts) &&
+            SelectedMediaServer is { } current && server.SameConnection(current);
         try
         {
             IsMediaServerLoading = true;
             if (item.IsSeries && server.Kind is MediaServerKind.Emby or MediaServerKind.Jellyfin)
             {
                 var vod = await _services.MediaServers.BuildSeriesVodItemAsync(server, item, token);
-                token.ThrowIfCancellationRequested();
-                _openDetail(vod);
+                if (Current()) _openDetail(vod);
                 return;
             }
             var request = await _services.MediaServers.CreatePlaybackRequestAsync(server, item, token);
-            token.ThrowIfCancellationRequested();
+            if (!Current())
+            {
+                _services.MediaServers.ReleasePendingPlayback(request);
+                return;
+            }
             _play(request);
         }
         catch (OperationCanceledException) when (token.IsCancellationRequested) { }
@@ -761,10 +864,13 @@ public sealed partial class LibraryViewModel : ObservableObject, IDisposable
     internal async Task ImportCurrentNasFolderToLocalAsync()
     {
         if (SelectedMediaServer is not { Kind: MediaServerKind.Nas } server) return;
-        var path = string.IsNullOrWhiteSpace(MediaServerCurrentPath) ? server.Address : MediaServerCurrentPath;
         IsLocalBusy = true;
         try
         {
+            var root = Services.Library.MediaServerService.CombineNasPath(server.Address, server.RootPath);
+            var path = string.IsNullOrWhiteSpace(MediaServerCurrentPath) ? root : MediaServerCurrentPath;
+            if (!NasShareConnector.IsPathWithinRoot(path, root))
+                throw new InvalidDataException("当前目录已变化，请重新打开 NAS 文件夹。");
             _statusIsError = false;
             StatusMessage = $"正在导入 NAS 目录到本机媒体库：{path}…";
             var count = await _services.LocalMedia.AddFolderAsync(path);

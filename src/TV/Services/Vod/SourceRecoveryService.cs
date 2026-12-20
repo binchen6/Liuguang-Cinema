@@ -72,6 +72,7 @@ public sealed class SourceRecoveryService(AppServices services)
         Action<VodItem>? onCandidateFound,
         CancellationToken token = default)
     {
+        if (source.LinkedAction || source.LinkedFolder) return [];
         var config = services.Config.Current ?? await services.Config.LoadAsync(false, token).ConfigureAwait(false);
         var wanted = PlaybackParsing.CleanTitle(source.Name);
         if (wanted.Length == 0) return [];
@@ -79,7 +80,8 @@ public sealed class SourceRecoveryService(AppServices services)
         var concurrency = await ReadConcurrencyAsync(token).ConfigureAwait(false);
         var activeBudget = Math.Max(14, limit * 3);
         bool Skip(SourceSite site) => IsUnsupportedNativeSite(site) || !services.Vod.CanSearch(site);
-        var sites = SelectCandidateSites(config.Sites, source.SiteKey, maxSites: activeBudget, Skip);
+        bool Phone(SourceSite site) => services.Vod.UsePhone(site,search:true);
+        var sites = SelectCandidateSites(config.Sites, source.SiteKey, activeBudget, Skip, Phone);
         // If the active repo has few fast desktop-native candidates (e.g. heavily .so-gated repos),
         // append top desktop-native sites from the user's other imported repositories as seamless fallback.
         var activeNativeCount = sites.Count(s => ComputeSitePriority(s) <= 1);
@@ -89,8 +91,8 @@ public sealed class SourceRecoveryService(AppServices services)
             var extraSites = services.Config.Repositories
                 .Where(r => !string.Equals(r.Id, services.Config.ActiveRepositoryId, StringComparison.OrdinalIgnoreCase))
                 .SelectMany(r => r.Document.Sites)
-                .Where(s => ComputeSitePriority(s) == 0 && !Skip(s) && seenKeys.Add(s.Key));
-            sites.AddRange(SelectCandidateSites(extraSites, source.SiteKey, maxSites: Math.Max(6, limit * 2), Skip));
+                .Where(s => (Phone(s) || ComputeSitePriority(s) == 0) && !Skip(s) && seenKeys.Add(s.Key));
+            sites.AddRange(SelectCandidateSites(extraSites, source.SiteKey, Math.Max(6, limit * 2), Skip, Phone));
         }
         if (sites.Count == 0) return [];
 
@@ -110,18 +112,22 @@ public sealed class SourceRecoveryService(AppServices services)
                         using var deadline = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
                         deadline.CancelAfter(TimeSpan.FromSeconds(Math.Clamp(site.Timeout > 0 ? site.Timeout : 8, 5, 12)));
                         var revision = services.Vod.CatalogRevision(site);
+                        var session = services.Vod.PhoneSession(site,search:true);
                         var result = await services.Vod.SearchAsync(site, wanted, 1, deadline.Token).ConfigureAwait(false);
-                        if (revision != services.Vod.CatalogRevision(site)) return;
+                        if (revision != services.Vod.CatalogRevision(site) ||
+                            !ReferenceEquals(session,services.Vod.PhoneSession(site,search:true))) return;
                         foreach (var item in result.List.Take(8))
                         {
-                            if (!Matches(source, item, wanted)) continue;
+                            if (item.LinkedTemporary || !services.Vod.CurrentItem(site,item) || !Matches(source, item, wanted)) continue;
                             var detail = services.Vod.HasSearchPlayback(site, item, revision)
-                                ? item.Copy() : await services.Vod.GetDetailAsync(site, item.Id, deadline.Token).ConfigureAwait(false);
+                                ? item.Copy() : await services.Vod.GetCardDetailAsync(site,item,deadline.Token).ConfigureAwait(false);
                             deadline.Token.ThrowIfCancellationRequested();
-                            if (revision != services.Vod.CatalogRevision(site)) return;
-                            if (string.IsNullOrWhiteSpace(detail.PlayUrl)) continue;
+                            if (revision != services.Vod.CatalogRevision(site) || !services.Vod.CurrentItem(site,detail) ||
+                                !ReferenceEquals(session,services.Vod.PhoneSession(site,search:true))) return;
+                            if (detail.LinkedAction || string.IsNullOrWhiteSpace(detail.PlayUrl)) continue;
                             detail.SiteKey = site.Key;
                             detail.SiteName = site.Name;
+                            Link.LinkSync.BindLibraryItem(services,site,detail);
                             if (string.IsNullOrWhiteSpace(detail.Picture)) detail.Picture = source.BestPicture;
                             if (string.IsNullOrWhiteSpace(detail.Content)) detail.Content = source.Description;
                             services.Vod.SeedDetailCache(site, detail);
@@ -161,9 +167,10 @@ public sealed class SourceRecoveryService(AppServices services)
         IEnumerable<SourceSite> allSites,
         string excludeSiteKey,
         int maxSites,
-        Func<SourceSite, bool>? isUnsupported = null) =>
+        Func<SourceSite, bool>? isUnsupported = null,
+        Func<SourceSite, bool>? phoneSearch = null) =>
         allSites
-            .Where(site => site.IsSupported && site.Searchable != 0 &&
+            .Where(site => site.Searchable != 0 && site.Changeable != 0 && (phoneSearch?.Invoke(site) == true || site.IsSupported) &&
                 !string.Equals(site.Key, excludeSiteKey, StringComparison.OrdinalIgnoreCase) &&
                 site.Tool == SourceTool.None &&
                 Native.NativeVodProviderRouter.AllowsAutomaticTitleSearch(site.Key, site) &&
@@ -172,7 +179,7 @@ public sealed class SourceRecoveryService(AppServices services)
                 !site.Api.Contains("Douban", StringComparison.OrdinalIgnoreCase) &&
                 !site.Api.Contains("DouDou", StringComparison.OrdinalIgnoreCase) &&
                 (isUnsupported is null || !isUnsupported(site)))
-            .OrderBy(ComputeSitePriority)
+            .OrderBy(site => phoneSearch?.Invoke(site) == true ? 0 : ComputeSitePriority(site))
             .Take(maxSites)
             .ToList();
 
@@ -189,7 +196,8 @@ public sealed class SourceRecoveryService(AppServices services)
     }
 
     internal bool IsCurrent(PlaybackSource source) =>
-        ReferenceEquals(services.Config.FindSite(source.Item.SiteKey), source.Site) &&
+        !source.Item.LinkedAction && ReferenceEquals(Link.LinkSync.SiteFor(services,source.Item), source.Site) &&
+        services.Vod.CurrentItem(source.Site,source.Item) &&
         services.Vod.CatalogRevision(source.Site) == source.Revision;
 
     internal async Task<VodItem> ReadKnownSourceAsync(PlaybackSource source, CancellationToken token)
@@ -204,12 +212,13 @@ public sealed class SourceRecoveryService(AppServices services)
             services.Vod.HasSearchPlayback(site, source.Item, source.Revision);
         var detail = full || fresh ? source.Item.Copy()
             : VodClientRouter.CompleteDetail(site, source.Item.Id,
-                await services.Vod.GetDetailAsync(site, source.Item.Id, token).ConfigureAwait(false), source.Item);
-        if (Cloud.CloudDriveService.ContainsUnexpandedShareUrl(detail.PlayUrl))
+                await services.Vod.GetCardDetailAsync(site,source.Item,token).ConfigureAwait(false), source.Item);
+        if (!detail.FromLinkedDevice && Cloud.CloudDriveService.ContainsUnexpandedShareUrl(detail.PlayUrl))
             detail = await services.Cloud.ExpandAsync(detail, token).ConfigureAwait(false);
         token.ThrowIfCancellationRequested();
-        if (!IsCurrent(source)) throw new InvalidOperationException("片源已更新，请回到详情刷新");
+        if (detail.LinkedAction || !IsCurrent(source) || !services.Vod.CurrentItem(site,detail)) throw new InvalidOperationException("片源已更新，请回到详情刷新");
         if (string.IsNullOrWhiteSpace(detail.PlayUrl)) throw new InvalidDataException("这个片源暂时没有可播放的剧集");
+        Link.LinkSync.BindLibraryItem(services,site,detail);
         return detail;
     }
 
@@ -239,19 +248,24 @@ public sealed class SourceRecoveryService(AppServices services)
 
     public PlaybackRequest Switch(PlaybackRequest current, VodItem source)
     {
+        if (source.LinkedAction) throw new InvalidDataException("请在站点菜单中打开此操作。");
         var lines = PlaybackParsing.ParseLines(source);
         var (lineIndex, episodeIndex) = FindEpisode(current, lines)
             ?? throw new InvalidDataException("未找到可确认的同一集，请回到详情手动选集。");
         var line = lines[lineIndex];
         var episode = line.Episodes[episodeIndex];
-        var site = services.Config?.FindSite(source.SiteKey);
+        var bound = (source.LinkedSiteDigest ?? source.LibrarySiteDigest) != null;
+        var site = bound ? Link.LinkSync.SiteFor(services,source) : services.Config?.FindSite(source.SiteKey);
+        if (bound && (site == null || !services.Vod.CurrentItem(site,source)))
+            throw new InvalidDataException("联动片源已更新，请重新打开详情。");
+        Link.LinkSync.BindLibraryItem(services,site,source);
         var copy = current.Copy();
         copy.Item = source;
         copy.Sources = current.Sources.Select(candidate =>
             ReferenceEquals(candidate.Site, site) && candidate.Item.Id == source.Id
                 ? candidate with { Item = source.Copy(), DetailedAt = Environment.TickCount64 } : candidate).ToArray();
         copy.SiteKey = source.SiteKey;
-        copy.LinkedSiteDigest = null;
+        copy.LinkedSiteDigest = source.LinkedSiteDigest;
         copy.VodId = source.Id;
         copy.Url = episode.Url;
         copy.Lines = lines;

@@ -6,6 +6,10 @@ using System.Text.Json;
 using TV.Models;
 using System.Threading;
 using System.Threading.Tasks;
+using TV.Services.Library;
+using TV.Services.Http;
+using TV.Services.Vod;
+using TV.Services.Persistence;
 using TV.Services.Playback;
 using TV.Services.Vod.Native;
 
@@ -13,6 +17,7 @@ internal static class DesktopRegressions
 {
     internal static void Run(Action<bool, string> check)
     {
+        CheckBilibiliFeeds(check);
         check(new uint[] { 0x88890010, 0x800706CC, 0x80070490, 0x88890004 }
               .All(error => AudioEndpoint.ClassifyError(unchecked((int)error)) == AudioEndpoint.Readiness.Unavailable) &&
               AudioEndpoint.ClassifyError(unchecked((int)0x88890008)) == AudioEndpoint.Readiness.Unknown,
@@ -134,14 +139,31 @@ internal static class DesktopRegressions
         expanded.Name = "B";
         check(WatchedEpisode.Match(previous, previous.Episodes[0], expanded) == null, "Do not transfer the selected episode into another line");
 
-        var localEntry = new HistoryEntry { Id = @"vod:local:C:\影片\样片.mp4", PositionMs = 90500, DurationMs = 3751000 };
+        static HistoryEntry LocalHistory(string path)
+        {
+            var request = new PlaybackRequest
+            {
+                Kind = PlaybackKind.Vod, SiteKey = "local", VodId = path,
+                Url = Uri.TryCreate(path, UriKind.Absolute, out var file) ? file.AbsoluteUri : path
+            };
+            return new HistoryEntry { Id = DatabaseService.GetRequestId(request), RequestJson = JsonSerializer.Serialize(request, JsonUtil.Options),
+                PositionMs = 90500, DurationMs = 3751000 };
+        }
+        var localEntry = LocalHistory(@"C:\影片\样片.mp4");
         check(localEntry.ProgressLabel == "01:30 / 1:02:31" && localEntry.LocalMediaPath == @"C:\影片\样片.mp4",
             "Local history shows elapsed and total time instead of repeating the filename");
         localEntry.PositionMs = localEntry.DurationMs;
         check(localEntry.ProgressLabel.Length == 0 &&
             new[] { @"\\server\share\video.mp4", @"\\?\C:\video.mp4", @"C:\clip.mp4:sidecar", "file:///c:/video.mp4", "C:clip.mp4" }
-                .All(p => new HistoryEntry { Id = "vod:local:" + p }.LocalMediaPath is null),
+                .All(p => LocalHistory(p).LocalMediaPath is null),
             "History art never follows remote paths, device paths, alternate streams or relative paths");
+        check(localEntry.CreateResumeRequest() is { HasLocalAccess: true } && localEntry.ReadRequest() is { HasLocalAccess: false },
+            "Only explicitly restoring a consistent library row can recover local file access from a legacy record");
+        localEntry.RequestJson = LocalHistory(@"C:\影片\其它文件.mp4").RequestJson;
+        check(localEntry.LocalMediaPath == null && localEntry.CreateResumeRequest() == null,
+            "A history key pointing at another file cannot fetch artwork or restore playback");
+        localEntry.RequestJson = string.Empty;
+        check(localEntry.LocalMediaPath == null, "A history key alone cannot grant file access");
 
         var episodeRequest = new PlaybackRequest { Kind = PlaybackKind.Vod, SiteKey = "fixtures", Lines = [previous, expanded], EpisodeIndex = 1 };
         check(WatchedEpisode.EquivalentEpisode(episodeRequest, expanded) == -1,
@@ -253,5 +275,243 @@ internal static class DesktopRegressions
             using var reader = new StreamReader(stream);
             check(reader.ReadToEnd().Contains(marker, StringComparison.Ordinal), "Offline about dialog resource " + name);
         }
+        var disclaimer = LegalText.Disclaimer.Hash;
+        var agreement = LegalText.Agreement.Hash;
+        var acknowledged = new NoticeConsent(disclaimer);
+        var declined = new NoticeConsent(disclaimer,agreement,false);
+        var approved = declined with { Accepted = true };
+        check(disclaimer.Length == 64 && agreement.Length == 64 && disclaimer != agreement &&
+            new NoticeConsent().Current == NoticeStep.Disclaimer && acknowledged.Current == NoticeStep.Agreement,
+            "Fresh and interrupted profiles read the two embedded documents in order");
+        check(declined.Current == NoticeStep.Offline && approved.Current == NoticeStep.Online &&
+            (declined with { Accepted = null }).Current == NoticeStep.Agreement,
+            "An explicit decision is required and declining persists offline");
+        check(approved.Next("new",agreement) == NoticeStep.Disclaimer && approved.Next(disclaimer,"new") == NoticeStep.Agreement &&
+            declined.Next(disclaimer,"new") == NoticeStep.Agreement && approved.Next("new","new") == NoticeStep.Disclaimer,
+            "Each changed document independently requires review before online services");
+        var previousDocumentHash = new string('0',64);
+        check((approved with { DisclaimerHash = previousDocumentHash }).AcknowledgeDisclaimer() == approved &&
+            (declined with { DisclaimerHash = previousDocumentHash }).AcknowledgeDisclaimer() == declined &&
+            (approved with { DisclaimerHash = null }).AcknowledgeDisclaimer() == acknowledged &&
+            (approved with { DisclaimerHash = new string('x',64) }).AcknowledgeDisclaimer() == acknowledged &&
+            (approved with { DisclaimerHash = previousDocumentHash, AgreementHash = previousDocumentHash }).AcknowledgeDisclaimer() == acknowledged,
+            "Only a well-formed decision for the unchanged agreement survives a disclaimer update");
+        check(OfflineMedia.Arguments([@"\\example.invalid\share\film.mp4","file://example.invalid/share/film.mp4",
+                "https://example.invalid/film.mp4",@"C:\film:other.mp4",@"\\?\C:\film.mp4"]).Count == 0,
+            "Offline activation does not probe URLs, shares, alternate streams or device paths");
+        check(OfflineMedia.MediaType("#EXTM3U\nhttps://example.invalid/audio.ts"u8,"test.mp4") == null &&
+            OfflineMedia.MediaType("....ftypisom"u8,"list.m3u8") == null &&
+            OfflineMedia.MediaType("....ftypisom"u8,"sample.mp4") == "video/mp4" &&
+            OfflineMedia.MediaType("RIFF....AVI "u8,"sample.avi") == "video/avi",
+            "Offline playback accepts media signatures and rejects renamed playlists");
+    }
+
+    private static void CheckBilibiliOwner(Action<bool, string> check)
+    {
+        const string key = BilibiliVodProvider.LibraryKey;
+        var item = new VodItem { SiteKey = key, SiteName = "哔哩哔哩", Id = "BV1xx411c7mD@991",
+            PlayFrom = "B站", PlayUrl = "上集$991+4230000000#下集$991+23" };
+        var play = new PlaybackRequest
+        {
+            SiteKey = key, Kind = PlaybackKind.Vod, VodId = item.Id, Item = item, Url = "991+23",
+            Lines = [new PlaybackLine { Name = "B站", Episodes = [new Episode { Name = "下集", Url = "991+23" }] }]
+        };
+        var legacy = JsonSerializer.Deserialize<PlaybackRequest>(JsonSerializer.Serialize(play))!;
+        check(BilibiliVodProvider.ValidLibraryItem(item) && BilibiliVodProvider.ValidLibraryPlayback(legacy),
+            "A local legacy BV and AID record reopens only with a matching CID");
+        check(VodClientRouter.DesktopCard(item).SiteKey.Length == 0 && item.SiteKey == key &&
+            BilibiliVodProvider.ReservedKey(" APP:personal:BILIBILI ") &&
+            !BilibiliVodProvider.ReservedKey("app:personal:bilibili-copy"),
+            "An external card cannot assign the host's reserved identity or block similarly named sites");
+        play.LinkedSiteDigest = new string('a', 64);
+        check(!BilibiliVodProvider.ValidLibraryPlayback(play), "Paired requests cannot resume as an account library video");
+        play.LinkedSiteDigest = null;
+        item.LibrarySiteDigest = new string('b', 64);
+        check(!BilibiliVodProvider.ValidLibraryItem(item) && !BilibiliVodProvider.ValidLibraryPlayback(play),
+            "Library digest ownership cannot cross into the account-only key");
+        item.LibrarySiteDigest = null;
+        item.SiteName = "其他仓库";
+        check(!BilibiliVodProvider.ValidLibraryItem(item), "An old repository alias without a digest remains distinct");
+        item.SiteName = "哔哩哔哩";
+        play.Headers["Cookie"] = "fixture";
+        check(!BilibiliVodProvider.ValidLibraryPlayback(play), "Saved credentials cannot be replayed through the host identity");
+        play.Headers.Clear();
+        play.Url = "991+24";
+        check(!BilibiliVodProvider.ValidLibraryPlayback(play), "The original Bilibili line must contain the saved identifier");
+        play.Url = play.Lines[0].Episodes[0].Url = "https://media.example.invalid/item";
+        item.PlayUrl = "下集$" + play.Url;
+        check(!BilibiliVodProvider.ValidLibraryPlayback(play), "An external media URL is never a personal video locator");
+        play.VodId = item.Id = "ss987";
+        play.Url = play.Lines[0].Episodes[0].Url = "991+23+ep456";
+        item.PlayUrl = "下集$" + play.Url;
+        check(BilibiliVodProvider.ValidLibraryPlayback(play), "A personal series retains its separate episode ID");
+    }
+
+    private static void CheckBilibiliFeeds(Action<bool, string> check)
+    {
+        CheckBilibiliOwner(check);
+        static JsonElement Parse(string json) => JsonSerializer.Deserialize<JsonElement>(json);
+        check(PageWindow.ShowTop(600, 3600, 390) && PageWindow.ShowTop(500, 570, 69) &&
+              !PageWindow.ShowTop(600, 3600, 0) && !PageWindow.ShowTop(600, 580, 30) &&
+              !PageWindow.ShowTop(600, double.NaN, 500) && !PageWindow.ShowTop(0, 350, 80),
+            "Floating feed navigation appears only with a usable viewport and a meaningful offset");
+        var search = new CmsResponse { Page = 1, PageCount = 2, List = [new VodItem { Id = "1" }] };
+        check(SearchAttempts.HasNext(search, 1, 1) && !SearchAttempts.HasNext(search, 2, 1) &&
+              !SearchAttempts.HasNext(search, 1, 0), "Only matching page metadata and newly accepted search rows permit prefetch");
+        search.Page = search.PageCount = 0;
+        search.Total = 42;
+        check(!SearchAttempts.HasNext(search, 1, 1), "A total without a page size never starts an unbounded search loop");
+        search.Limit = 20;
+        check(SearchAttempts.HasNext(search, 2, 1) && !SearchAttempts.HasNext(search, 3, 1),
+            "Explicit page size and total support a short last search page");
+        search.List.Clear();
+        check(!SearchAttempts.HasNext(search, 1, 1), "Empty search replies stop prefetch despite stale totals");
+        check(BilibiliVodProvider.NewLibrarySite().IsPersonalBilibili &&
+              !JsonSerializer.Deserialize<SourceSite>("""{"IsPersonalBilibili":true}""")!.IsPersonalBilibili,
+            "A repository cannot declare itself to be the account library");
+        check(BilibiliVodProvider.DirectVideo(" BV1xx411c7mD ") == "BV1xx411c7mD" &&
+              BilibiliVodProvider.DirectVideo("https://www.bilibili.com/video/BV1xx411c7mD/?p=1") == "BV1xx411c7mD" &&
+              BilibiliVodProvider.DirectVideo("https://m.bilibili.com/bangumi/play/ss125") == "ss125" &&
+              BilibiliVodProvider.DirectVideo("av12345678901") == "12345678901" &&
+              BilibiliVodProvider.DirectVideo("https://www.bilibili.com.example.invalid/video/av1") == "" &&
+              BilibiliVodProvider.DirectVideo("https://example.invalid@www.bilibili.com/video/av1") == "",
+            "Public discovery accepts canonical video and season addresses without following foreign links");
+        var detailParts = Parse("""
+            {"aid":4111111111,"pages":[{"page":2,"cid":4999999999},{"page":1,"cid":42}]}
+            """);
+        const string address = "https://www.bilibili.com/video/BV1xx411c7mD/";
+        check(BilibiliVodProvider.RequestedPart(detailParts, address + "?p=1") == "4111111111+42" &&
+              BilibiliVodProvider.RequestedPart(detailParts, address + "?cid=4999999999&p=2") == "4111111111+4999999999" &&
+              BilibiliVodProvider.RequestedPart(detailParts, address) == null &&
+              BilibiliVodProvider.DirectVideo("https://www.bilibili.com/bangumi/play/ep314") == "ep314",
+            "Direct Bilibili part numbers use provider page and CID instead of array order, including episode URLs");
+        var badMatches = 0;
+        foreach (var suffix in new[] { "?p=2&cid=42", "?p=0", "?cid=11", "?p=1&p=2", "?p=-2" })
+        {
+            try { BilibiliVodProvider.RequestedPart(detailParts, address + suffix); }
+            catch (InvalidDataException) { badMatches++; }
+        }
+        check(badMatches == 5, "Unmatched or conflicting Bilibili links cannot default to the first playable part");
+        static SiteVerificationRequiredException Challenge(string uri) => new(BilibiliVodProvider.LibraryKey,
+            "哔哩哔哩", new Uri(uri), SiteVerificationKind.BrowserChallenge, "请在官方页面验证");
+        check(BilibiliVodProvider.OfficialChallenge(Challenge("https://search.bilibili.com/")) &&
+              !BilibiliVodProvider.OfficialChallenge(Challenge("http://search.bilibili.com/")) &&
+              !BilibiliVodProvider.OfficialChallenge(Challenge("https://search.bilibili.com.example.invalid/")) &&
+              !BilibiliVodProvider.OfficialChallenge(Challenge("https://search.bilibili.com/?next=external")) &&
+              !BilibiliVodProvider.OfficialChallenge(Challenge("https://user@search.bilibili.com/")),
+            "The dedicated verification action accepts only the exact official HTTPS search origin without parameters");
+        const string verification = "buvid3=example; SESSDATA=fixture; bili_jct=fixture; DedeUserID=123; unknown=private";
+        check(SiteSessionStore.VerificationHeader(new Uri("https://api.bilibili.com/"), verification) == "buvid3=example" &&
+              SiteSessionStore.VerificationHeader(new Uri("https://search.bilibili.com/"), verification) == "buvid3=example" &&
+              SiteSessionStore.VerificationHeader(new Uri("http://api.bilibili.com/"), verification) == "" &&
+              SiteSessionStore.VerificationHeader(new Uri("https://example.invalid/"), verification) == verification,
+            "Challenge sessions do not retain a Bilibili account, CSRF value or unrelated browser cookies");
+        check(BilibiliVodProvider.DiscoverySearch(2, "", 1, 4) == ("番剧推荐", "click", "4") &&
+              BilibiliVodProvider.DiscoverySearch(3, " 试播 ", 2, 2) == ("试播", "pubdate", "2") &&
+              BilibiliVodProvider.DiscoverySearch(0, " ", 42, -1) == ("", "totalrank", "0"),
+            "Bilibili topic selection, submitted query precedence and sort or duration bounds");
+        var publicList = Parse("""
+            {"list":[{"title":"样片","bvid":"BV1xx411c7mD","aid":991,"pic":"//i0.hdslb.com/a.jpg"},
+                {"title":"无编号"},{"title":"下一条","aid":123,"pic":"https://other.invalid/p.jpg"}]}
+            """);
+        var popular = BilibiliVodProvider.ParseDiscovery(publicList, false);
+        check(popular is { HasMore: true, Unavailable: 1, Items: [{ Id: "BV1xx411c7mD", Picture: "https://i0.hdslb.com/a.jpg" },
+              { Id: "123", Picture: "" }] } && !BilibiliVodProvider.ParseDiscovery(publicList, true).HasMore &&
+              !BilibiliVodProvider.ParseDiscovery(Parse("""{"list":[{"aid":2,"title":"末页"}],"no_more":true}"""), false).HasMore,
+            "Bilibili discovery keeps favorite-compatible IDs, safe covers and finite rankings");
+        var source = Parse("""
+            {
+              "cursor":{"max":9000000021,"view_at":1700000000,"business":"pgc"},
+              "list":[
+                {"title":"普通视频","view_at":1700000100,"progress":26,"duration":120,
+                 "history":{"business":"archive","oid":991,"bvid":"BV1xx411c7mD","cid":4230000000,"part":"第 3 部分"}},
+                {"title":"旧进度","view_at":1699999000,"progress":23,"duration":120,
+                 "history":{"business":"archive","oid":991,"bvid":"BV1xx411c7mD","cid":1}},
+                {"title":"剧集","view_at":1700000060,"progress":-1,"duration":1500,
+                 "history":{"business":"pgc","oid":789,"cid":245,"epid":122}},
+                {"title":"剧集 2","view_at":1700000040,"progress":60,"duration":1300,"season_id":15,
+                 "history":{"business":"pgc","oid":768,"cid":246,"epid":123}},
+                {"title":"非视频","view_at":1700000030,"history":{"business":"live","oid":10}},
+                {"title":"缺分 P","view_at":1700000020,"history":{"business":"archive","oid":4}},
+                {"title":"异常时间","view_at":2700000020,"history":{"business":"archive","oid":4,"cid":3}}
+              ]
+            }
+            """);
+        var now = DateTimeOffset.FromUnixTimeSeconds(1700000200);
+        var page = BilibiliAccountService.ParseHistory(source, null, now);
+        check(page is { Rows.Count: 3, Unavailable: 3, Next.Max: 9000000021 } &&
+              page.Rows[0] is { Item.Id: "BV1xx411c7mD", PositionMs: 26000, DurationMs: 120000 } &&
+              page.Rows[1] is { Item.Id: "ep122", PositionMs: 1500000 } && page.Rows[2].Item.Id == "ss15",
+            "History keeps the newest part, distinguishes completed playback and never treats an archive ID as a season");
+        check(page.Rows[0].Matches("991+4230000000") && !page.Rows[0].Matches("992+4230000000") &&
+              !page.Rows[0].Matches("991+1") && page.Rows[1].Matches("789+245+ep122") &&
+              !page.Rows[1].Matches("789+245+ep121") && !page.Rows[1].Matches("789+245"),
+            "Remote resume requires the right part or both season episode and content ID");
+        check(BilibiliAccountService.HistoryPath(page.Next).EndsWith("&max=9000000021&view_at=1700000000&business=pgc", StringComparison.Ordinal) &&
+              BilibiliAccountService.ParseHistory(source, page.Next, now).Next == null &&
+              BilibiliAccountService.ParseHistory(source, new(1, 1200000000, "archive"), now).Next == null,
+            "A repeated or advancing history cursor never reopens the previous page");
+        var rejected = false;
+        try { BilibiliAccountService.HistoryPath(new(1, 1234, "archive&url=bad")); }
+        catch (InvalidDataException) { rejected = true; }
+        check(rejected, "Cursor fields stay confined to the known account endpoint");
+        var remote = page.Rows[0].ForLibrary(7);
+        var local = new HistoryEntry { Id = remote.Id, UpdatedAt = now, PositionMs = 30000 };
+        var other = new HistoryEntry { Id = "other", UpdatedAt = now, Title = remote.Title };
+        check(BilibiliLibraryMerge.History([local, other], [remote], 7).SequenceEqual([local, other]) &&
+              !BilibiliLibraryMerge.History([], [remote], 8).Any(),
+            "Library merge favors newer local progress, keeps same titles distinct and invalidates old accounts");
+        local.UpdatedAt = now.AddHours(-1);
+        check(BilibiliLibraryMerge.History([local], [remote], 7).Single() == remote &&
+              local.PositionMs == 30000 && remote.RequestJson == "" && !JsonSerializer.Serialize(remote).Contains("AccountRevision", StringComparison.Ordinal),
+            "A fresher account row is an in-memory view and does not overwrite the persistent local row");
+        var favorites = BilibiliVodProvider.ParseLibraryPage(Parse("""
+            {"medias":[{"type":2,"id":991,"bvid":"BV1xx411c7mD","title":"普通视频","fav_time":1700000100}],"has_more":false}
+            """), 0, 1);
+        var star = BilibiliLibraryMerge.FromPage(favorites, new(5, "收藏夹", 1), 7).Single();
+        var existing = new FavoriteEntry { Id = star.Id };
+        var pagesInFolder = new HashSet<string>(StringComparer.Ordinal);
+        var repeated = favorites with { HasMore = true };
+        check(BilibiliLibraryMerge.ContinueFolder(repeated, pagesInFolder) &&
+              !BilibiliLibraryMerge.ContinueFolder(repeated, pagesInFolder) &&
+              BilibiliLibraryMerge.ContinueFolder(repeated, new(StringComparer.Ordinal)) &&
+              !BilibiliLibraryMerge.ContinueFolder(favorites, new(StringComparer.Ordinal)),
+            "Duplicate detection stops a looping folder but not the first overlapping page of another favorite folder");
+        check(star.Id == remote.Id && star.AddedAt == remote.UpdatedAt && star.DataJson.Length == 0 &&
+              BilibiliLibraryMerge.Favorites([existing], [star], 7).Single() == existing &&
+              !BilibiliLibraryMerge.Favorites([], [star], 8).Any(),
+            "Official favorites deduplicate by original site and work without deleting a local copy");
+        var detail = new VodItem { Id = "BV1xx411c7mD", BilibiliDetailRevision = 9, SiteKey = BilibiliVodProvider.LibraryKey,
+            PlayFrom = "B站", PlayUrl = "上集$991+4230000000#下集$991+23" };
+        var part = new BilibiliPart(991, 23);
+        check(BilibiliAccountService.VerifiedPart(detail, 9, "991+23") == part &&
+              BilibiliAccountService.VerifiedPart(detail, 8) == null &&
+              BilibiliAccountService.VerifiedPart(detail, 9, "991+6") == null &&
+              BilibiliAccountService.VerifiedPart(JsonSerializer.Deserialize<VodItem>(JsonSerializer.Serialize(detail)), 9) == null,
+            "Only a live detail for the selected account and exact requested part authorizes a potential write");
+        detail.FromLinkedDevice = true;
+        check(BilibiliAccountService.VerifiedPart(detail, 9) == null, "Paired device inputs cannot write to a platform account");
+        detail.FromLinkedDevice = false;
+        detail.Id = "ss13";
+        check(BilibiliAccountService.VerifiedPart(detail, 9) == null, "Ordinary upload grants cannot write season history");
+        var add = BilibiliAccountService.WriteForm(part, 4000000002, null);
+        var report = BilibiliAccountService.WriteForm(part, 0, 47);
+        check(add.Path == "/x/v3/fav/resource/deal" && add.Form.Count == 3 && add.Form["type"] == "2" &&
+              add.Form["rid"] == "991" && add.Form["add_media_ids"] == "4000000002" &&
+              report.Path == "/x/v2/history/report" && report.Form.Count == 3 &&
+              report.Form["aid"] == "991" && report.Form["cid"] == "23" && report.Form["progress"] == "47",
+            "Positive-only favorite and history forms have no delete, alternate target or simulated heartbeat fields");
+        check(!BilibiliAccountService.ValidCsrf("") && !BilibiliAccountService.ValidCsrf(new string('x', 32)) &&
+              BilibiliAccountService.ValidCsrf(new string('e', 32)), "Legacy or malformed login fields cannot authorize writing");
+        var clock = new BilibiliProgressClock();
+        check(clock.Observe(83000, 1000, false, false) == null && clock.Observe(83000, 1100, true, false) == null &&
+              clock.Observe(83000, 1200, false, false) == null && clock.Observe(83300, 1500, false, false) == 83300 &&
+              clock.Observe(98000, 1600, true, false) == 83300 && clock.Observe(98000, 1700, true, false) == null,
+            "First resumed position is not playback and pausing drains only the last progressing decoder sample once");
+        check(clock.Observe(1000, 2000, false, false) == null && clock.Observe(1200, 2200, false, false) == 1200 &&
+              clock.Observe(88000, 2300, false, true) == null && clock.Finish() == null &&
+              clock.Observe(90000, 2400, false, false) == null && clock.Observe(127000, 2500, false, false) == null &&
+              clock.Observe(127200, 2700, false, false) == 127200 && clock.Finish() == 127200 && clock.Finish() == null,
+            "Seeking, discontinuities and switching episodes cannot manufacture progress or replay a drained timestamp");
     }
 }

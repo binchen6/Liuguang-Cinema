@@ -17,7 +17,17 @@ namespace TV.Services.Link;
 internal sealed partial class SiteLink : IDisposable
 {
     private sealed record State(bool Enabled = false, string Network = "", string Certificate = "",
-        string Key = "", string Peer = "", LinkScope Scopes = LinkScope.None, bool Bluetooth = false, bool Usb = false);
+        string Key = "", string Peer = "", LinkScope Scopes = LinkScope.None, bool Bluetooth = false, bool Usb = false,
+        SyncDirection Direction = SyncDirection.Both, LinkScope OneWayScopes = LinkScope.None)
+    {
+        // A downgraded client reads only Scopes and would otherwise turn a one-way grant into two-way.
+        internal LinkScope SelectedScopes => Direction switch
+        {
+            SyncDirection.Both => Scopes & LinkScope.All,
+            SyncDirection.PhoneToComputer or SyncDirection.ComputerToPhone => OneWayScopes & LinkScope.All,
+            _ => LinkScope.None
+        };
+    }
 
     private readonly string _path = Path.Combine(AppPaths.Root, "site-link.bin");
     private readonly object _gate = new();
@@ -32,6 +42,7 @@ internal sealed partial class SiteLink : IDisposable
     private CancellationTokenSource? _radio;
     private string _radioProblem = "";
     private volatile LinkSession? _session;
+    private object _pairingStamp = new();
     private string _code = "";
     private DateTimeOffset _expires;
     private bool _disposed;
@@ -40,15 +51,52 @@ internal sealed partial class SiteLink : IDisposable
     private readonly DatabaseService _database;
     private int _networkChange;
     internal event Action<bool>? Synced;
+    internal event Action? ProgressSynced;
+    internal bool ProgressEnabled => _session is { Ready: true, SyncGrant.Progress: true };
     internal string SyncStatus => _session?.SyncStatus ?? (Paired ? "连接后自动同步" : "绑定后，两端均已开启的类别才会同步");
-    internal LinkScope Scopes { get { lock (_gate) return _state.Scopes; } }
-    internal void SyncNow() => _session?.RequestSync();
-    internal void SetScopes(LinkScope scopes)
+    internal LinkScope Scopes { get { lock (_gate) return _state.SelectedScopes; } }
+    internal SyncDirection Direction { get { lock (_gate) return _state.Direction; } }
+    internal LinkScope ActiveScopes => _session is { Ready: true } current ? current.SyncGrant.Scopes : LinkScope.None;
+    internal void SyncNow()
+    {
+        if (_session is { Ready: true, SyncGrant.Enabled: true } current) current.RequestSync();
+    }
+    internal void RequestProgress()
+    {
+        if (_session is { Ready: true } current) current.RequestProgress();
+    }
+    private void LocalHistoryChange()
+    {
+        if (_session is { Ready: true, SyncGrant: { Send: true, History: true } } current)
+        {
+            if (current.SyncGrant.Progress) current.RequestProgress();
+            else current.RequestSync();
+        }
+    }
+    private void LocalSyncChange()
+    {
+        if (_session is { Ready: true, SyncGrant.Send: true } current) current.RequestSync();
+    }
+    internal void SetScopes(LinkScope scopes) => SetSyncOptions(scopes, null);
+    internal void SetDirection(SyncDirection direction)
+    {
+        if (!Enum.IsDefined(direction) || direction == SyncDirection.None) throw new ArgumentOutOfRangeException(nameof(direction));
+        SetSyncOptions(null, direction);
+    }
+    private void SetSyncOptions(LinkScope? scopes, SyncDirection? direction)
     {
         lock (_gate)
         {
-            if (_disposed || _state.Scopes == scopes) return;
-            Save(_state with { Scopes = scopes & LinkScope.All });
+            var target = direction ?? _state.Direction;
+            var mask = (scopes ?? _state.SelectedScopes) & LinkScope.All;
+            var next = _state with
+            {
+                Direction = target,
+                Scopes = target == SyncDirection.Both ? mask : LinkScope.None,
+                OneWayScopes = target == SyncDirection.Both ? LinkScope.None : mask
+            };
+            if (_disposed || _state == next) return;
+            Save(next);
             // Re-negotiate the intersection. In-flight work cannot keep a revoked grant.
             _session?.Dispose();
             _session = null;
@@ -98,13 +146,22 @@ internal sealed partial class SiteLink : IDisposable
         _database = database;
         _sync = new LinkSync(database, config);
         _sync.Applied += preferences => Synced?.Invoke(preferences);
-        _database.LinkChanged += SyncNow;
+        _sync.ProgressApplied += () => ProgressSynced?.Invoke();
+        _database.LinkChanged += LocalSyncChange;
+        _database.ProgressChanged += LocalHistoryChange;
         NetworkChange.NetworkAddressChanged += NetworkChanged;
-        if (!File.Exists(_path)) return;
+        if (!File.Exists(_path))
+        {
+            // Fresh pairing only. A saved zero, a legacy record or a reset
+            // after unpairing does not become a new history grant.
+            _state = new(Scopes: LinkScope.History);
+            return;
+        }
         try
         {
             var raw = SecretStore.Unprotect(File.ReadAllText(_path));
             _state = JsonSerializer.Deserialize<State>(raw) ?? throw new InvalidDataException();
+            if (!Enum.IsDefined(_state.Direction)) _state = _state with { Direction = SyncDirection.None };
             // Older versions labelled a tethered LAN adapter as USB. Preserve that address as LAN.
             if (_state.Usb && _state.Network.Length>0) _state=_state with { Usb=false };
         }
@@ -354,7 +411,9 @@ internal sealed partial class SiteLink : IDisposable
         {
             var network = _network;
             Stop();
-            Save(_state with { Key = "", Peer = "", Certificate = "", Scopes = LinkScope.None });
+            _pairingStamp = new object();
+            Save(_state with { Key = "", Peer = "", Certificate = "", Scopes = LinkScope.None,
+                Direction = SyncDirection.Both, OneWayScopes = LinkScope.None });
             _certificate?.Dispose();
             _certificate = null;
             if (_state.Enabled && _state.Bluetooth) StartBluetooth();
@@ -434,15 +493,15 @@ internal sealed partial class SiteLink : IDisposable
 
     // A replacement channel can authenticate while the previous sync is
     // unwinding. Keep the cursor and pending counters under a single owner.
-    private async Task SynchronizeAsync(LinkSession session, LinkScope scopes, string binding)
+    private async Task SynchronizeAsync(LinkSession session, string binding)
     {
         var token = session.Lifetime;
         await _syncWorker.WaitAsync(token).ConfigureAwait(false);
         try
         {
             token.ThrowIfCancellationRequested();
-            _sync.Bind(binding, scopes & session.RemoteScopes);
-            await session.SynchronizeAsync(_sync, scopes, binding).ConfigureAwait(false);
+            _sync.Bind(binding, session.SyncGrant.Scopes, session.SyncGrant.Direction);
+            await session.SynchronizeAsync(_sync, binding).ConfigureAwait(false);
         }
         finally { _syncWorker.Release(); }
     }
@@ -458,14 +517,14 @@ internal sealed partial class SiteLink : IDisposable
             deadline.CancelAfter(TimeSpan.FromSeconds(medium==LinkMedium.Bluetooth ? 35 : 12));
             await stream.AuthenticateAsync(certificate, deadline.Token).ConfigureAwait(false);
             var challenge = LinkWire.RandomKey();
-            await LinkWire.WriteAsync(stream, new { kind = "hello", version = 1, nonce = challenge }, deadline.Token).ConfigureAwait(false);
-            var auth = await LinkWire.ReadAsync(stream, deadline.Token, 512 * 1024).ConfigureAwait(false);
+            await LinkWire.WriteAsync(stream, new { kind = "hello", version = 1, nonce = challenge,
+                browseCards = true, mediaRange = medium != LinkMedium.Bluetooth,
+                directionalSync = true, progressSync = true, playback = true, interaction = true, phoneEntry = true, splitAudio = true }, deadline.Token).ConfigureAwait(false);
+            // 4096 site declarations with all negotiated capabilities exceed 512 KiB.
+            var auth = await LinkWire.ReadAsync(stream, deadline.Token, 768 * 1024).ConfigureAwait(false);
             if (auth.String("kind") != "auth" || auth.GetProperty("version").GetInt32() != 1) return;
             session = new LinkSession(stream, token, medium);
             session.SetSites(auth);
-            if (auth.TryGetProperty("scopes", out var value) && value.TryGetInt32(out var remote))
-                session.RemoteScopes = (LinkScope)remote & LinkScope.All;
-            LinkScope grant;
             lock (_gate)
             {
                 token.ThrowIfCancellationRequested();
@@ -479,18 +538,24 @@ internal sealed partial class SiteLink : IDisposable
                     if (!LinkWire.IsKey(key)) return;
                     var peer = new string(auth.String("name").Where(c => char.IsLetterOrDigit(c) || c is ' ' or '-' or '_').Take(40).ToArray()).Trim();
                     Save(_state with { Key = key, Peer = peer.Length > 0 ? peer : "Android" });
+                    _pairingStamp = new object();
                     _code = "";
                 }
                 _session?.Dispose();
+                session.PairingStamp = _pairingStamp;
+                session.NegotiateSync(_state.SelectedScopes, _state.Direction, auth);
                 _session = session;
-                grant = _state.Scopes;
             }
-            await LinkWire.WriteAsync(stream, new { kind = "ready", scopes = (int)(session.RemoteScopes & grant) }, deadline.Token).ConfigureAwait(false);
+            var grant = session.SyncGrant;
+            object ready = grant.Legacy ? new { kind = "ready", scopes = (int)grant.Scopes }
+                : new { kind = "ready", scopes = (int)grant.Scopes, syncDirection = (int)grant.Direction, progressSync = grant.Progress };
+            await LinkWire.WriteAsync(stream, ready, deadline.Token).ConfigureAwait(false);
+            session.Lifetime.ThrowIfCancellationRequested();
             session.Ready = true;
             _handshakes.Release();
             held = false;
             Changed?.Invoke();
-            var worker = SynchronizeAsync(session, grant, certificate.GetCertHashString(HashAlgorithmName.SHA256));
+            var worker = SynchronizeAsync(session, certificate.GetCertHashString(HashAlgorithmName.SHA256));
             try { await session.RunAsync().ConfigureAwait(false); }
             finally
             {
@@ -528,18 +593,39 @@ internal sealed partial class SiteLink : IDisposable
         session.Supports(LinkIdentity.Digest(site),search: true);
 
     internal async Task<CmsResponse> ReadAsync(SourceSite site, string operation, string value, int page,
-        IReadOnlyDictionary<string, string>? filters, CancellationToken token)
+        IReadOnlyDictionary<string, string>? filters, CancellationToken token, VodItem? selected = null)
     {
         var session = _session ?? throw LinkSession.Unavailable();
         var hash = LinkIdentity.Digest(site);
-        var reply = await session.QueryAsync(hash, operation, value, page, filters, token).ConfigureAwait(false);
+        if (selected != null && (!ReferenceEquals(selected.LinkedCatalogSession,session.CatalogStamp) ||
+            selected.LinkedSiteDigest != hash || selected.SiteKey != site.Key || !session.SupportsBrowseCards(hash) ||
+            selected.LinkedAction || selected.LinkedTitle ||
+            (operation == "folder" ? !selected.LinkedFolder || selected.Id != LinkCatalog.Folder + value :
+                operation != "detail" || selected.LinkedFolder || selected.Id != value || selected.LinkedCard == null)))
+            throw LinkSession.Unavailable("手机上的目录或作品已变化，请返回上一级重新选择。");
+        if (operation == "folder" && selected == null) throw LinkSession.Unavailable();
+        var reply = await session.QueryAsync(hash, operation, value, page, filters, token, selected?.LinkedCard).ConfigureAwait(false);
         token.ThrowIfCancellationRequested();
         if (_session != session || hash != LinkIdentity.Digest(site)) throw LinkSession.Unavailable();
-        var result = LinkCatalog.Parse(reply, site, operation, value);
-        if (operation == "search")
-            foreach (var entry in result.List) entry.LinkedCatalogSession = session.CatalogStamp;
+        var result = LinkCatalog.Parse(reply,site,operation,value,session.SupportsPlayback(hash),
+            session.SupportsInteraction(hash),session.SupportsBrowseCards(hash),selected?.LinkedCard);
+        foreach (var entry in result.List) entry.LinkedCatalogSession = session.CatalogStamp;
         token.ThrowIfCancellationRequested();
         if (_session != session) throw LinkSession.Unavailable();
+        return result;
+    }
+
+    internal async Task<JsonElement> InteractAsync(SourceSite site, string handle,
+        IReadOnlyDictionary<string,string>? fields, object expectedSession, CancellationToken token, bool phoneEntry = false)
+    {
+        const string prefix = "lgc-action:";
+        var session = _session ?? throw LinkSession.Unavailable();
+        var hash = LinkIdentity.Digest(site);
+        if (!ReferenceEquals(expectedSession,session.CatalogStamp) || !session.SupportsInteraction(hash) || !handle.StartsWith(prefix,StringComparison.Ordinal) ||
+            !LinkEpisode.ValidHandle(handle[prefix.Length..])) throw LinkSession.Unavailable("手机尚未开启本站交互，或菜单已过期。");
+        var result = await session.QueryAsync(hash,"action",handle[prefix.Length..],1,fields,token,phoneEntry:phoneEntry).ConfigureAwait(false);
+        token.ThrowIfCancellationRequested();
+        if (_session != session || !session.SupportsInteraction(hash) || hash != LinkIdentity.Digest(site)) throw LinkSession.Unavailable();
         return result;
     }
 
@@ -589,7 +675,8 @@ internal sealed partial class SiteLink : IDisposable
         {
             _disposed = true;
             NetworkChange.NetworkAddressChanged -= NetworkChanged;
-            _database.LinkChanged -= SyncNow;
+            _database.LinkChanged -= LocalSyncChange;
+            _database.ProgressChanged -= LocalHistoryChange;
             Stop();
             _certificate?.Dispose();
         }

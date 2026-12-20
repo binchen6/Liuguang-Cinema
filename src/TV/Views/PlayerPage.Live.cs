@@ -21,9 +21,10 @@ public sealed partial class PlayerPage
         for (var index = 0; index < lines.Count; index++)
         {
             var line = lines[index];
+            var label = string.IsNullOrWhiteSpace(line.LineName) ? $"线路 {index + 1}" : line.LineName;
             var item = new RadioMenuFlyoutItem
             {
-                GroupName = "LiveLine", Text = string.IsNullOrWhiteSpace(line.SourceName) ? $"线路 {index + 1}" : $"线路 {index + 1} · {line.SourceName}",
+                GroupName = "LiveLine", Text = string.IsNullOrWhiteSpace(line.SourceName) ? label : $"{label} · {line.SourceName}",
                 IsChecked = ReferenceEquals(line, ViewModel.CurrentLiveChannel)
             };
             item.Click += async (_, _) => await ViewModel.SelectLiveLineAsync(line);

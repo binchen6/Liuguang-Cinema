@@ -69,12 +69,18 @@ try {
     $regressionExitCode = 1
     @('/nologo', '/target:exe', '/nullable:enable', '/langversion:latest',
         ('/out:"{0}"' -f $testBuild), ('/reference:"{0}/TV.dll"' -f $app), ('/reference:"{0}/LibVLCSharp.dll"' -f $app),
+        ('/reference:"{0}/Microsoft.Windows.SDK.NET.dll"' -f $app), ('/reference:"{0}/WinRT.Runtime.dll"' -f $app),
         ('/reference:"{0}/CommunityToolkit.Mvvm.dll"' -f $app)) +
         $references + $torrentReferences + $shaderReferences + ('"{0}/release-regressions.cs"' -f $PSScriptRoot) +
         ('"{0}/playback-stability-regressions.cs"' -f $PSScriptRoot) +
         ('"{0}/av-clock-regressions.cs"' -f $PSScriptRoot) +
         ('"{0}/repository-adaptation-regressions.cs"' -f $PSScriptRoot) +
         ('"{0}/site-link-regressions.cs"' -f $PSScriptRoot) +
+        ('"{0}/progress-sync-regressions.cs"' -f $PSScriptRoot) +
+        ('"{0}/cloud-share-regressions.cs"' -f $PSScriptRoot) +
+        ('"{0}/cloud-directory-paging-regressions.cs"' -f $PSScriptRoot) +
+        ('"{0}/webdav-range-regressions.cs"' -f $PSScriptRoot) +
+        ('"{0}/uz-video-regressions.cs"' -f $PSScriptRoot) +
         ('"{0}/comment-regressions.cs"' -f $PSScriptRoot) +
         ('"{0}/search-regressions.cs"' -f $PSScriptRoot) +
         ('"{0}/desktop-regressions.cs"' -f $PSScriptRoot) +
@@ -87,6 +93,13 @@ try {
     & "$PSScriptRoot/Build-RegressionTool.ps1" -Tool release -Dotnet $dotnet -Compiler (Join-Path $dotnetHome "sdk/$sdk/Roslyn/bincore/csc.dll") -ResponseFile $responseFile -OutputFile $testBuild
     [IO.File]::Copy($testBuild, $assembly, $false)
     try {
+        # The network-capable widget worker checks the same profile as TV.exe.
+        # Only an explicit network test or execution of a selected module needs
+        # a real UI decision. Ordinary regressions and previews stay headless.
+        if ($WidgetModule -or ($VerifyWidgetNetwork -and !$DesktopOnly -and !$PreferencesOnly -and
+            !$RepositoryAdaptationOnly -and !$ShaderOnly -and !$ClockMode -and !$PlaybackStressMedia)) {
+            & "$PSScriptRoot/Read-NoticeFixture.ps1" -AppDirectory $app -Profile $env:TV_DATA_ROOT -Decision Accept
+        }
         $launchArgs = @('exec', '--runtimeconfig', (Join-Path $app 'TV.runtimeconfig.json'),
             '--depsfile', (Join-Path $app 'TV.deps.json'), $assembly, $profile)
         if ($WidgetPath) { $launchArgs += @('--widget-probe', $WidgetPath, [string]$WidgetModule, [string]$WidgetCategory) }

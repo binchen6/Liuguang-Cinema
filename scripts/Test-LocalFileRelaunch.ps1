@@ -122,6 +122,7 @@ namespace TV.TestRelaunch {
 $player = $main = $redirected = $null
 try {
     $player = Start-TestApp $sample
+    & "$PSScriptRoot/Invoke-NoticeUi.ps1" -Process $player -Profile $profile -Decision Accept
     Wait-ForLog $player 'VideoView output attached'
     Wait-ForLog $player 'KeepAwake acquired'
     if (-not (Close-AppMainWindow $player)) { throw 'The local player did not accept the window close request.' }

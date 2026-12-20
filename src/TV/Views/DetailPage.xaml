@@ -81,6 +81,7 @@
             </Setter>
         </Style>
     </Page.Resources>
+    <Grid>
     <ScrollViewer x:Name="DetailScroller" VerticalScrollBarVisibility="Auto" HorizontalScrollMode="Disabled">
         <StackPanel x:Name="PageBody" Spacing="22" Padding="30,6,30,22">
             <Grid x:Name="Stage" ColumnSpacing="20" RowSpacing="0">
@@ -272,6 +273,7 @@
                                 </DataTemplate>
                             </GridView.ItemTemplate>
                         </GridView>
+                        <controls:FeedTopButton Grid.Row="3" Target="{Binding ElementName=EpisodeGrid}" />
                         <TextBlock x:Name="NothingFound" Grid.Row="3" Text="没有匹配的分集" Visibility="Collapsed" Style="{StaticResource SecondaryText}" />
                         <ListView x:Name="SourceList" Grid.Row="3" SelectionMode="Single" IsItemClickEnabled="True"
                                   ItemsSource="{Binding DetailSources}" ItemClick="OnSourcePicked"
@@ -289,9 +291,12 @@
                                 </DataTemplate>
                             </ListView.ItemTemplate>
                         </ListView>
+                        <controls:FeedTopButton Grid.Row="3" Target="{Binding ElementName=SourceList}" />
                         <StackPanel Grid.Row="4" Spacing="6">
                             <TextBlock Text="{Binding DetailStatus}" Style="{StaticResource BodyText}" MaxLines="3" TextTrimming="CharacterEllipsis"
                                        ToolTipService.ToolTip="{Binding DetailStatus}" TextWrapping="Wrap" Visibility="{Binding DetailStatus, Converter={StaticResource StringToVisibility}}" />
+                            <Button Content="重新读取详情" Click="OnReloadLinkedNotice" Style="{StaticResource SecondaryButtonStyle}"
+                                    Visibility="{Binding HasLinkedNotice, Converter={StaticResource BoolToVisibility}}" />
                             <Button Content="原站分享"
                                     Style="{StaticResource SecondaryButtonStyle}"
                                     HorizontalAlignment="Left"
@@ -396,4 +401,6 @@
             </StackPanel>
         </StackPanel>
     </ScrollViewer>
+    <controls:FeedTopButton Target="{Binding ElementName=DetailScroller}" />
+    </Grid>
 </Page>

@@ -31,6 +31,23 @@ if (args.Length < 2)
 }
 
 Console.OutputEncoding = new UTF8Encoding(false);
+const string AvdOption = "--manifest-avd=";
+const string AdbOption = "--manifest-adb=";
+const string DnsOption = "--manifest-dns=";
+var comparison = args.Any(value => value.StartsWith(AvdOption,StringComparison.Ordinal));
+var resultWriter = Console.Out;
+var diagnostics = Console.Error;
+if (comparison)
+{
+    if (args[0] != "-" || !args.Contains("--manifest-only",StringComparer.Ordinal) ||
+        !args.Contains("--import-stdin",StringComparer.Ordinal) || !Console.IsInputRedirected ||
+        !Console.IsOutputRedirected || args.Skip(2).Any(value => value is not ("--manifest-only" or "--import-stdin" or "--manifest-dns=system" or "--manifest-dns=ali" or "--manifest-dns=dnspod") &&
+            !value.StartsWith(AvdOption,StringComparison.Ordinal) && !value.StartsWith(AdbOption,StringComparison.Ordinal) &&
+            !value.StartsWith("--request-timeout=",StringComparison.Ordinal) && !value.StartsWith("--episode-index=",StringComparison.Ordinal)))
+        return 2;
+    Console.SetOut(TextWriter.Null);
+    Console.SetError(TextWriter.Null);
+}
 Environment.SetEnvironmentVariable("TV_DATA_ROOT", Path.GetFullPath(args[1]));
 AppPaths.EnsureCreated();
 using var services = new AppServices();
@@ -53,17 +70,46 @@ if (args[0] != "-")
 const string ImportOption = "--import=";
 if (args.Contains("--manifest-only",StringComparer.Ordinal))
 {
-    foreach (var option in args.Skip(2).Where(value => value.StartsWith(ImportOption,StringComparison.Ordinal)))
+    var manifestSources = args.Skip(2).Where(value => value.StartsWith(ImportOption,StringComparison.Ordinal)).ToList();
+    if (args.Contains("--import-stdin",StringComparer.Ordinal))
+    {
+        if (manifestSources.Count != 0 || !Console.IsInputRedirected) return 2;
+        Console.InputEncoding = new UTF8Encoding(false,true);
+        var line = Console.ReadLine();
+        if (line is not { Length: > 0 and <= 8192 } || line.Any(char.IsControl) ||
+            !Uri.TryCreate(line, UriKind.Absolute,out var address) || address.Scheme is not ("http" or "https") ||
+            address.UserInfo.Length != 0 || Console.ReadLine() != null) return 2;
+        manifestSources.Add(ImportOption + line);
+    }
+    if (manifestSources.Count != 1) return 2;
+    foreach (var option in manifestSources)
     {
         try
         {
             await config.ImportAsync(option[ImportOption.Length..]);
             var imported = await config.GetImportsAsync();
+            if (comparison)
+            {
+                var serial = args.Single(value => value.StartsWith(AvdOption,StringComparison.Ordinal))[AvdOption.Length..];
+                var adb = args.Single(value => value.StartsWith(AdbOption,StringComparison.Ordinal))[AdbOption.Length..];
+                var androidDns = args.SingleOrDefault(value => value.StartsWith(DnsOption,StringComparison.Ordinal))?[DnsOption.Length..] ?? "system";
+                var delta = await SiteManifestCompare.RunAsync(adb,serial,option[ImportOption.Length..],imported,androidDns);
+                resultWriter.WriteLine(JsonSerializer.Serialize(delta));
+                return 0;
+            }
             Console.WriteLine(JsonSerializer.Serialize(new
             {
                 Groups = imported.Count,
+                Manifest = SourceConfigService.ComputeInventoryFingerprint(
+                    imported.SelectMany(entry => entry.Document.Sites)),
                 Backups = imported.Count(entry => !string.IsNullOrWhiteSpace(entry.BackupUrl)),
                 Sites = imported.Sum(entry => entry.Document.Sites.Count),
+                VideoExtensions = imported.Sum(entry => entry.Document.Sites.Count(site => site.Api == "uz.video")),
+                VideoOmissions = imported.SelectMany(entry => entry.Document.UzVideoExclusions?.AsEnumerable() ?? [])
+                    .GroupBy(pair => pair.Key).ToDictionary(group => group.Key,group => group.Sum(pair => pair.Value)),
+                CatalogTypes = imported.SelectMany(entry => entry.Document.Sites)
+                    .GroupBy(site => site.Type is >= 0 and <= 4 ? site.Type : -1)
+                    .ToDictionary(group => group.Key, group => group.Count()),
                 Lives = imported.Sum(entry => entry.Document.Lives.Count),
                 PlaylistTypes = imported.SelectMany(entry => entry.Document.Lives)
                     .GroupBy(live => string.IsNullOrEmpty(live.Url)
@@ -76,7 +122,8 @@ if (args.Contains("--manifest-only",StringComparer.Ordinal))
         }
         catch (Exception ex)
         {
-            Console.Error.WriteLine("Subscription check failed: " + ex.GetType().Name);
+            if (comparison) diagnostics.WriteLine($"Manifest comparison failed: {SiteManifestCompare.Stage} {ex.GetType().Name}");
+            else Console.Error.WriteLine("Subscription check failed: " + ex.GetType().Name);
             return 1;
         }
     }

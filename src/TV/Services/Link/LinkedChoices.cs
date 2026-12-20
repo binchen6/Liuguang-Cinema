@@ -1,6 +1,7 @@
 using System.Globalization;
 using System.Text.Json;
 using System.Text.RegularExpressions;
+using TV.Services.Cloud;
 using TV.Services.Playback;
 using TV.Services.Vod.Native;
 
@@ -58,8 +59,8 @@ internal static class LinkedChoices
         ["ui.bilibili.favoriteOrder"] = (0, 2),
         ["ui.bilibili.followStatus"] = (0, 3),
         ["vod.recommendations"] = (0, 1),
-        ["cloud.threads"] = (1, 6),
-        ["cloud.chunkMb"] = (1, 8),
+        ["cloud.threads"] = (1, CloudReadAhead.MaxConnections),
+        ["cloud.chunkMb"] = (1, CloudReadAhead.MaxChunkMiB),
         ["aspect"] = (0, 3),
         ["buffer"] = (1, 4),
         ["downloadHeight"] = (0, 8640),

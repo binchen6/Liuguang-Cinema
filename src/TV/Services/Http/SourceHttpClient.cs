@@ -11,7 +11,10 @@ using TV.Services.Playback;
 
 namespace TV.Services.Http;
 
-public sealed record HttpPayload(byte[] Content, string ContentType, Uri FinalUri);
+public sealed record HttpPayload(byte[] Content, string ContentType, Uri FinalUri)
+{
+    internal string? CharacterSet { get; init; }
+}
 public sealed record HttpMediaRange(byte[] Content, long? TotalLength, Uri FinalUri);
 public sealed record HttpExchangeResult(HttpPayload Payload, HttpStatusCode StatusCode, IReadOnlyList<string> SetCookies, bool HasCloudflareChallenge);
 
@@ -272,6 +275,31 @@ public sealed class SourceHttpClient : IDisposable
     private static string[] ReadSetCookies(HttpResponseMessage response) =>
         response.Headers.TryGetValues("Set-Cookie", out var values) ? values.ToArray() : [];
 
+    // A user-entered answer belongs to one page. Do not replay the form, follow an
+    // arbitrary redirect or let a stale saved session override the new browser state.
+    internal async Task<HttpExchangeResult> SendVerificationAsync(Uri origin, Uri target,
+        IReadOnlyDictionary<string, string> headers, IReadOnlyList<KeyValuePair<string, string>>? fields,
+        int maxBytes, CancellationToken token)
+    {
+        if (!SiteVerification.SameOrigin(origin, target))
+            throw new InvalidDataException("验证地址与原站不符。");
+        using var timeout = CancellationTokenSource.CreateLinkedTokenSource(token);
+        timeout.CancelAfter(TimeSpan.FromSeconds(10));
+        using var form = fields is null ? null : new FormUrlEncodedContent(fields);
+        using var response = await SendWithSessionAsync(_client, form is null ? HttpMethod.Get : HttpMethod.Post,
+            target, headers, form, timeout.Token, addDefaultReferer: false, allowSession: false).ConfigureAwait(false);
+        if (MediaRequestHeaders.IsRedirect(response.StatusCode) &&
+            (form is null || response.Headers.Location is not { } location ||
+             !SiteVerification.SameOrigin(origin, MediaRequestHeaders.RedirectTarget(target, location))))
+            throw new InvalidDataException("需在原站页面完成验证。");
+        var payload = await ReadPayloadAsync(response, target, maxBytes, timeout.Token).ConfigureAwait(false);
+        if (!SiteVerification.SameOrigin(origin, payload.FinalUri))
+            throw new InvalidDataException("验证响应与原站不符。");
+        var challenged = response.Headers.TryGetValues("cf-mitigated", out var values) &&
+            values.Any(value => value.Contains("challenge", StringComparison.OrdinalIgnoreCase));
+        return new HttpExchangeResult(payload, response.StatusCode, ReadSetCookies(response), challenged);
+    }
+
     private static async Task<HttpPayload> ReadPayloadAsync(HttpResponseMessage response, Uri fallbackUri, int maxBytes, CancellationToken token)
     {
         if (response.Content.Headers.ContentLength > maxBytes) throw new InvalidDataException("响应内容超过允许大小。");
@@ -286,7 +314,8 @@ public sealed class SourceHttpClient : IDisposable
             if (memory.Length + read > maxBytes) throw new InvalidDataException("响应内容超过允许大小。");
             await memory.WriteAsync(buffer.AsMemory(0, read), token).ConfigureAwait(false);
         }
-        return new HttpPayload(memory.ToArray(), response.Content.Headers.ContentType?.MediaType ?? string.Empty, response.RequestMessage?.RequestUri ?? fallbackUri);
+        return new HttpPayload(memory.ToArray(), response.Content.Headers.ContentType?.MediaType ?? string.Empty,
+            response.RequestMessage?.RequestUri ?? fallbackUri) { CharacterSet = response.Content.Headers.ContentType?.CharSet };
     }
 
     internal async Task<string?> ProbeMediaTypeAsync(Uri uri, IReadOnlyDictionary<string, string> headers, CancellationToken token)

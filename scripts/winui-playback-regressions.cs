@@ -470,6 +470,11 @@ public sealed partial class MainWindow
         var root = Environment.GetEnvironmentVariable("TV_DATA_ROOT");
         if (string.IsNullOrEmpty(root) || !File.Exists(Path.Combine(root, "winui-qa.fixture"))) return;
         var key = Environment.GetEnvironmentVariable("TV_QA_SITE");
+        if (key is "LinkedInteraction" or "LinkedInteractionExpiry")
+        {
+            await CheckLinkedInteractionAsync(root,key == "LinkedInteractionExpiry");
+            return;
+        }
         if (key == "SeedVerification")
         {
             await CheckSeedVerificationAsync(root);
@@ -600,13 +605,16 @@ public sealed partial class MainWindow
             }
             if (origin is not null)
             {
-                var url = pairedCast
-                    ? new Uri(Environment.GetEnvironmentVariable("TV_QA_MEDIA")!).AbsoluteUri
-                    : origin.SlowHls ? services.Cloud.ProxyMedia(new CloudPlayResult(origin.Url, new Dictionary<string, string>(), "application/vnd.apple.mpegurl"))
-                    : services.Cloud.ProxyMedia(new CloudPlayResult(origin.Url, new Dictionary<string, string>(), "video/mp4")
-                    { UseBoundedRanges = true });
-                var request = new PlaybackRequest { Kind = PlaybackKind.Vod, Title = "QA Range", Url = url,
-                    SiteKey = pairedCast ? "local" : "CloudFixture", VodId = id };
+                var request = pairedCast
+                    ? TV.Services.Library.LocalMediaService.OpenChosenFile(Environment.GetEnvironmentVariable("TV_QA_MEDIA")!, "QA Range", "")
+                    : new PlaybackRequest
+                    {
+                        Kind = PlaybackKind.Vod, Title = "QA Range", SiteKey = "CloudFixture", VodId = id,
+                        Url = origin.SlowHls ? services.Cloud.ProxyMedia(new CloudPlayResult(origin.Url, new Dictionary<string, string>(), "application/vnd.apple.mpegurl"))
+                            : services.Cloud.ProxyMedia(new CloudPlayResult(origin.Url, new Dictionary<string, string>(), "video/mp4")
+                            { UseBoundedRanges = true })
+                    };
+                var url = request.Url;
                 if ((memory && hover || systemClock) && !pairedCast && !playerLayout && !lineRecovery &&
                     Environment.GetEnvironmentVariable("TV_QA_SPLIT_CLOCK") is { } network &&
                     network is "steady" or "short" or "long" or "early" or "audio" or "jitter" or "outage")

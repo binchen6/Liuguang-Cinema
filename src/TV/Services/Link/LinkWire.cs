@@ -26,10 +26,9 @@ internal static class LinkWire
         if (size <= 0 || size > limit) throw new InvalidDataException("联动消息长度超限。");
         var data = GC.AllocateUninitializedArray<byte>(size);
         await stream.ReadExactlyAsync(data, token).ConfigureAwait(false);
-        using var document = JsonDocument.Parse(data, new JsonDocumentOptions { MaxDepth = 24 });
-        var root = document.RootElement;
+        var root = JsonElement.Parse(data, new JsonDocumentOptions { MaxDepth = 24 });
         if (root.ValueKind != JsonValueKind.Object) throw new InvalidDataException("联动消息无效。");
-        return root.Clone();
+        return root;
     }
 
     internal static async Task WriteAsync(Stream stream, object message, CancellationToken token)

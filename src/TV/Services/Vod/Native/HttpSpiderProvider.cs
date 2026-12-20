@@ -1,12 +1,13 @@
 using System.Globalization;
 using System.Text.Json;
 using TV.Models;
+using TV.Services.Cloud;
 using TV.Services.Http;
 using TV.Services.Spider;
 
 namespace TV.Services.Vod.Native;
 
-public sealed class HttpSpiderProvider(SourceHttpClient http) : INativePlaybackProvider
+public sealed class HttpSpiderProvider(SourceHttpClient http) : IQualityVodProvider
 {
     public static bool Supports(SourceSite site) => ResolveBaseUrl(site) is not null;
 
@@ -70,7 +71,11 @@ public sealed class HttpSpiderProvider(SourceHttpClient http) : INativePlaybackP
         (await GetAsync(site, cancellationToken, ("ac", "detail"), ("ids", id)).ConfigureAwait(false)).List.FirstOrDefault()
         ?? throw new InvalidDataException("站点未返回视频详情。");
 
-    public async Task<SpiderPlayResult> ResolvePlayAsync(SourceSite site, string flag, string id, CancellationToken token)
+    public Task<SpiderPlayResult> ResolvePlayAsync(SourceSite site, string flag, string id, CancellationToken token) =>
+        ResolvePlayAsync(site, flag, id, new QualityOption("自动", 0), false, token);
+
+    public async Task<SpiderPlayResult> ResolvePlayAsync(SourceSite site, string flag, string id, QualityOption quality,
+        bool forDownload, CancellationToken token)
     {
         if (PlayUrlResolver.IsDirectMediaUrl(id) && Uri.TryCreate(id, UriKind.Absolute, out var target) &&
             MediaRequestHeaders.IsHttpAddress(target) && ResolveBaseUrl(site) is { } httpEndpoint)
@@ -82,6 +87,9 @@ public sealed class HttpSpiderProvider(SourceHttpClient http) : INativePlaybackP
         }
         var raw = await RequestAsync(site, [("play", id), ("flag", flag)], token).ConfigureAwait(false);
         using var document = JsonDocument.Parse(raw);
+        if (CloudEpisodeReference.Parse(id, flag) is { } episode &&
+            CloudPlayerReply.SiteMedia(document.RootElement, episode.Provider, episode.FileId, quality, forDownload) is { } result)
+            return result;
         return SpiderVodClient.ReadPlayResult(document.RootElement);
     }
 

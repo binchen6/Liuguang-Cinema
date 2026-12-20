@@ -116,6 +116,7 @@ if (!args.Contains("--widgets-only", StringComparer.Ordinal))
     DesktopRegressions.Run(Check);
     if (args.Contains("--desktop-only", StringComparer.Ordinal))
     {
+        await ManualVerificationChecks.RunAsync(database, Check);
         Console.WriteLine($"{checks} desktop checks passed");
         return;
     }
@@ -536,8 +537,9 @@ var original = new QualityOption("原画", -1) { IsOriginal = true };
 var small = new CloudFile(CloudProviderKind.UC, "drive", "one", "", "sample.mp4", 7 * CloudFixture.MiB);
 var normal = await uc.PlayAsync(small, original);
 Check(normal.Url == "https://cdn.uc.cn/original.mp4" && normal.Notice is null, "UC serves an available original");
-Check(fixture.LastDownloadCookie == "fixture=first" && normal.Headers["Cookie"] == "fixture=first", "Media uses its own request cookie");
-Check(fixture.LastTranscodeCookie == "fixture=rotated", "Cookie rotation is used by the next API call");
+Check(fixture.LastDownloadCookie == "fixture=first" && normal.Headers["Cookie"] == "fixture=rotated" &&
+      fixture.LastProbeCookie == "fixture=rotated", "UC media and its bounded probe use the download response cookie");
+Check(fixture.LastTranscodeCookie == "fixture=first", "A download-only rotation never changes the next account API call");
 
 fixture.Mode = "clip";
 var smallWithPromo = small with { Size = 20 * CloudFixture.MiB };
@@ -1795,9 +1797,39 @@ Check(compatibleHls is { Range: HlsVideoRange.Sdr, VariantCount: 2 } && compatib
           seriesVod.PlayUrl.Contains("mediaserver://", StringComparison.Ordinal),
         "Emby series resolves multi-season episodes into native VodItem with mediaserver:// URIs");
     var epUri = seriesVod.PlayUrl.Split('#')[0].Split('$')[1];
-    var epResolved = await msService.ResolveMediaServerUriAsync(new PlaybackRequest { Kind = PlaybackKind.Vod, Title = seriesVod.Name, Url = epUri });
+    var serverEpisode = new PlaybackRequest { Kind = PlaybackKind.Vod, Title = seriesVod.Name, Url = epUri,
+        SiteKey = seriesVod.SiteKey, VodId = seriesVod.Id, Item = seriesVod, Lines = PlaybackParsing.ParseLines(seriesVod) };
+    var epResolved = await msService.ResolveMediaServerUriAsync(serverEpisode);
     Check(epResolved.Url.Contains("/Videos/ep-101/stream", StringComparison.Ordinal) && epResolved.Subtitles.Count == 1,
         "Emby mediaserver:// episode URI resolves to direct stream plus external subtitle tracks");
+    static async Task<bool> ServerDeniedAsync(Func<Task> open)
+    {
+        try { await open(); return false; }
+        catch (Exception error) when (error is InvalidDataException or InvalidOperationException or MediaServerAuthException) { return true; }
+    }
+    static PlaybackRequest SavedServerFile(PlaybackRequest file)
+    {
+        var row = new HistoryEntry { Id = DatabaseService.GetRequestId(file), RequestJson = JsonSerializer.Serialize(file, JsonUtil.Options),
+            PositionMs = 12000, DurationMs = 90000 };
+        return row.CreateResumeRequest() ?? throw new InvalidDataException("Server history did not restore");
+    }
+    var borrowedEpisode = serverEpisode.Copy();
+    borrowedEpisode.SiteKey = "cms";
+    var remoteEpisode = serverEpisode.Copy();
+    remoteEpisode.Item = seriesVod.Copy();
+    remoteEpisode.Item.FromLinkedDevice = true;
+    Check(await ServerDeniedAsync(() => msService.ResolveMediaServerUriAsync(borrowedEpisode)) &&
+        await ServerDeniedAsync(() => msService.ResolveMediaServerUriAsync(remoteEpisode)) &&
+        await ServerDeniedAsync(() => msService.ResolveMediaServerUriAsync(new PlaybackRequest { Kind = PlaybackKind.Vod, Url = epUri })),
+        "An episode URI alone, an unrelated site or a phone result cannot borrow a server login");
+    var savedEpisode = SavedServerFile(serverEpisode);
+    Check((await msService.ResolveMediaServerUriAsync(savedEpisode)).StartPositionMs == 12000,
+        "A saved series retains its exact server, episode and resume position");
+    var savedDirect = SavedServerFile(await msService.CreatePlaybackRequestAsync(embySaved, embyPage.Items.Single(item => !item.IsSeries)));
+    savedDirect.Url = "http://127.0.0.1:1/expired";
+    var restoredMovie = await msService.ResolveSavedFileAsync(savedDirect, default);
+    Check(restoredMovie.StartPositionMs == 12000 && restoredMovie.Url.Contains("/Videos/mov-1/stream", StringComparison.Ordinal),
+        "A direct Emby history entry is reissued from its original item instead of an expired proxy");
 
     // 2b. Jellyfin API Key auth + Browse
     var jfDraft = new MediaServerConfig { Kind = MediaServerKind.Jellyfin, Name = "客厅 Jellyfin", Address = "http://jellyfin.example.invalid:8096", UseApiKey = true };
@@ -1809,6 +1841,11 @@ Check(compatibleHls is { Range: HlsVideoRange.Sdr, VariantCount: 2 } && compatib
     var jfPage = await msService.BrowseAsync(jfSaved, null, "星际", 0, 20);
     Check(jfPage.Items.Count == 1 && jfPage.Items[0].Title == "星际穿越",
         "Jellyfin paginated catalog and search return matching metadata");
+    var declaredAccount = jfDraft.Copy();
+    declaredAccount.Username = "missing";
+    Check(!(await msService.TestConnectionAsync(declaredAccount, "jf-api-key-99")).Ok &&
+        await ServerDeniedAsync(() => msService.CreatePlaybackRequestAsync(jfSaved, seriesItem)),
+        "An unknown API-key username cannot silently become the first user or open a different server's catalog row");
 
     // 2c. WebDAV PROPFIND, Chinese/special-char RFC 3986 encoding, auto sidecar subtitle matching & 401 auth handling
     var encodedUri = MediaServerService.BuildWebDavUri("https://dav.example.invalid/dav", "电影/三体 #1 [4K]");
@@ -1830,6 +1867,19 @@ Check(compatibleHls is { Range: HlsVideoRange.Sdr, VariantCount: 2 } && compatib
     var davPlay = await msService.CreatePlaybackRequestAsync(davSaved, davRoot.Items[1]);
     Check(davPlay.Url.Contains("%E4%B8%89%E4%BD%93", StringComparison.Ordinal) && davPlay.Subtitles.Count == 1,
         "WebDAV playback request preserves encoded media URL and attaches matched sidecar subtitles");
+    var davReplay = SavedServerFile(davPlay);
+    davReplay.Url = "http://127.0.0.1:1/expired";
+    var restoredDav = await msService.ResolveSavedFileAsync(davReplay, default);
+    Check(restoredDav.Url == davPlay.Url && restoredDav.Subtitles.SequenceEqual(davPlay.Subtitles) && restoredDav.StartPositionMs == 12000,
+        "WebDAV resume re-reads the selected file and matching subtitles without trusting a stale loopback proxy");
+    davReplay.VodId = "https://dav.example.invalid/another/file.mkv";
+    Check(await ServerDeniedAsync(() => msService.ResolveSavedFileAsync(davReplay, default)),
+        "A WebDAV replay cannot leave the configured library root");
+    var newDavOwner = davSaved.Copy();
+    newDavOwner.Address += "/different";
+    Check(!MediaServerService.CanReuseLogin(davSaved, newDavOwner) && !(await msService.TestConnectionAsync(newDavOwner)).Ok &&
+        await ServerDeniedAsync(() => msService.SaveServerAsync(newDavOwner)),
+        "Testing and saving a changed endpoint cannot use an encrypted password from a different service path");
 
     // 2d. NAS SMB/UNC normalization, real folder browsing & pagination, and SQLite settings retention
     Check(NasShareConnector.NormalizePath("smb://192.168.1.10/Movies/4K/") == @"\\192.168.1.10\Movies\4K" &&
@@ -1846,9 +1896,60 @@ Check(compatibleHls is { Range: HlsVideoRange.Sdr, VariantCount: 2 } && compatib
     Check(nasTest.Ok, "NAS share validation confirms directory readability");
     var nasSaved = await msService.SaveServerAsync(nasDraft);
     var nasPage = await msService.BrowseAsync(nasSaved, null, null, 0, 20);
+    var nasSelection = await msService.CreatePlaybackRequestAsync(nasSaved, nasPage.Items[1]);
+    var nasSubPage = await msService.BrowseAsync(nasSaved, nasSubDir);
+    var nasChild = await msService.CreatePlaybackRequestAsync(nasSaved, nasSubPage.Items.Single());
     Check(nasPage.Items.Count == 2 && nasPage.Items[0].IsFolder && nasPage.Items[1].Title == "沙丘2" &&
-          await msService.IsAllowedNasPathAsync(Path.Combine(nasSubDir, "三体.S01E05.mkv")),
+          await msService.IsAllowedNasPathAsync(nasChild),
         "NAS browsing lists subfolders and supported media files and authorizes configured NAS playback paths");
+    var switchedNas = nasChild.Copy();
+    switchedNas.SiteKey = seriesVod.SiteKey;
+    Check(await msService.IsAllowedNasPathAsync(SavedServerFile(nasChild)) &&
+        !await msService.IsAllowedNasPathAsync(switchedNas) &&
+        await ServerDeniedAsync(() => msService.CreatePlaybackRequestAsync(nasSaved, davRoot.Items[1])),
+        "NAS history uses its own library, never a similarly named or unrelated service");
+    var narrowedNas = nasSaved.Copy();
+    narrowedNas.RootPath = "剧集";
+    narrowedNas.Name = "剧集库";
+    Check((await msService.SaveServerAsync(narrowedNas)).Id == nasSaved.Id &&
+        !await msService.IsAllowedNasPathAsync(nasSelection) && await msService.IsAllowedNasPathAsync(nasChild),
+        "Renaming or narrowing a NAS keeps its identity and immediately enforces the new root");
+
+    // Hold one old reauthentication response until a new password has been saved.
+    var oldEmby = embySaved.Copy();
+    var lateAuth = new TaskCompletionSource<HttpResponseMessage>(TaskCreationOptions.RunContinuationsAsynchronously);
+    msFixture.ExpireNextEmbyToken = true;
+    msFixture.DelayAuthorization = lateAuth;
+    var staleLogin = msService.GetViewsAsync(oldEmby);
+    MediaServerConfig refreshedServer;
+    try
+    {
+        await msFixture.AuthorizationStarted.Task.WaitAsync(TimeSpan.FromSeconds(5));
+        refreshedServer = await msService.SaveServerAsync(embySaved, "replacement", "refreshed");
+    }
+    finally
+    {
+        msFixture.DelayAuthorization = null;
+        lateAuth.TrySetResult(new HttpResponseMessage(HttpStatusCode.OK)
+        {
+            Content = new StringContent("""{"AccessToken":"late","User":{"Id":"u-emby"}}""", Encoding.UTF8, "application/json")
+        });
+    }
+    Check(await ServerDeniedAsync(() => staleLogin) && refreshedServer.Id == embySaved.Id &&
+        (await msService.FindServerAsync(embySaved.Id))?.ProtectedToken == refreshedServer.ProtectedToken,
+        "A delayed session refresh cannot replace a new same-account login");
+    var changedAccount = refreshedServer.Copy();
+    changedAccount.Username = "other";
+    changedAccount.UserId = "u-other";
+    var changedServer = await msService.SaveServerAsync(changedAccount, "new-account", "new-session");
+    Check(changedServer.Id != embySaved.Id && await msService.FindServerAsync(embySaved.Id) == null &&
+        await ServerDeniedAsync(() => msService.ResolveMediaServerUriAsync(savedEpisode)) &&
+        await ServerDeniedAsync(() => msService.ResolveSavedFileAsync(savedDirect, default)),
+        "Changing accounts invalidates old episode and single-file histories without deleting them");
+    Check(await ServerDeniedAsync(() => msService.SaveDraftAsync(oldEmby, null, "late", oldEmby, default)) &&
+        await msService.FindServerAsync(oldEmby.Id) == null &&
+        (await msService.FindServerAsync(changedServer.Id))?.ProtectedToken == changedServer.ProtectedToken,
+        "An old edit dialog cannot revive a removed server or replace the newly selected account");
     Check(DatabaseService.IsUserDataSetting(MediaServerService.ConfigSettingKey),
         "Resetting custom settings retains configured self-hosted media libraries and encrypted credentials");
 
@@ -3186,6 +3287,53 @@ using (var cmsHttp = new SourceHttpClient(variations))
         CmsPayload.ReadJson("""{"success":false,"list":[]}""") == null && CmsPayload.ReadJson("""[{"id":12}]""") == null &&
         CmsPayload.ReadJson("""{"data":[{"vod_id":9,"vod_name":"样本"}]}""")?.List.Single().Id == "9",
         "Public and local CMS ingestion rejects error envelopes and unrelated arrays");
+    var encodedCms = JsonSerializer.Serialize(new
+    {
+        type_list = new[] { new { type_id = 6, type_name = "剧集" } }, totalCount = 22,
+        data = JsonSerializer.Serialize(new { page_size = 10, result = new { current_page = 2,
+            search_list = """[{"vod_id":77,"vod_name":"片名"}]""" } })
+    });
+    var decodedCms = CmsPayload.ReadJson(encodedCms);
+    Check(decodedCms is { Page: 2, PageCount: 3 } && decodedCms.List.Single().Id == "77" &&
+        decodedCms.Categories.Single().Id == "6",
+        "CMS combines bounded JSON list and envelope strings with their own category and paging data");
+    Check(CmsPayload.ReadJson("""{"list":[],"data":{"list":[{"vod_id":"wrong"}]}}""")?.List.Count == 0 &&
+        CmsPayload.ReadJson("""{"data":{"status":"denied","result":{"list":[]}}}""") is null &&
+        CmsPayload.ReadJson("""{"result":{"data":{"code":-1,"list":[]}}}""") is null &&
+        CmsPayload.ReadJson("""{"search_list":[{"id":"not-a-video"}]}""") is null &&
+        CmsPayload.ReadJson("""{"data":{"result":{"data":{"result":{"data":{"list":[]}}}}}}""") is null &&
+        CmsPayload.ReadJson(JsonSerializer.Serialize(new { data = new string(' ', 512 * 1024) + encodedCms })) is null &&
+        CmsPayload.ReadJson("""{"result":"   "}""") is null,
+        "CMS keeps explicit empty lists and refuses failed, unrelated, oversized or too-deep wrappers");
+    using var cmsFilterRuntime = new SpiderRuntime(database);
+    using var cmsFilterRouter = new VodClientRouter(feedClient,new SpiderVodClient(cmsFilterRuntime),new NativeVodProviderRouter([]));
+    var filterFeed = new SourceSite { Key = "cms-filter", Name = "筛选", Type = 1,
+        Api = "https://catalog.example.invalid/filter?key=base&a%63=old&PG=0&y%65ar=1998" };
+    var cmsFilters = new Dictionary<string,string> { ["year"] = "2026", ["area"] = "A & B", ["key"] = "other",
+        ["ac"] = "other", ["t"] = "wrong", ["pg"] = "0", ["lang"] = "x\n" };
+    var filteredCms = await cmsFilterRouter.GetCategoryAsync(filterFeed,"6",1,cmsFilters,CancellationToken.None);
+    Check(cmsFilterRouter.CanFilterCategory(filterFeed) &&
+        variations.Query == "?key=base&ac=videolist&pg=1&t=6&year=2026&area=A%20%26%20B" &&
+        filteredCms.Filters.GetProperty("6").GetArrayLength() == 1 &&
+        filteredCms.Filters.GetProperty("6")[0].GetProperty("value")[1].GetProperty("v").GetString() == "2026" &&
+        !filteredCms.Filters.TryGetProperty("other",out _),
+        "Desktop CMS forwards only safe category filters and scopes a flat response to the requested category");
+    cmsFilters["year"] = "2025";
+    await cmsFilterRouter.GetCategoryAsync(filterFeed,"6",1,cmsFilters,CancellationToken.None);
+    Check(variations.Query.Contains("year=2025",StringComparison.Ordinal) &&
+        CmsPayload.BindFilters(JsonSerializer.SerializeToElement(Array.Empty<object>()),"6").GetProperty("6").GetArrayLength() == 0 &&
+        CmsPayload.BindFilters(JsonSerializer.SerializeToElement(new[] { new { key="year" } }),"6").ValueKind == JsonValueKind.Undefined,
+        "Changing CMS filters bypasses a stale page, while only an explicit empty selection clears known groups");
+    var scopedCmsGroups = CmsPayload.CategoryFilters(JsonSerializer.SerializeToElement(new
+    {
+        own = new[] { new { key = "class", value = new[] { new { n = "剧集", v = "drama" } } } },
+        other = new[] { new { key = "ac", value = new[] { new { n = "动作", v = "other" } } } }
+    }), null);
+    filterFeed.Filterable = 0;
+    Check(!cmsFilterRouter.CanFilterCategory(filterFeed) &&
+        !scopedCmsGroups.TryGetProperty("other",out _) &&
+        scopedCmsGroups.GetProperty("own")[0].GetProperty("value")[0].GetProperty("v").GetString() == "",
+        "Declared CMS filters leave the first query unfiltered and respect disabled or unsupported controls");
     var rss = CmsClient.ParseXml("""
         <rss xmlns="urn:fixture"><class><ty id="9">旅行</ty></class>
         <list page="3" pagesize="10" total="44">
@@ -3283,6 +3431,7 @@ Check(TV.Controls.SiteVerificationDialog.CookieCollectionUri(requested).Absolute
 Check(SiteSessionStore.MergeCookies("clearance=old; theme=dark", ["clearance=deleted; Max-Age=0"]) == "theme=dark" &&
       SiteSessionStore.MergeCookies("clearance=old", ["clearance=; Path=/"]) == string.Empty,
     "Verification cookie merging removes deleted and expired credentials instead of resurrecting stale sessions");
+await ManualVerificationChecks.RunAsync(database, Check);
 using (var empty360Handler = new StaticTextFixture("{\"data\":[]}"))
 using (var empty360Http = new SourceHttpClient(empty360Handler))
 {
@@ -4410,6 +4559,24 @@ Check(!opticsCs.Contains("玻璃光效初始化", StringComparison.Ordinal) &&
           siblingReq.Lines[0].Episodes[2].Name == "Show EP10" &&
           siblingReq.EpisodeIndex == 1,
         "LocalMediaService.CreateRequest auto-builds naturally sorted sibling playlist with accurate active index");
+    var fileSelection = siblingReq.Copy();
+    fileSelection.Url = new Uri(ep10).AbsoluteUri;
+    Check(fileSelection.HasLocalAccess && siblingReq.HasLocalAccess, "A copy can select another member of the original playlist");
+    fileSelection.Url = new Uri(nonMedia).AbsoluteUri;
+    Check(!fileSelection.HasLocalAccess, "Changing the local URI cannot open a file outside the original selection");
+    var localDetailItem = new VodItem { Id = ep2, SelectedLocalPath = ep2, SiteKey = "local", SiteName = "本地媒体",
+        PlayFrom = "本地文件", PlayUrl = LocalMediaService.DetailPlayUrl(siblingReq.Url) };
+    siblingReq.Item = localDetailItem;
+    var selectedHistory = new HistoryEntry { Id = DatabaseService.GetRequestId(siblingReq), RequestJson = JsonSerializer.Serialize(siblingReq, JsonUtil.Options) };
+    var selectedResume = selectedHistory.CreateResumeRequest();
+    Check(selectedHistory.ReadRequest() is { HasLocalAccess: false, Item.IsLocalSelection: false } &&
+        selectedResume is { HasLocalAccess: true, Item.IsLocalSelection: true } && selectedResume.SelectedLocalFiles?.Count == 3,
+        "Only a validated legacy library record restores the selected file, its detail and the original sibling list");
+    localDetailItem.FromLinkedDevice = true;
+    selectedHistory.RequestJson = JsonSerializer.Serialize(siblingReq, JsonUtil.Options);
+    Check(selectedHistory.CreateResumeRequest() == null && !siblingReq.HasLocalAccess &&
+        VodClientRouter.DesktopCard(localDetailItem) is { SiteKey: "", SelectedLocalPath: null },
+        "A linked or external card cannot impersonate a local file even with matching metadata");
 
     // Items 5 & 6: VideoColorRestorer LUT accuracy, SmartPlaybackOrchestrator cross-feature synergy, & pooled buffers
     var maxPqErr = 0.0;
@@ -6332,6 +6499,172 @@ sealed class SiteSessionCaptureFixture : HttpMessageHandler
     }
 }
 
+static class ManualVerificationChecks
+{
+    internal static async Task RunAsync(DatabaseService database, Action<bool, string> check)
+    {
+        var page = new Uri("https://verify.example.invalid/search?q=film");
+        var other = new Uri("https://elsewhere.example.invalid/");
+        HttpExchangeResult Reply(string body, Uri? uri = null) =>
+            new(new HttpPayload(Encoding.UTF8.GetBytes(body), "text/html", uri ?? page), HttpStatusCode.OK, [], false);
+        bool Verified(string body, Uri? uri = null) => NativeSiteToolkit.IsVerifiedResponse(page, Reply(body, uri));
+        foreach (var widget in new[] { "cf-turnstile", "g-recaptcha", "h-captcha", "geetest", "nc_wrapper" })
+        {
+            var challenge = $"<html><title>人机验证</title><body><div class='{widget}'></div></body></html>";
+            check(NativeSiteToolkit.IsBrowserChallenge(Reply(challenge), challenge) && !Verified(challenge),
+                $"Manual verification recognizes the {widget} challenge page without accepting its HTTP 200");
+        }
+        const string normal = "<html><body><script src='/captcha.js'></script><main>影片</main></body></html>";
+        check(!NativeSiteToolkit.IsBrowserChallenge(Reply(normal), normal) && Verified(normal) &&
+              !Verified(normal, new Uri(page, "/")) && !Verified(normal, new Uri(page, "?q=other")) &&
+              !Verified(normal, new Uri("http://verify.example.invalid/search?q=film")) && !Verified(normal, other),
+            "A shared captcha script alone does not trigger a challenge and no other page can stand in for the original query");
+        check(!Verified("") && !Verified("access denied") && !Verified("<title>Just a moment</title>") &&
+              !Verified("<form><img src='include/vdimgck.php'></form>") && !Verified("""{"code":4001}""") &&
+              !Verified("""{"code":-352}""") && !Verified("""{"code":0,"data":{"v_voucher":"pending"}}""") &&
+              !Verified("""{"success":false}""") && !Verified("{") && Verified("""{"code":0,"data":[]}"""),
+            "Challenge, denial, malformed JSON and empty bodies do not become verified sessions");
+        check(!SiteVerification.IsTarget(new Uri("https://user@verify.example.invalid/")) &&
+              !SiteVerification.IsTarget(new Uri("file:///C:/example")) && !SiteVerification.IsTarget(new Uri("https://localhost/")) &&
+              !SiteVerification.IsTarget(new Uri("http://127.0.0.1/")) &&
+              !SiteVerification.SameOrigin(page, new Uri("https://verify.example.invalid:8443/")) &&
+              !SiteVerification.SameOrigin(page, new Uri("https://www.verify.example.invalid/")),
+            "Manual verification does not open files, local addresses or credentials and never shares authorization across ports or sibling hosts");
+        check(TV.Controls.SiteVerificationDialog.ParseUserAgentScriptResult("\"Browser\\r\\nInjected\"", "Fallback/1") == "Fallback/1" &&
+              SiteSessionStore.VerificationHeader(page, "session=abc\r\nbad=1") == "" &&
+              SiteSessionStore.VerificationHeader(new Uri("https://www.bilibili.com/"), "buvid4=guest; SESSDATA=fixture; bili_jct=fixture") == "buvid4=guest",
+            "Verification rejects injected header lines and excludes Bilibili account fields on all of its browser hosts");
+        check(SiteVerification.BrowserExpiry(true, -1) == null &&
+              SiteVerification.BrowserExpiry(false, 1800000000.5) == DateTimeOffset.FromUnixTimeSeconds(1800000000) &&
+              SiteVerification.BrowserExpiry(false, double.NaN) == DateTimeOffset.UnixEpoch,
+            "WinRT cookie expiry is in Unix seconds and an invalid expiry is not treated as an unlimited session");
+        var api = new Uri(BilibiliAccountService.Api);
+        const string login = "SESSDATA=host";
+        const string imported = "SESSDATA=external; DedeUserID=123; bili_jct=external";
+        const string browser = "buvid3=verified; SESSDATA=not-login; bili_jct=not-consent";
+        check(BilibiliVodProvider.AccountHeader(login, imported, browser) == "buvid3=verified; SESSDATA=host" &&
+              BilibiliVodProvider.AccountHeader(null, imported, null) == imported &&
+              BilibiliVodProvider.AccountHeader(null, null, browser) == "buvid3=verified" &&
+              BilibiliVodProvider.AccountHeader(null, "https://elsewhere.example.invalid/", null) == null,
+            "A host login and imported credentials cannot mix, and verification alone never restores a signed-out account");
+        var now = DateTimeOffset.UtcNow;
+        var grant = new SiteSession(SiteSessionStore.NormalizeOrigin(api), browser, "CheckedBrowser/1", now, now.AddMinutes(5));
+        var read = BilibiliAccountService.AccountHeaders(new Uri(api, "/x/v3/fav/folder/created/list-all"), login, grant);
+        var write = BilibiliAccountService.AccountHeaders(new Uri(api, "/x/v2/history/report"), login + "; bili_jct=approved", grant);
+        var passport = BilibiliAccountService.AccountHeaders(new Uri("https://passport.bilibili.com/x/passport-login/web/qrcode/generate"), login, grant);
+        check(read["User-Agent"] == "CheckedBrowser/1" && read["Cookie"] == "buvid3=verified; SESSDATA=host" &&
+              write["Cookie"] == "buvid3=verified; SESSDATA=host; bili_jct=approved" && write["User-Agent"] == "CheckedBrowser/1" &&
+              !passport.ContainsKey("User-Agent") && !passport.ContainsKey("Cookie"),
+            "Private reads and approved writes keep the proper API fingerprint while QR creation remains isolated");
+        var expired = BilibiliAccountService.AccountHeaders(api, login, grant with { ExpiresAt = now.AddSeconds(-1) });
+        var wrong = BilibiliAccountService.AccountHeaders(api, login, grant with { Origin = SiteSessionStore.NormalizeOrigin(other) });
+        var refused = false;
+        try { BilibiliAccountService.AccountHeaders(new Uri("https://api.bilibili.com.example.invalid/"), login, grant); }
+        catch (InvalidDataException) { refused = true; }
+        check(refused && expired["Cookie"] == login && wrong["Cookie"] == login &&
+              !expired.ContainsKey("User-Agent") && !wrong.ContainsKey("User-Agent"),
+            "Expired, wrong-origin and lookalike grants cannot supply an API cookie or user agent");
+        bool Blocked(string json)
+        {
+            using var reply = JsonDocument.Parse(json);
+            return BilibiliAccountService.NeedsVerification(reply.RootElement);
+        }
+        check(Blocked("""{"code":-352}""") && Blocked("""{"code":-412}""") &&
+              Blocked("""{"code":0,"data":{"v_voucher":"required"}}""") &&
+              Blocked("""{"code":0,"v_voucher":"required"}""") &&
+              Blocked("""{"code":0,"result":{"v_voucher":"required"}}""") &&
+              !Blocked("""{"code":0,"data":{"v_voucher":""}}"""),
+            "Private reads, playback and background writes cannot accept a verification voucher as a successful reply");
+        check(Blocked("""{"code":"-352"}""") && Blocked("""{"code":"-412"}""") &&
+              Blocked("""{"code":-101,"data":{"v_voucher":"manual"}}""") && !Blocked("""{"code":-101}""") &&
+              !BilibiliAccountService.BlockedResponse(HttpStatusCode.Forbidden,
+                  """{"code":-403,"message":"captcha","data":{"title":"<html>geetest 安全验证"}}"""u8.ToArray()) &&
+              !BilibiliAccountService.BlockedResponse(HttpStatusCode.PreconditionFailed, [], refreshWbi: true) &&
+              BilibiliAccountService.BlockedResponse(HttpStatusCode.PreconditionFailed, []),
+            "Bilibili gate signals take precedence over login without matching regular JSON content or breaking one WBI refresh");
+        SiteVerificationRequiredException LoginFor(string url) =>
+            new("external", "sample", new Uri(url), SiteVerificationKind.BilibiliLogin, "login");
+        check(BilibiliVodProvider.OfficialLogin(LoginFor(BilibiliAccountService.Site)) &&
+              !BilibiliVodProvider.OfficialLogin(LoginFor("https://www.bilibili.com/?next=external")) &&
+              !BilibiliVodProvider.OfficialLogin(LoginFor("http://www.bilibili.com/")) &&
+              !BilibiliVodProvider.OfficialLogin(LoginFor("https://www.bilibili.com.example.invalid/")),
+            "The shared account login action only accepts the fixed Bilibili HTTPS origin");
+
+        var cookies = new VerificationCookies(page);
+        cookies.Apply(page, ["gate=ok; Path=/; Max-Age=90; Secure", "private=one; Path=/detail"]);
+        cookies.Apply(other, ["injected=bad; Path=/"]);
+        var snapshot = cookies.Snapshot();
+        check(snapshot.Header == "gate=ok" && snapshot.Expires > DateTimeOffset.UtcNow &&
+              snapshot.Expires <= DateTimeOffset.UtcNow.AddSeconds(91) && cookies.Header(other) == "" &&
+              cookies.Header(new Uri(page, "/detail/video")).Contains("private=one", StringComparison.Ordinal),
+            "Form cookies honor browser expiry, narrow paths and exact origin before any durable save");
+        cookies.Apply(page, ["gate=gone; Path=/; Max-Age=0"]);
+        check(cookies.Snapshot().Header.Length == 0 &&
+              SiteSessionStore.MergeCookies("gate=old", ["gate=stale; Expires=Thu, 01 Jan 1970 00:00:00 GMT"]).Length == 0 &&
+              SiteSessionStore.MergeCookies("gate=old", ["gate=ok; Expires=Thu, 01 Jan 1970 00:00:00 GMT; Max-Age=90"]) == "gate=ok",
+            "Deletion of the last cookie cannot resurrect the old value and Max-Age takes precedence over Expires");
+
+        const string imageForm = """
+            <form id='f_login' method='post' action='/submit'>
+            <input name='csrf' value='nonce' type='hidden'><img src='/include/vdimgck.php'>
+            <input id='vdcode' name='validate' type='text'></form>
+            """;
+        var site = new SourceSite { Api = "csp_Auete", Type = 3, Key = "captcha", Name = "受控验证",
+            Ext = JsonSerializer.SerializeToElement("https://verify.example.invalid/") };
+        async Task<SiteVerificationRequiredException?> DetectAsync(string body)
+        {
+            using var fixture = new StaticTextFixture(body);
+            using var http = new SourceHttpClient(fixture);
+            try { await new HtmlVodProvider(http).SearchAsync(site, "film", 1, default); }
+            catch (SiteVerificationRequiredException challenge) { return challenge; }
+            return null;
+        }
+        var descriptor = await DetectAsync(imageForm);
+        check(descriptor is { Kind: SiteVerificationKind.ImageCaptcha, ImageChallenge.CodeFieldName: "validate",
+                  ImageChallenge.HiddenFields.Count: 1 } &&
+              (await DetectAsync(imageForm.Replace("/submit", other.AbsoluteUri))) is { Kind: SiteVerificationKind.BrowserChallenge, ImageChallenge: null } &&
+              (await DetectAsync(imageForm.Replace("/include/", "//elsewhere.example.invalid/"))) is { Kind: SiteVerificationKind.BrowserChallenge } &&
+              (await DetectAsync(imageForm.Replace("type='text'", "type='password'"))) is { Kind: SiteVerificationKind.BrowserChallenge } &&
+              (await DetectAsync(imageForm.Replace("name='csrf'", "name='validate'"))) is { Kind: SiteVerificationKind.BrowserChallenge },
+            "Real HTML adapters select only safe same-origin image forms and leave complex pages to the original site");
+        var image = descriptor!.ImageChallenge!;
+        check(!await HtmlVodProvider.ReturnedListingAsync(image, Reply("<body><div>" + new string('x', 300) + "</div></body>", image.RefererUri), default) &&
+              await HtmlVodProvider.ReturnedListingAsync(image, Reply("<body><div class='threadlist'><a title='示例' href='/movie/1'></a></div></body>", image.RefererUri), default),
+            "Only the requested adapter's real listing can avoid a duplicate search after a form POST");
+
+        var sessions = new SiteSessionStore(database);
+        await sessions.SaveAsync(page, "gate=old", "OldBrowser/1");
+        try
+        {
+            using var capture = new SiteSessionCaptureFixture();
+            using var http = new SourceHttpClient(capture, sessions);
+            var fresh = new Dictionary<string, string> { ["User-Agent"] = "NewBrowser/1", ["Cookie"] = "gate=fresh" };
+            await http.SendVerificationAsync(page, page, fresh, null, 1024, default);
+            await http.SendVerificationAsync(page, new Uri(page, "/submit"), fresh, [new("answer", "typed")], 1024, default);
+            check(capture.Requests.Count == 2 && capture.Requests.All(r => r.Cookie == "gate=fresh" && r.UserAgent == "NewBrowser/1"),
+                "A saved session cannot override a new browser probe or a user-submitted form");
+            var rejected = false;
+            try { await http.SendVerificationAsync(page, other, fresh, [new("answer", "typed")], 1024, default); }
+            catch (InvalidDataException) { rejected = true; }
+            check(rejected && capture.Requests.Count == 2, "Cross-origin answers are refused before transport");
+            check(!await sessions.SaveVerifiedAsync(page, "gate=expired", "Browser/1", DateTimeOffset.UtcNow.AddSeconds(-1), default) &&
+                  !await sessions.SaveVerifiedAsync(page, "gate=wrong", "Browser/1\r\ninvalid", null, default) &&
+                  (await new SiteSessionStore(database).GetAsync(page))?.CookieHeader == "gate=old",
+                "An expired or invalid reply cannot overwrite a still-valid session");
+            using var canceled = new CancellationTokenSource();
+            canceled.Cancel();
+            try { await sessions.SaveVerifiedAsync(page, "gate=late", "Browser/1", null, canceled.Token); }
+            catch (OperationCanceledException) { }
+            check(sessions.TryGetCached(page)?.CookieHeader == "gate=old" &&
+                  (await new SiteSessionStore(database).GetAsync(page))?.CookieHeader == "gate=old",
+                "Canceling a replacement preserves the prior checked session in memory and on disk");
+        }
+        finally { await sessions.ClearAsync(page); }
+        check(sessions.TryGetCached(page) == null && await new SiteSessionStore(database).GetAsync(page) == null,
+            "Cleared verification sessions stay absent after reopening");
+    }
+}
+
 sealed class AudioTypeProbeFixture : HttpMessageHandler
 {
     protected override Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, CancellationToken token)
@@ -6851,6 +7184,7 @@ sealed class CloudFixture : HttpMessageHandler
     internal const int PromoSize = 146 * MiB / 10;
     internal string Mode { get; set; } = "normal";
     internal string LastDownloadCookie { get; private set; } = "";
+    internal string LastProbeCookie { get; private set; } = "";
     internal string LastTranscodeCookie { get; private set; } = "";
     internal int TranscodeCalls { get; private set; }
     internal bool CrossOriginSawCredentials { get; private set; }
@@ -6868,7 +7202,7 @@ sealed class CloudFixture : HttpMessageHandler
             if (Mode is "denied" or "denied-all" or "lower-quality") return Reply(HttpStatusCode.Forbidden, """{"message":"需要会员权限"}""");
             if (Mode == "business-denial") return Reply(HttpStatusCode.OK, """{"code":"vip_required"}""");
             var asset = Mode switch { "clip" or "explicit-title" => "clip.mp4", "html" => "blocked.html", _ => "original.mp4" };
-            return Reply(HttpStatusCode.OK, $$"""{"code":0,"data":[{"download_url":"https://cdn.uc.cn/{{asset}}"}]}""", "fixture=rotated; Path=/");
+            return Reply(HttpStatusCode.OK, $$"""{"code":0,"data":[{"download_url":"https://cdn.uc.cn/{{asset}}"}]}""", "fixture=rotated; Domain=.uc.cn; Path=/; Secure");
         }
         if (path.Contains("/file/v2/play", StringComparison.Ordinal))
         {
@@ -6902,6 +7236,7 @@ sealed class CloudFixture : HttpMessageHandler
         if (path == "/1080.mp4" && Mode == "lower-quality") return Reply(HttpStatusCode.NotFound, "{}");
         if (path.EndsWith(".mp4", StringComparison.Ordinal))
         {
+            LastProbeCookie = ReadCookie(request);
             var content = new ByteArrayContent([0]);
             content.Headers.ContentType = new MediaTypeHeaderValue("video/mp4");
             content.Headers.ContentRange = new ContentRangeHeaderValue(0, 0, path == "/clip.mp4" ? PromoSize : 7L * MiB);
@@ -7040,6 +7375,8 @@ sealed class CmsVariationsFixture : HttpMessageHandler
     {
         Query = request.RequestUri!.Query;
         string json = """{"page":"2","total":41,"per_page":"20","filters":{"6":[]},"class":[{"type_id":6,"type_name":"剧集"}],"data":{"list":[{"vod_id":41,"vod_name":"示例","vod_year":2026,"vod_remarks":8,"vod_actor":null,"vod_pic":"/41.jpg"}]}}""";
+        if (request.RequestUri.AbsolutePath == "/filter")
+            json = """{"list":[],"filters":[{"key":"year","name":"年份","value":[{"n":"全部","v":""},{"name":"今年","value":2026}]},{"key":"ac","name":"禁止替换动作","value":[]}]}""";
         if (Query.Contains("ids=", StringComparison.Ordinal))
         {
             Detail++;
@@ -7373,6 +7710,8 @@ sealed class MediaServerFixtureHandler : HttpMessageHandler
 {
     internal bool ExpireNextEmbyToken { get; set; }
     internal int EmbyAuthCalls { get; private set; }
+    internal TaskCompletionSource<HttpResponseMessage>? DelayAuthorization { get; set; }
+    internal TaskCompletionSource AuthorizationStarted { get; } = new(TaskCreationOptions.RunContinuationsAsynchronously);
 
     protected override Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, CancellationToken cancellationToken)
     {
@@ -7387,6 +7726,11 @@ sealed class MediaServerFixtureHandler : HttpMessageHandler
             if (path == "/Users/AuthenticateByName" && request.Method == HttpMethod.Post)
             {
                 EmbyAuthCalls++;
+                if (DelayAuthorization is { } delay)
+                {
+                    AuthorizationStarted.TrySetResult();
+                    return delay.Task.WaitAsync(cancellationToken);
+                }
                 return Json("{\"AccessToken\":\"tok-" + EmbyAuthCalls + "\",\"User\":{\"Id\":\"u-emby\",\"Name\":\"alice\"}}");
             }
             if (ExpireNextEmbyToken)
@@ -7402,6 +7746,8 @@ sealed class MediaServerFixtureHandler : HttpMessageHandler
                 return Json("""{"Items":[{"Id":"ep-101","Name":"科学边界","ParentIndexNumber":1,"IndexNumber":1,"MediaSources":[{"Id":"src-ep1"}]}]}""");
             if (path == "/Users/u-emby/Items/ep-101")
                 return Json("""{"Id":"ep-101","Name":"科学边界","MediaSources":[{"Id":"src-ep1","Container":"mkv","MediaStreams":[{"Type":"Subtitle","IsExternal":true,"Index":3,"Codec":"srt"}]}]}""");
+            if (path == "/Users/u-emby/Items/mov-1")
+                return Json("""{"Id":"mov-1","Name":"流浪地球2","MediaSources":[{"Id":"src-mov1","Container":"mkv"}]}""");
             return Task.FromResult(new HttpResponseMessage(HttpStatusCode.NotFound));
         }
 

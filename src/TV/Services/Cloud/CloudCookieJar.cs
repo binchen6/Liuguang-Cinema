@@ -1,8 +1,7 @@
 namespace TV.Services.Cloud;
 
 /// <summary>
-/// 网盘接口会在每次调用时轮换会话 Cookie（夸克的 __puus 等），而播放地址的 CDN 只接受最新值。
-/// 这里把存储的凭据与响应里的 Set-Cookie 合并成一份，供后续接口请求和播放地址复用。
+/// 账号接口和单次媒体签发分别使用独立实例。下载接口的 Set-Cookie 只合并到对应媒体快照。
 /// </summary>
 public sealed class CloudCookieJar
 {

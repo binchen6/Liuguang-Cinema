@@ -44,7 +44,7 @@ public sealed partial class MainViewModel : ObservableObject, IDisposable
         if (_vod is { IsValueCreated: true })
         {
             foreach (var card in _vod.Value.Items)
-                if (!string.IsNullOrWhiteSpace(card.Item.Name)) yield return card.Item.Name;
+                if (!card.Item.LinkedTemporary && !string.IsNullOrWhiteSpace(card.Item.Name)) yield return card.Item.Name;
         }
         if (_library is { IsValueCreated: true })
         {

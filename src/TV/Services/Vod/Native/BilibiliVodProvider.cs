@@ -63,6 +63,25 @@ public sealed partial class BilibiliVodProvider(SourceHttpClient http, CloudDriv
 
     public static bool IsLoginCategory(string id) => id.Equals("peizhi", StringComparison.OrdinalIgnoreCase);
 
+    internal static bool OfficialLogin(SiteVerificationRequiredException challenge) =>
+        challenge is { Kind: SiteVerificationKind.BilibiliLogin, ImageChallenge: null } &&
+        challenge.TargetUri is { IsAbsoluteUri: true, Scheme: "https", IdnHost: "www.bilibili.com", IsDefaultPort: true,
+            UserInfo.Length: 0, AbsolutePath: "/", Query.Length: 0, Fragment.Length: 0 };
+
+    internal static SiteVerificationRequiredException VerifySite(SourceSite site) =>
+        new(site.Key, site.Name, new Uri("https://search.bilibili.com/"), SiteVerificationKind.BrowserChallenge,
+            "请在 B 站官方页面完成安全验证后继续。");
+
+    // An imported account and the application's account are mutually exclusive.
+    // The verification jar contains only the device fields allowed for this API.
+    internal static string? AccountHeader(string? login, string? site, string? verified)
+    {
+        var identity = string.IsNullOrWhiteSpace(login) ? site : login;
+        if (!string.IsNullOrWhiteSpace(identity) && (identity.Any(char.IsControl) ||
+            Uri.TryCreate(identity, UriKind.Absolute, out _))) identity = null;
+        return MergeCookies(SiteSessionStore.VerificationHeader(new Uri(Api), verified ?? ""), identity);
+    }
+
     public bool CanHandle(SourceSite site) => Supports(site);
 
     public async Task<CmsResponse> GetHomeAsync(SourceSite site, CancellationToken cancellationToken = default)
@@ -171,9 +190,13 @@ public sealed partial class BilibiliVodProvider(SourceHttpClient http, CloudDriv
             Total = total, Limit = pageSize };
     }
 
-    public async Task<VodItem> GetDetailAsync(SourceSite site, string id, CancellationToken cancellationToken = default)
+    public Task<VodItem> GetDetailAsync(SourceSite site, string id, CancellationToken cancellationToken = default) =>
+        ReadVideoDetailAsync(site, id, null, cancellationToken);
+
+    private async Task<VodItem> ReadVideoDetailAsync(SourceSite site, string id, string? link, CancellationToken cancellationToken)
     {
-        if (site.Key == LibraryKey && id.StartsWith("ss", StringComparison.Ordinal))
+        var detailRevision = account?.AccountRevision;
+        if (site.Key == LibraryKey && (id.StartsWith("ss", StringComparison.Ordinal) || id.StartsWith("ep", StringComparison.Ordinal)))
             return await ReadSeasonAsync(site, id, cancellationToken).ConfigureAwait(false);
         var keys = id.Split('@', 2);
         var useBvid = IsBvid(keys[0]);
@@ -188,6 +211,12 @@ public sealed partial class BilibiliVodProvider(SourceHttpClient http, CloudDriv
         var aid = Text(data, "aid");
         if (personal && submittedId != (useBvid ? Text(data, "bvid") : aid))
             throw new InvalidDataException("B 站未返回收藏的视频。");
+        if (personal)
+        {
+            if (detailRevision != account?.AccountRevision) throw new BilibiliSessionExpiredException();
+            if (site.IsPersonalBilibili) item.BilibiliDetailRevision = detailRevision;
+            if (link != null) item.BilibiliRequestedPart = RequestedPart(data, link);
+        }
         item.Id = id;
         if (beva) LabelBeva(item);
         var episodes = Array(data, "pages").Select(part => EpisodeEntry(aid, Text(part, "cid"), Text(part, "part")))
@@ -256,7 +285,7 @@ public sealed partial class BilibiliVodProvider(SourceHttpClient http, CloudDriv
             if (!beva && account?.AccountRevision!=accountRevision)
                 throw new InvalidOperationException("哔哩哔哩账号已切换，请重新播放。");
         }
-        var cookie = beva || account is null ? null : await account.GetPlaybackCookieAsync(token).ConfigureAwait(false);
+        var cookie = beva ? string.Empty : account is null ? null : await account.GetPlaybackCookieAsync(token).ConfigureAwait(false);
         var siteCookie = site.GetHeaders().GetValueOrDefault("Cookie") ?? Text(site.Ext, "cookie");
         var effectiveCookie = string.IsNullOrWhiteSpace(cookie) ? siteCookie : cookie;
         if (CookieValue(effectiveCookie, "buvid3") is null)
@@ -267,6 +296,7 @@ public sealed partial class BilibiliVodProvider(SourceHttpClient http, CloudDriv
             if (buvid4.Length > 0 && CookieValue(cookie, "buvid4") is null)
                 cookie = AppendCookie(cookie, "buvid4", buvid4);
         }
+        VerifyAccount();
         var danmaku = new Uri($"{Api}/x/v1/dm/list.so?oid={ids[1]}");
         var headers = new Dictionary<string, string>(PublicHeaders, StringComparer.OrdinalIgnoreCase)
         {
@@ -538,13 +568,14 @@ public sealed partial class BilibiliVodProvider(SourceHttpClient http, CloudDriv
 
     private async Task<JsonElement> ReadWbiApiAsync(SourceSite site, string path, CancellationToken token, params (string Key, string Value)[] parameters)
     {
+        var revision = account?.AccountRevision;
         for (var attempt = 0; ; attempt++)
         {
             var (buvid3, buvid4, img, sub) = await EnsurePublicWbiContextAsync(site, token).ConfigureAwait(false);
             var siteCookie = site.GetHeaders().GetValueOrDefault("Cookie") ?? Text(site.Ext, "cookie");
             var accountCookie = account is null ? null : await account.GetPlaybackCookieAsync(token).ConfigureAwait(false);
-            var verifiedSession = await ReadVerifiedBiliSessionAsync(token).ConfigureAwait(false);
-            var sessionCookie = MergeCookies(MergeCookies(accountCookie, verifiedSession?.CookieHeader), siteCookie);
+            if (revision != account?.AccountRevision) throw new BilibiliSessionExpiredException();
+            var sessionCookie = AccountHeader(accountCookie, siteCookie, null);
             if (buvid3.Length > 0 && CookieValue(sessionCookie, "buvid3") is null)
                 sessionCookie = AppendCookie(sessionCookie, "buvid3", buvid3);
             if (buvid4.Length > 0 && CookieValue(sessionCookie, "buvid4") is null)
@@ -554,12 +585,12 @@ public sealed partial class BilibiliVodProvider(SourceHttpClient http, CloudDriv
                 if (img.Length > 0 && sub.Length > 0)
                 {
                     var signedQuery = BilibiliWebQuery.Create(img, sub, parameters);
-                    return await ReadApiQueryAsync(site, path, signedQuery, token, sessionCookie, userAgent: verifiedSession?.UserAgent).ConfigureAwait(false);
+                    return await ReadApiQueryAsync(site, path, signedQuery, token, sessionCookie, refreshWbi: true).ConfigureAwait(false);
                 }
                 if (path.Contains("/wbi/", StringComparison.Ordinal))
                     throw new InvalidDataException("哔哩哔哩 WBI 校验参数暂不可用，请稍后重试。");
                 var rawQuery = string.Join('&', parameters.Select(pair => $"{pair.Key}={Uri.EscapeDataString(pair.Value)}"));
-                return await ReadApiQueryAsync(site, path, rawQuery, token, sessionCookie, userAgent: verifiedSession?.UserAgent).ConfigureAwait(false);
+                return await ReadApiQueryAsync(site, path, rawQuery, token, sessionCookie, refreshWbi: true).ConfigureAwait(false);
             }
             catch (HttpRequestException ex) when (attempt == 0 && ex.StatusCode == HttpStatusCode.PreconditionFailed)
             {
@@ -567,12 +598,9 @@ public sealed partial class BilibiliVodProvider(SourceHttpClient http, CloudDriv
                 _wbiState = new WbiState(string.Empty, string.Empty, string.Empty, string.Empty, DateTimeOffset.MinValue);
                 await Task.Delay(TimeSpan.FromMilliseconds(400), token).ConfigureAwait(false);
             }
-            catch (HttpRequestException ex) when (attempt > 0 && ex.StatusCode == HttpStatusCode.PreconditionFailed &&
-                path.Contains("/wbi/", StringComparison.Ordinal))
+            catch (HttpRequestException ex) when (attempt > 0 && ex.StatusCode == HttpStatusCode.PreconditionFailed)
             {
-                throw new SiteVerificationRequiredException(site.Key, site.Name,
-                    new Uri("https://search.bilibili.com/"), SiteVerificationKind.BrowserChallenge,
-                    "哔哩哔哩需要在官方页面完成验证后搜索。");
+                throw VerifySite(site);
             }
         }
     }
@@ -580,8 +608,7 @@ public sealed partial class BilibiliVodProvider(SourceHttpClient http, CloudDriv
     private async Task<SiteSession?> ReadVerifiedBiliSessionAsync(CancellationToken token)
     {
         if (http.Sessions is not { } sessions) return null;
-        return await sessions.GetAsync(new Uri("https://api.bilibili.com/"), token).ConfigureAwait(false)
-            ?? await sessions.GetAsync(new Uri("https://search.bilibili.com/"), token).ConfigureAwait(false);
+        return await sessions.GetAsync(new Uri("https://api.bilibili.com/"), token).ConfigureAwait(false);
     }
 
     private async Task<(string Buvid3, string Buvid4, string ImgUrl, string SubUrl)> EnsurePublicWbiContextAsync(SourceSite site, CancellationToken token)
@@ -648,41 +675,51 @@ public sealed partial class BilibiliVodProvider(SourceHttpClient http, CloudDriv
         ReadApiQueryAsync(site, path, string.Join('&', parameters.Select(pair => $"{pair.Key}={Uri.EscapeDataString(pair.Value)}")), token);
 
     private async Task<JsonElement> ReadApiQueryAsync(SourceSite site, string path, string query, CancellationToken token,
-        string? session = null, bool allowLoginRetry = true, string? userAgent = null)
+        string? session = null, bool allowLoginRetry = true, bool refreshWbi = false)
     {
+        var revision = account?.AccountRevision;
         var headers = new Dictionary<string, string>(PublicHeaders, StringComparer.OrdinalIgnoreCase);
-        if (!string.IsNullOrWhiteSpace(userAgent) && userAgent.IndexOfAny(['\r', '\n']) < 0)
-            headers["User-Agent"] = userAgent.Trim();
-        var cookie = session ?? site.GetHeaders().GetValueOrDefault("Cookie") ?? Text(site.Ext, "cookie");
-        if (!string.IsNullOrWhiteSpace(cookie) && !Uri.TryCreate(cookie, UriKind.Absolute, out _) && cookie.IndexOfAny(['\r', '\n']) < 0)
-            headers["Cookie"] = cookie;
+        var verified = await ReadVerifiedBiliSessionAsync(token).ConfigureAwait(false);
+        if (verified != null) headers["User-Agent"] = verified.UserAgent;
+        var publicContext = path is "/x/web-interface/nav" or "/x/frontend/finger/spi";
+        if (session is null && !publicContext && account != null)
+            session = await account.GetPlaybackCookieAsync(token).ConfigureAwait(false);
+        var siteCookie = session is null && !publicContext ? site.GetHeaders().GetValueOrDefault("Cookie") ?? Text(site.Ext, "cookie") : null;
+        var cookie = AccountHeader(session, siteCookie, verified?.CookieHeader);
+        if (!string.IsNullOrWhiteSpace(cookie)) headers["Cookie"] = cookie;
         var url = query.Length == 0 ? Api + path : Api + path + "?" + query;
-        var payload = await http.GetBytesAsync(url, headers, maxBytes: 4 * 1024 * 1024, cancellationToken: token, scopeRedirectHeaders: true)
+        if (revision != account?.AccountRevision) throw new BilibiliSessionExpiredException();
+        var exchange = await http.SendTrustedApiAsync(new Uri(url), headers, null, 4 * 1024 * 1024, TimeSpan.FromSeconds(20), token)
             .ConfigureAwait(false);
-        using var document = JsonDocument.Parse(payload.Content);
+        token.ThrowIfCancellationRequested();
+        if (revision != account?.AccountRevision) throw new BilibiliSessionExpiredException();
+        var body = exchange.Payload.Content;
+        if (exchange.HasCloudflareChallenge || BilibiliAccountService.BlockedResponse(exchange.StatusCode, body, refreshWbi))
+            throw VerifySite(site);
+        if ((int)exchange.StatusCode is < 200 or >= 300)
+            throw new HttpRequestException($"哔哩哔哩接口返回 HTTP {(int)exchange.StatusCode}。", null, exchange.StatusCode);
+        using var document = JsonDocument.Parse(body);
         var root = document.RootElement;
+        if (BilibiliAccountService.NeedsVerification(root, refreshWbi)) throw VerifySite(site);
         var code = Value(root, "code");
         var data = Value(root, "data");
         if (data.ValueKind == JsonValueKind.Undefined && Value(root, "result").ValueKind is JsonValueKind.Object or JsonValueKind.Array)
             data = Value(root, "result");
         if (code.ValueKind != JsonValueKind.Number || !code.TryGetInt32(out var status))
             throw new InvalidDataException("哔哩哔哩响应格式无法识别。");
-        if (status == 0 && !string.IsNullOrWhiteSpace(Text(data, "v_voucher")))
-            throw new SiteVerificationRequiredException(site.Key, site.Name,
-                new Uri("https://search.bilibili.com/"), SiteVerificationKind.BrowserChallenge,
-                "哔哩哔哩需要在官方页面完成验证后搜索。");
         if (status == 0 || path == "/x/web-interface/nav" && status == -101) return data.Clone();
-        if (status == -101 && session is not null && allowLoginRetry)
+        if (status == -101 && session is not null && allowLoginRetry &&
+            !(account?.HasLogin == true && CookieValue(session, "SESSDATA") != null))
         {
             var buvid3 = CookieValue(session, "buvid3")
                 ?? (_wbiState.Buvid3.Length > 0 ? _wbiState.Buvid3 : null);
             return await ReadApiQueryAsync(site, path, query, token,
                 buvid3 is null ? string.Empty : $"buvid3={buvid3}", allowLoginRetry: false).ConfigureAwait(false);
         }
-        if (status == -412) throw new HttpRequestException("哔哩哔哩拒绝当前请求。", null, HttpStatusCode.PreconditionFailed);
-        if (status == -352) throw new SiteVerificationRequiredException(site.Key, site.Name,
-            new Uri("https://search.bilibili.com/"), SiteVerificationKind.BrowserChallenge, "站点搜索需要验证码。");
-        if (status == -101) throw new InvalidOperationException("此哔哩哔哩视频需要登录。");
+        if (status == -412 && refreshWbi) throw new HttpRequestException("哔哩哔哩拒绝当前请求。", null, HttpStatusCode.PreconditionFailed);
+        if (status is -352 or -412) throw VerifySite(site);
+        if (status == -101) throw new SiteVerificationRequiredException(site.Key, site.Name, new Uri(SiteUrl),
+            SiteVerificationKind.BilibiliLogin, "请在应用内登录 B 站后继续。");
         throw new InvalidDataException($"哔哩哔哩接口返回 {status}。");
     }
 
@@ -741,7 +778,7 @@ public sealed partial class BilibiliVodProvider(SourceHttpClient http, CloudDriv
         var author = Text(Value(data, "owner"), "name");
         return new VodItem
         {
-            Id = IsBvid(bvid) ? $"{bvid}@{aid}" : aid, Name = name,
+            Id = IsBvid(bvid) ? site.Key == LibraryKey ? bvid : $"{bvid}@{aid}" : aid, Name = name,
             Picture = site.Key == LibraryKey ? LibraryPicture(data, "pic") : AsHttpUri(picture)?.AbsoluteUri ?? string.Empty,
             Year = year, Remarks = duration, TypeName = Text(data, "tname"), Director = author.Length > 0 ? author : Text(data, "author"),
             Content = PlaybackParsing.StripHtml(Text(data, "desc")), SiteKey = site.Key, SiteName = site.Name

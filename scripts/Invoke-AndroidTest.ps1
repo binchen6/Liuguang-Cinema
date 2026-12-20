@@ -175,6 +175,15 @@ try {
         $ready = $false
         for ($attempt=0; $attempt -lt 28; $attempt++) {
             if (Test-CinemaFixtureRoute) { $ready = $true; break }
+            # A previous overlay can release its loopback fixture while this
+            # device boots. Recheck ownership before resetting the virtual radio.
+            # Never restart a server owned by this run after it crashed.
+            if ($attempt -eq 2 -and $Fixtures.Count) {
+                foreach ($kind in ($Fixtures | Select-Object -Unique)) {
+                    if ($services.Where({ $_.HasExited }).Count) { throw '本轮样例服务意外退出。' }
+                    Start-CinemaFixtureService $kind $run.Path
+                }
+            }
             if ($attempt -eq 12 -and !$process.HasExited -and $ownsPort -and
                 ((& $adb -s $serial emu avd name | Select-Object -First 1).Trim() -ceq $name) -and
                 ((& $adb -s $serial shell getprop ro.kernel.qemu) -eq '1')) {

@@ -87,6 +87,7 @@ public sealed partial class SearchPage : Page
         CloseTransientUI();
         if (_observed is { } model)
         {
+            model.CancelPage();
             model.PropertyChanged -= OnSearchChanged;
             model.Rows.CollectionChanged -= OnRowsChanged;
             model.ScopesChanged -= OnScopesChanged;
@@ -410,21 +411,29 @@ public sealed partial class SearchPage : Page
     private async void OnVerifyClick(object sender, RoutedEventArgs e)
     {
         if (sender is not Button { DataContext: SearchGroup { PendingVerification: { } challenge } group } || XamlRoot is null) return;
+        var vm = ViewModel;
+        var stamp = App.Services.Vod.PhoneSession(group.Site, search: true);
+        var query = vm.SubmittedQuery;
+        bool Current() => ReferenceEquals(DataContext, vm) && ReferenceEquals(group.PendingVerification, challenge) &&
+            ReferenceEquals(stamp, App.Services.Vod.PhoneSession(group.Site, search: true)) && vm.Scopes.Any(s => s.Group == group) &&
+            vm.Query.Trim() == query && vm.SubmittedQuery == query &&
+            (group.State != SiteSearchState.Finished || vm.Scope?.Group == group);
         try
         {
             var dialog = new Controls.SiteVerificationDialog(App.Services, challenge, XamlRoot);
-            if (await dialog.ShowAsync() && IsLoaded)
-            {
-                App.Services.Vod.InvalidateSiteCache(group.Site);
-                ViewModel.RetryCommand.Execute(group);
-            }
+            if (await dialog.ShowAsync(this, Current) && IsLoaded && Current())
+                await vm.RetryVerifiedSearchAsync(group, challenge);
         }
-        catch (Exception ex) { Diagnostics.Log($"站点验证对话框失败: {ex.Message}"); }
+        catch (Exception) { if (IsLoaded && Current()) group.Status = "暂时无法打开验证页，请重试。"; }
     }
 
-    private void OnResultClick(object sender, RoutedEventArgs e)
+    private async void OnResultClick(object sender, RoutedEventArgs e)
     {
-        if (sender is Button { DataContext: VodCardViewModel card }) ViewModel.OpenResultCommand.Execute(card);
+        if (sender is not Button { DataContext: VodCardViewModel clicked }) return;
+        var card = await LinkedFolderDialog.ChooseAsync(XamlRoot,clicked);
+        if (card == null || !IsLoaded) return;
+        if (card.Item.LinkedAction) await LinkedSiteDialog.ShowAsync(XamlRoot,card.Item);
+        else ViewModel.OpenResultCommand.Execute(card);
     }
 
     [System.Diagnostics.CodeAnalysis.SuppressMessage("Performance", "CA1822:Mark members as static", Justification = "XAML event handler requires instance binding")]

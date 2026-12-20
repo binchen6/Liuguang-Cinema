@@ -29,7 +29,7 @@ internal static class Program
             return;
         }
         WinRT.ComWrappersSupport.InitializeComWrappers();
-        var startupVideos = VideoArguments(args);
+        var startupVideos = StartupArguments(args);
         var startupVideo = startupVideos.Count > 0 ? startupVideos[0] : null;
         AppInstance? instance = null;
         try
@@ -75,7 +75,7 @@ internal static class Program
                         if (App.Window?.IsClosing == true) return;
                         var paths = VideoArguments(activation);
                         if (paths.Count > 0) App.OpenLocal(paths);
-                        else App.Window?.RestoreWindow();
+                        else App.RestoreActiveWindow();
                     });
                 }
                 _ = new App();
@@ -120,7 +120,7 @@ internal static class Program
                 if (Marshal.PtrToStringUni(Marshal.ReadIntPtr(argv, i * IntPtr.Size)) is { Length: > 0 } arg)
                     raw.Add(arg);
             }
-            return VideoArguments(raw);
+            return StartupArguments(raw);
         }
         finally { _ = LocalFree(argv); }
     }
@@ -130,6 +130,11 @@ internal static class Program
 
     [DllImport("kernel32.dll", ExactSpelling = true)]
     private static extern nint LocalFree(nint memory);
+
+    // NormalizeLaunchArgument also allows network shares and playlists. Do not
+    // even probe those paths until the current user has accepted both texts.
+    private static IReadOnlyList<string> StartupArguments(IEnumerable<string> rawArgs) =>
+        NoticeConsent.AllowsNetwork() ? VideoArguments(rawArgs) : OfflineMedia.Arguments(rawArgs);
 
     internal static IReadOnlyList<string> VideoArguments(IEnumerable<string> rawArgs) =>
         LocalMediaService.NormalizeLaunchArguments(rawArgs);

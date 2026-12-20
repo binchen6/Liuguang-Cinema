@@ -109,7 +109,7 @@ internal sealed partial record WatchedEpisode(
         return found < 0 ? null : available.Episodes[found];
     }
 
-    private static string KeyFor(PlaybackLine line, int index)
+    internal static string KeyFor(PlaybackLine line, int index)
     {
         var name = NameKey(line.Episodes[index].Name);
         var duplicatesBefore = 0;

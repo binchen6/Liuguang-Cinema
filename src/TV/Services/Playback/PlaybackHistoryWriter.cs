@@ -3,7 +3,10 @@ using TV.Services.Persistence;
 
 namespace TV.Services.Playback;
 
-internal sealed record PlaybackHistorySave(PlaybackRequest Request, long PositionMs, long DurationMs, long Generation);
+internal sealed record PlaybackHistorySave(PlaybackRequest Request, long PositionMs, long DurationMs, long Generation)
+{
+    internal DateTimeOffset CapturedAt { get; } = DateTimeOffset.UtcNow;
+}
 
 internal sealed class PlaybackHistoryWriter
 {
@@ -13,10 +16,14 @@ internal sealed class PlaybackHistoryWriter
     private readonly Dictionary<(string SeriesId, string? EpisodeKey), LinkedListNode<PlaybackHistorySave>> _pendingById = [];
     private Task _drain = Task.CompletedTask;
     private long _latestGeneration = -1;
+    private readonly record struct Checkpoint(long Generation, (string, string?) Key, int Line, int Episode, long Position, long Duration);
+    private Checkpoint? _lastQueued;
+    private long _conflictReported = -1;
     private bool _running;
+    internal Action<long>? OnConflict { get; init; }
 
     internal PlaybackHistoryWriter(DatabaseService database) : this((save, token) =>
-        database.SaveHistoryAsync(save.Request, save.PositionMs, save.DurationMs, token)) { }
+        database.SaveHistorySnapshotAsync(save.Request, save.PositionMs, save.DurationMs, save.CapturedAt, token)) { }
 
     internal PlaybackHistoryWriter(Func<PlaybackHistorySave, CancellationToken, Task> save) => _save = save;
 
@@ -26,10 +33,17 @@ internal sealed class PlaybackHistoryWriter
         {
             if (generation < _latestGeneration) return;
             _latestGeneration = Math.Max(_latestGeneration, generation);
-            var id = WriteKey(request);
+            var snapshot = request.Copy();
+            snapshot.Item = request.Item?.Copy();
+            var id = WriteKey(snapshot);
+            var work = new PlaybackHistorySave(snapshot, Math.Max(0, positionMs), Math.Max(0, durationMs), generation);
+            var point = new Checkpoint(generation, id, snapshot.LineIndex, snapshot.EpisodeIndex, work.PositionMs, work.DurationMs);
+            // A second pause or exit flush must not re-date an unchanged local
+            // position after another device has advanced the same episode.
+            if (_lastQueued == point) return;
+            _lastQueued = point;
             if (_pendingById.Remove(id, out var existing)) _pending.Remove(existing);
-            _pendingById[id] = _pending.AddLast(new PlaybackHistorySave(request.Copy(),
-                Math.Max(0, positionMs), Math.Max(0, durationMs), generation));
+            _pendingById[id] = _pending.AddLast(work);
             if (_running) return;
             _running = true;
             _drain = Task.Run(DrainAsync);
@@ -53,12 +67,26 @@ internal sealed class PlaybackHistoryWriter
                 _pendingById.Remove(WriteKey(work.Request));
             }
             try { await _save(work, CancellationToken.None).ConfigureAwait(false); }
-            catch (Exception ex) { Diagnostics.Log($"播放历史保存失败: {ex.GetType().Name}"); }
+            catch (Exception ex)
+            {
+                lock (_sync)
+                {
+                    if (_lastQueued == new Checkpoint(work.Generation,WriteKey(work.Request),work.Request.LineIndex,
+                        work.Request.EpisodeIndex,work.PositionMs,work.DurationMs)) _lastQueued = null;
+                }
+                Diagnostics.Log($"播放历史保存失败: {ex.GetType().Name}");
+                if (ex is InvalidDataException && _conflictReported != work.Generation)
+                {
+                    _conflictReported = work.Generation;
+                    try { OnConflict?.Invoke(work.Generation); }
+                    catch (Exception notification) { Diagnostics.Log($"进度提示未送达: {notification.GetType().Name}"); }
+                }
+            }
         }
     }
 
     private static (string, string?) WriteKey(PlaybackRequest request) =>
-        (DatabaseService.GetRequestId(request), WatchedEpisode.GetKey(request));
+        (DatabaseService.PendingHistoryId(request), WatchedEpisode.GetKey(request));
 
     internal async Task FlushAsync(CancellationToken token)
     {

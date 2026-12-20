@@ -123,8 +123,8 @@ public sealed class NativeVodProviderRouter : IDisposable
     // A personal library title, radio show, first-aid lesson or creator video
     // is not a movie lookup. An explicit cross-site search remains available.
     internal static bool AllowsAutomaticTitleSearch(string key, SourceSite? site) =>
-        key is not ("local" or BilibiliVodProvider.LibraryKey) &&
-        (site is null || site.Key != BilibiliVodProvider.LibraryKey && !IsLiveRoom(site) &&
+        key is not ("MDrive" or BilibiliVodProvider.LibraryKey) && !RepositorySiteKeyConverter.HostKey(key) &&
+        (site is null || site.Key != BilibiliVodProvider.LibraryKey && !MyDriveVodProvider.Supports(site) && !IsLiveRoom(site) &&
             !FirstAidVodProvider.Supports(site) && !TangDouVodProvider.Supports(site) && !WweHighlightsProvider.Supports(site) &&
             !RenderedFeedProvider.Supports(site) && !ShortDramaCatalogProvider.Supports(site) && !HuaziCatalogProvider.Supports(site) && !PublicIndexProvider.CatalogOnly(site) && !PublishedMacCmsProvider.CatalogOnly(site) &&
             !DjMusicProvider.Supports(site) &&

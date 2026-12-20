@@ -7,11 +7,32 @@ using TV.Services.Persistence;
 
 namespace TV.Services.Vod.Native;
 
-internal sealed record BilibiliLoginCode(string Key, byte[] Image);
+internal sealed class BilibiliLoginCode(string key, byte[] image, int revision)
+{
+    internal string Key { get; } = key;
+    internal byte[] Image { get; } = image;
+    internal int Revision { get; } = revision;
+    // A QR response may require a second, interactive check before nav confirms the
+    // new account. Never put this short-lived candidate in the current account slot.
+    private string? _candidate;
+    private long _deadline;
+    internal long Remaining => _deadline == 0 ? 0 : Math.Max(0, _deadline - Environment.TickCount64);
+    internal bool Expired => _deadline != 0 && Remaining == 0;
+    internal bool CanResume => !Expired && _candidate != null;
+    internal void Defer(string protectedGrant)
+    {
+        if (_deadline == 0) _deadline = Environment.TickCount64 + 180_000;
+        if (!Expired) _candidate = protectedGrant;
+    }
+    internal string? TakeCandidate() => Interlocked.Exchange(ref _candidate, null);
+    internal void Discard() => _candidate = null;
+    public override string ToString() => "Bilibili";
+}
 internal enum BilibiliLoginState { WaitingForScan, WaitingForConfirmation, Expired, SignedIn }
 internal sealed record BilibiliLoginResult(BilibiliLoginState State, string? AccountName = null);
 
-public sealed partial class BilibiliAccountService(DatabaseService database, DnsResolverService? dns = null) : IDisposable
+public sealed partial class BilibiliAccountService(DatabaseService database, DnsResolverService? dns = null,
+    SiteSessionStore? verification = null) : IDisposable
 {
     internal const string Api = "https://api.bilibili.com";
     internal const string Site = "https://www.bilibili.com/";
@@ -28,7 +49,9 @@ public sealed partial class BilibiliAccountService(DatabaseService database, Dns
 
     internal async Task<BilibiliLoginCode> CreateQrAsync(CancellationToken token)
     {
+        var revision = AccountRevision;
         var response = await GetAsync(LoginPath + "generate", null, token).ConfigureAwait(false);
+        EnsureCurrent(revision, token);
         var data = RequireData(response.Json);
         var key = Text(data, "qrcode_key");
         var address = Text(data, "url");
@@ -40,13 +63,15 @@ public sealed partial class BilibiliAccountService(DatabaseService database, Dns
         using var generator = new QRCodeGenerator();
         using var qrData = generator.CreateQrCode(address, QRCodeGenerator.ECCLevel.M);
         using var qr = new PngByteQRCode(qrData);
-        return new BilibiliLoginCode(key, qr.GetGraphic(6));
+        return new BilibiliLoginCode(key, qr.GetGraphic(6), revision);
     }
 
     internal async Task<BilibiliLoginResult> PollAsync(BilibiliLoginCode login, CancellationToken token)
     {
+        EnsureCurrent(login.Revision, token);
         var response = await GetAsync(LoginPath + "poll?qrcode_key=" + Uri.EscapeDataString(login.Key), null, token)
             .ConfigureAwait(false);
+        EnsureCurrent(login.Revision, token);
         var data = RequireData(response.Json);
         switch (Code(data))
         {
@@ -59,10 +84,41 @@ public sealed partial class BilibiliAccountService(DatabaseService database, Dns
 
         var session = ReadSession(response.Cookies);
         if (session.Length == 0) throw new InvalidDataException("B 站没有签发可用的登录会话。");
-        var name = await VerifyAsync("SESSDATA=" + session, token).ConfigureAwait(false);
+        var csrf = ReadCookie(response.Cookies, "bili_jct");
+        var grant = new SessionGrant(session, ValidCsrf(csrf) ? csrf : "", 0, 0, false);
+        return await ConfirmLoginAsync(login, grant, token).ConfigureAwait(false);
+    }
+
+    internal async Task<BilibiliLoginResult> ResumeLoginAsync(BilibiliLoginCode login, CancellationToken token)
+    {
+        var candidate = login.TakeCandidate();
+        EnsureCurrent(login.Revision, token);
+        if (candidate == null || login.Expired || ReadGrant(candidate) is not { Session.Length: > 0 } grant)
+            return new BilibiliLoginResult(BilibiliLoginState.Expired);
+        using var attempt = CancellationTokenSource.CreateLinkedTokenSource(token);
+        attempt.CancelAfter(TimeSpan.FromMilliseconds(login.Remaining));
+        try { return await ConfirmLoginAsync(login, grant, attempt.Token).ConfigureAwait(false); }
+        catch (OperationCanceledException) when (attempt.IsCancellationRequested && !token.IsCancellationRequested)
+        {
+            return new BilibiliLoginResult(BilibiliLoginState.Expired);
+        }
+    }
+
+    private async Task<BilibiliLoginResult> ConfirmLoginAsync(BilibiliLoginCode login, SessionGrant grant, CancellationToken token)
+    {
+        EnsureCurrent(login.Revision, token);
+        string? name;
+        try { name = await VerifyAsync("SESSDATA=" + grant.Session, token).ConfigureAwait(false); }
+        catch (SiteVerificationRequiredException challenge) when (BilibiliVodProvider.OfficialChallenge(challenge))
+        {
+            EnsureCurrent(login.Revision, token);
+            login.Defer(ProtectSession(grant));
+            throw;
+        }
+        EnsureCurrent(login.Revision, token);
         if (name is null) throw new InvalidDataException("B 站未确认登录会话，请重新扫码。");
-        token.ThrowIfCancellationRequested();
-        await UpdateSessionAsync(SecretStore.Protect(session), token).ConfigureAwait(false);
+        if (login.Expired) return new BilibiliLoginResult(BilibiliLoginState.Expired);
+        await UpdateSessionAsync(ProtectSession(grant), login.Revision, token).ConfigureAwait(false);
         return new BilibiliLoginResult(BilibiliLoginState.SignedIn, name);
     }
 
@@ -70,34 +126,70 @@ public sealed partial class BilibiliAccountService(DatabaseService database, Dns
     internal async Task<bool> HasStoredSessionAsync(CancellationToken token) =>
         !string.IsNullOrWhiteSpace(await database.GetSettingAsync(CredentialKey, token).ConfigureAwait(false));
 
-    internal async Task<string?> GetAccountNameAsync(CancellationToken token) =>
-        await GetPlaybackCookieAsync(token).ConfigureAwait(false) is { } cookie
-            ? await VerifyAsync(cookie, token).ConfigureAwait(false) : null;
+    internal async Task<string?> GetAccountNameAsync(CancellationToken token)
+    {
+        var revision = AccountRevision;
+        var cookie = await GetPlaybackCookieAsync(token).ConfigureAwait(false);
+        EnsureCurrent(revision, token);
+        var name = cookie is null ? null : await VerifyAsync(cookie, token).ConfigureAwait(false);
+        EnsureCurrent(revision, token);
+        return name;
+    }
 
-    internal Task SignOutAsync(CancellationToken token) => UpdateSessionAsync(string.Empty, token);
+    internal Task SignOutAsync(CancellationToken token) => UpdateSessionAsync(string.Empty, AccountRevision, token);
+    internal Task SignOutAsync(int expectedRevision, CancellationToken token) =>
+        UpdateSessionAsync(string.Empty, expectedRevision, token);
 
     private readonly SemaphoreSlim _sessionGate = new(1, 1);
+    private int _sessionUsers;
     private int _accountRevision;
     internal int AccountRevision => Volatile.Read(ref _accountRevision);
     internal string? AudioPreference => database.TryGetCachedSetting("bili.audio");
-    internal bool HasLogin => !string.IsNullOrWhiteSpace(database.TryGetCachedSetting(CredentialKey));
+    internal bool HasLogin => ReadGrant(database.TryGetCachedSetting(CredentialKey)).Session.Length != 0;
     internal event EventHandler? SessionChanged;
 
-    private async Task UpdateSessionAsync(string protectedSession, CancellationToken token)
+    private async Task EnterSessionAsync(CancellationToken token)
     {
-        await _sessionGate.WaitAsync(token).ConfigureAwait(false);
+        lock (_historyLock)
+        {
+            ObjectDisposedException.ThrowIf(_closed, this);
+            _sessionUsers++;
+        }
+        try { await _sessionGate.WaitAsync(token).ConfigureAwait(false); }
+        catch { LeaveSession(entered: false); throw; }
+    }
+
+    private void LeaveSession(bool entered = true)
+    {
+        lock (_historyLock)
+        {
+            if (entered) _sessionGate.Release();
+            if (--_sessionUsers == 0 && _closed) _sessionGate.Dispose();
+        }
+    }
+
+    private async Task UpdateSessionAsync(string protectedSession, int revision, CancellationToken token)
+    {
+        await EnterSessionAsync(token).ConfigureAwait(false);
         try
         {
+            var previous = await database.GetSettingAsync(CredentialKey, token).ConfigureAwait(false);
+            EnsureCurrent(revision, token);
             await database.SetSettingAsync(CredentialKey, protectedSession, token).ConfigureAwait(false);
-            Interlocked.Increment(ref _accountRevision);
+            if (protectedSession.Length != 0 && token.IsCancellationRequested)
+            {
+                await database.SetSettingAsync(CredentialKey, previous ?? "", CancellationToken.None).ConfigureAwait(false);
+                token.ThrowIfCancellationRequested();
+            }
+            InvalidateSession();
         }
-        finally { _sessionGate.Release(); }
+        finally { LeaveSession(); }
         SessionChanged?.Invoke(this, EventArgs.Empty);
     }
 
     internal async Task<string?> GetPlaybackCookieAsync(CancellationToken token)
     {
-        var session = SecretStore.Unprotect(await database.GetSettingAsync(CredentialKey, token).ConfigureAwait(false));
+        var session = ReadGrant(await database.GetSettingAsync(CredentialKey, token).ConfigureAwait(false)).Session;
         return IsSessionValue(session) ? "SESSDATA=" + session : null;
     }
 
@@ -106,23 +198,64 @@ public sealed partial class BilibiliAccountService(DatabaseService database, Dns
         var response = await GetAsync(Api + "/x/web-interface/nav", cookie, token).ConfigureAwait(false);
         if (Code(response.Json) == -101) return null;
         var data = RequireData(response.Json);
-        if (Value(data, "isLogin").ValueKind != JsonValueKind.True) return null;
+        if (Value(data, "isLogin").ValueKind != JsonValueKind.True || BilibiliVodProvider.Long(data, "mid") <= 0) return null;
         return Text(data, "uname") is { Length: > 0 } name ? name : "B 站用户";
+    }
+
+    internal static Dictionary<string, string> AccountHeaders(Uri target, string? cookie, SiteSession? verified)
+    {
+        var headers = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase) { ["Referer"] = Site };
+        if (SiteVerification.SameOrigin(new Uri(Passport), target) && target.AbsolutePath is
+            "/x/passport-login/web/qrcode/generate" or "/x/passport-login/web/qrcode/poll") return headers;
+        if (!SiteVerification.SameOrigin(new Uri(Api), target)) throw new InvalidDataException("B 站账号接口来源无效。");
+        var fresh = verified is { IsExpired: false } && verified.Origin == SiteSessionStore.NormalizeOrigin(target) &&
+            SiteVerification.ValidUserAgent(verified.UserAgent) &&
+            SiteSessionStore.VerificationHeader(target, verified.CookieHeader).Length > 0;
+        if (fresh) headers["User-Agent"] = verified!.UserAgent;
+        var combined = BilibiliVodProvider.AccountHeader(cookie, null, fresh ? verified!.CookieHeader : null);
+        if (!string.IsNullOrWhiteSpace(combined)) headers["Cookie"] = combined;
+        return headers;
+    }
+
+    private async Task<Dictionary<string, string>> HeadersAsync(string address, string? cookie, CancellationToken token)
+    {
+        var uri = new Uri(address);
+        var verified = verification != null && SiteVerification.SameOrigin(new Uri(Api), uri)
+            ? await verification.GetAsync(uri, token).ConfigureAwait(false) : null;
+        return AccountHeaders(uri, cookie, verified);
     }
 
     private async Task<CloudHttpResult> GetAsync(string address, string? cookie, CancellationToken token)
     {
-        var headers = new Dictionary<string, string> { ["Referer"] = Site };
-        if (cookie is not null) headers["Cookie"] = cookie;
-        CloudHttpResult result;
-        try { result = await _http.GetAsync(address, headers, token).ConfigureAwait(false); }
-        catch (InvalidDataException) { throw new InvalidDataException("B 站账号接口返回了无法识别的响应。"); }
-        if (result.StatusCode != HttpStatusCode.OK)
-            throw new HttpRequestException($"B 站账号接口暂不可用（HTTP {(int)result.StatusCode}）。", null, result.StatusCode);
-        return result;
+        var revision = AccountRevision;
+        var headers = await HeadersAsync(address, cookie, token).ConfigureAwait(false);
+        EnsureCurrent(revision, token);
+        var result = await _http.SendRawAsync(HttpMethod.Get, address, headers, cancellationToken: token).ConfigureAwait(false);
+        EnsureCurrent(revision, token);
+        return ReadAccountReply(result);
     }
 
-    private static string ReadSession(IReadOnlyList<string> headers)
+    private static CloudHttpResult ReadAccountReply(CloudRawResult result)
+    {
+        var api = SiteVerification.SameOrigin(new Uri(Api), result.FinalUri);
+        if (api && BlockedResponse(result.StatusCode, result.Content))
+            throw BilibiliVodProvider.VerifySite(BilibiliVodProvider.NewLibrarySite());
+        if (result.StatusCode != HttpStatusCode.OK)
+            throw new HttpRequestException($"B 站账号接口暂不可用（HTTP {(int)result.StatusCode}）。", null, result.StatusCode);
+        try
+        {
+            using var document = JsonDocument.Parse(result.Content);
+            var root = document.RootElement;
+            if (api && NeedsVerification(root))
+                throw BilibiliVodProvider.VerifySite(BilibiliVodProvider.NewLibrarySite());
+            return new CloudHttpResult(result.StatusCode, root.Clone(), result.Cookies);
+        }
+        catch (JsonException) { throw new InvalidDataException("B 站账号接口返回了无法识别的响应。"); }
+    }
+
+    private static string ReadSession(IReadOnlyList<string> headers) => ReadCookie(headers, "SESSDATA");
+
+    private static string ReadCookie(IReadOnlyList<string> headers, string key)
     {
         var cookies = new CookieContainer();
         var issuer = new Uri(Passport);
@@ -131,7 +264,7 @@ public sealed partial class BilibiliAccountService(DatabaseService database, Dns
             try { cookies.SetCookies(issuer, header); }
             catch (CookieException) { }
         }
-        var value = cookies.GetCookies(new Uri(Api))["SESSDATA"]?.Value ?? string.Empty;
+        var value = cookies.GetCookies(new Uri(Api))[key]?.Value ?? string.Empty;
         return IsSessionValue(value) ? value : string.Empty;
     }
 
@@ -141,6 +274,34 @@ public sealed partial class BilibiliAccountService(DatabaseService database, Dns
     private static JsonElement RequireData(JsonElement root) => Code(root) == 0 && Value(root, "data") is { ValueKind: JsonValueKind.Object } data
         ? data : throw new InvalidDataException("B 站账号接口暂未返回有效数据。");
 
+    // Check explicit verification signals before expired-login and generic HTTP
+    // handling. Some gateways return the API error envelope with a non-200 status,
+    // or a human challenge page with the original JSON content type.
+    internal static bool BlockedResponse(HttpStatusCode status, byte[] content, bool refreshWbi = false)
+    {
+        if (status == HttpStatusCode.PreconditionFailed && !refreshWbi) return true;
+        ReadOnlySpan<byte> body = content;
+        if (body.StartsWith("\uFEFF"u8)) body = body[3..];
+        while (!body.IsEmpty && body[0] is 9 or 10 or 13 or 32) body = body[1..];
+        if (body.IsEmpty) return false;
+        if (body[0] == '<')
+            return NativeSiteToolkit.IsBrowserChallenge(
+                new HttpExchangeResult(new HttpPayload(content, "text/html", new Uri(Api)), status, [], false),
+                System.Text.Encoding.UTF8.GetString(body[..Math.Min(body.Length, 96 * 1024)]));
+        if ((int)status is >= 200 and < 300 || body[0] != '{') return false;
+        try
+        {
+            using var error = JsonDocument.Parse(content);
+            return NeedsVerification(error.RootElement, refreshWbi);
+        }
+        catch (JsonException) { return false; }
+    }
+
+    internal static bool NeedsVerification(JsonElement root, bool refreshWbi = false) =>
+        Code(root) == -352 || !refreshWbi && Code(root) == -412 || Text(root, "code") is "-352" or "-412" ||
+        Text(root, "v_voucher").Length > 0 ||
+        Text(Value(root, "data"), "v_voucher").Length > 0 || Text(Value(root, "result"), "v_voucher").Length > 0;
+
     private static int? Code(JsonElement root) =>
         Value(root, "code") is { ValueKind: JsonValueKind.Number } code && code.TryGetInt32(out var result) ? result : null;
     private static string Text(JsonElement root, string key) =>
@@ -148,5 +309,20 @@ public sealed partial class BilibiliAccountService(DatabaseService database, Dns
     private static JsonElement Value(JsonElement root, string key) =>
         root.ValueKind == JsonValueKind.Object && root.TryGetProperty(key, out var value) ? value : default;
 
-    public void Dispose() => _http.Dispose();
+    public void Dispose()
+    {
+        CancellationTokenSource writes;
+        lock (_historyLock)
+        {
+            if (_closed) return;
+            _closed = true;
+            writes = _writeSession;
+            _recent.Clear();
+            Interlocked.Increment(ref _accountRevision);
+            if (_sessionUsers == 0) _sessionGate.Dispose();
+        }
+        writes.Cancel();
+        writes.Dispose();
+        _http.Dispose();
+    }
 }

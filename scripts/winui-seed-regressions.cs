@@ -18,6 +18,10 @@ public sealed partial class MainWindow
         BackgroundBrowserHost.Children.Add(view);
         using var lifetime = new CancellationTokenSource(TimeSpan.FromSeconds(28));
         var act = "init";
+        var exited = new TaskCompletionSource<CoreWebView2BrowserProcessExitKind>(TaskCreationOptions.RunContinuationsAsynchronously);
+        CoreWebView2Environment? environment = null;
+        var started = false;
+        var distinct = 0;
         try
         {
             if (!WindowPlaybackAudio.ToMemory) throw new InvalidOperationException();
@@ -27,9 +31,11 @@ public sealed partial class MainWindow
             const string links = """<a href="/movies/9/">9</a><a href="/movies/7/">7</a>""";
             await File.WriteAllTextAsync(Path.Combine(folder, "index.html"), "<!doctype html><meta charset=utf-8>" +
                 """<title>SeedHub</title><body><div id="challenge-form">Challenge</div>""" + links + "</body>", token);
-            var environment = await CoreWebView2Environment.CreateWithOptionsAsync(null, Path.Combine(root, "seed-browser"),
+            environment = await CoreWebView2Environment.CreateWithOptionsAsync(null, Path.Combine(root, "seed-browser"),
                 new CoreWebView2EnvironmentOptions { AdditionalBrowserArguments = "--mute-audio" });
+            environment.BrowserProcessExited += (_, args) => exited.TrySetResult(args.BrowserProcessExitKind);
             await view.EnsureCoreWebView2Async(environment);
+            started = true;
             var browser = view.CoreWebView2;
             browser.IsMuted = true;
             browser.SetVirtualHostNameToFolderMapping("catalog.example", folder, CoreWebView2HostResourceAccessKind.DenyCors);
@@ -52,13 +58,57 @@ public sealed partial class MainWindow
             if (provider.ConfirmBrowserCatalog(official, official, partial) ||
                 provider.ConfirmBrowserCatalog(official, new Uri("https://seeduck.cc/"), complete) ||
                 !provider.ConfirmBrowserCatalog(official, official, complete)) throw new InvalidDataException();
-            Write(new { completed = true, blocked = true, distinct = complete.Length, crossOriginRejected = true });
+            act = "verification-profile";
+            var secure = new WebView2 { Width = 520, Height = 400, IsHitTestVisible = false };
+            Canvas.SetLeft(secure, -4096);
+            BackgroundBrowserHost.Children.Add(secure);
+            try
+            {
+                var origin = new Uri("https://catalog.example/");
+                var normalJar = browser.CookieManager;
+                normalJar.AddOrUpdateCookie(normalJar.CreateCookie("normal", "fixture", origin.Host, "/"));
+                if ((await normalJar.GetCookiesAsync(origin.AbsoluteUri)).Count == 0) throw new InvalidDataException();
+                var isolated = await SiteVerificationDialog.InitializeBrowserAsync(secure, environment, false, token);
+                if (!isolated.Profile.IsInPrivateModeEnabled || isolated.Settings.AreHostObjectsAllowed ||
+                    isolated.Settings.IsWebMessageEnabled || isolated.Settings.AreDevToolsEnabled ||
+                    isolated.Settings.IsGeneralAutofillEnabled || isolated.Settings.IsPasswordAutosaveEnabled ||
+                    (await SiteVerificationDialog.ReadCookiesAsync(isolated, origin)).Header(origin).Length != 0)
+                    throw new InvalidDataException();
+                act = "verification-scope";
+                var privateJar = isolated.CookieManager;
+                var rootCookie = privateJar.CreateCookie("root", "fixture", origin.Host, "/");
+                rootCookie.IsSecure = true;
+                rootCookie.Expires = DateTimeOffset.UtcNow.AddMinutes(5).ToUnixTimeSeconds();
+                privateJar.AddOrUpdateCookie(rootCookie);
+                privateJar.AddOrUpdateCookie(privateJar.CreateCookie("detail", "fixture", origin.Host, "/detail"));
+                var scope = (await SiteVerificationDialog.ReadCookiesAsync(isolated, new Uri(origin, "/detail/video"))).Snapshot();
+                if (scope.Header != "root=fixture" || scope.Expires is not { } expiry ||
+                    expiry <= DateTimeOffset.UtcNow || expiry > DateTimeOffset.UtcNow.AddMinutes(5) ||
+                    (await normalJar.GetCookiesAsync(origin.AbsoluteUri)).Any(c => c.Name == "root"))
+                    throw new InvalidDataException();
+            }
+            finally { try { secure.Close(); } finally { BackgroundBrowserHost.Children.Remove(secure); } }
+            distinct = complete.Length;
         }
         catch (Exception ex) { Write(new { act, error = ex.GetType().Name, ex.HResult }); }
         finally
         {
-            try { view.Close(); } finally { BackgroundBrowserHost.Children.Remove(view); }
-            if (!_closing) await ShutdownAsync();
+            try
+            {
+                act = "verification-browser-exit";
+                try { view.Close(); } finally { BackgroundBrowserHost.Children.Remove(view); }
+                if (started && await exited.Task.WaitAsync(TimeSpan.FromSeconds(12)) != CoreWebView2BrowserProcessExitKind.Normal)
+                    Write(new { act, error = "BrowserProcessExitedAbnormally" });
+                else if (distinct == 2)
+                    Write(new { completed = true, blocked = true, distinct, crossOriginRejected = true,
+                        privateVerification = true, cookieScope = true, browserReleased = true });
+            }
+            catch (Exception ex) { Write(new { act, error = ex.GetType().Name, ex.HResult }); }
+            finally
+            {
+                GC.KeepAlive(environment);
+                if (!_closing) await ShutdownAsync();
+            }
         }
     }
 }

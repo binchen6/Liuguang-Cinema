@@ -23,6 +23,11 @@ internal sealed class PlaybackInputPreparation : IDisposable
         try
         {
             token.ThrowIfCancellationRequested();
+            if (request.PhoneMedia is { } phone)
+            {
+                result._input = phone.CreateInput(request);
+                return result;
+            }
             result._input = request.Magnet?.CreateInput();
             var address = Uri.TryCreate(request.Url, UriKind.Absolute, out var parsed) ? parsed : null;
             var isIso = request.IsDiscImage || IsoMediaReader.IsIsoPath(request.Url);

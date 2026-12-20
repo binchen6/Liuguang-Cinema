@@ -9,7 +9,7 @@ internal static class LocalRepositoryStorage
 {
     private const long MaxBytes = 256L * 1024 * 1024;
     private static readonly HashSet<string> Extensions = new(StringComparer.OrdinalIgnoreCase)
-        { ".json", ".txt", ".conf", ".js", ".py", ".jar", ".png", ".jpg", ".jpeg", ".webp", ".gif", ".m3u", ".m3u8", ".xml", ".md", ".php" };
+        { ".json", ".txt", ".conf", ".js", ".py", ".jar", ".png", ".jpg", ".jpeg", ".webp", ".gif", ".m3u", ".m3u8", ".xml", ".md", ".php", ".gz" };
     // A .php suffix is also used for downloaded plain-text channel lists.
     // Imported resources are read as bytes; this storage never runs a PHP interpreter.
 
@@ -89,27 +89,39 @@ internal static class LocalRepositoryStorage
             }
             else
             {
-                if (!new[] { ".json", ".txt", ".conf" }.Contains(source.Extension.ToLowerInvariant()))
-                    throw new InvalidDataException("请选择 ZIP、JSON、TXT 或 CONF 仓库配置。");
+                var extension = source.Extension.ToLowerInvariant();
+                if (extension is not (".json" or ".txt" or ".conf" or ".m3u" or ".m3u8" or ".gz"))
+                    throw new InvalidDataException("请选择 ZIP、JSON、TXT、CONF 仓库、M3U、M3U8 频道列表或 GZip 压缩的清单。");
                 // A standalone configuration can be imported without copying unrelated files beside it.
-                File.Copy(source.FullName, Path.Combine(directory, "config.json"));
-                await CopyReferencesAsync(source.FullName, Path.Combine(directory, "config.json"), source.DirectoryName!, directory, new HashSet<string>(StringComparer.OrdinalIgnoreCase), token).ConfigureAwait(false);
+                var target = Path.Combine(directory, extension is ".m3u" or ".m3u8" ? "live" + extension : "config.json");
+                File.Copy(source.FullName, target);
+                await CopyReferencesAsync(source.FullName, target, source.DirectoryName!, directory, new HashSet<string>(StringComparer.OrdinalIgnoreCase), token).ConfigureAwait(false);
             }
             var configs = Directory.GetFiles(directory, "*", SearchOption.AllDirectories)
-                .Where(f => new[] { ".json", ".txt", ".conf" }.Contains(Path.GetExtension(f).ToLowerInvariant()))
+                .Where(f => Path.GetExtension(f).ToLowerInvariant() is ".json" or ".txt" or ".conf" or ".m3u" or ".m3u8" or ".gz")
                 .OrderBy(f => Path.GetRelativePath(directory, f).Count(c => c == Path.DirectorySeparatorChar)).ToArray();
             var preferred = configs.Where(f => Path.GetFileName(f).Equals("config.json", StringComparison.OrdinalIgnoreCase)).ToArray();
+            Uri? playlist = null;
             foreach (var file in preferred.Concat(configs.Except(preferred)))
             {
+                token.ThrowIfCancellationRequested();
+                var origin = new Uri(file);
+                byte[] bytes;
+                try { bytes = await ReadAsync(origin, 8 * 1024 * 1024, token).ConfigureAwait(false); }
+                catch (InvalidDataException) { continue; }
                 try
                 {
-                    var config = SourceConfigService.Parse(SourceConfigService.DecodeConfig(await ReadAsync(new Uri(file), 8 * 1024 * 1024, token).ConfigureAwait(false)));
+                    var config = SourceConfigService.Parse(SourceConfigService.DecodeConfig(bytes));
                     if (config.EntryCount + config.Urls.Count + config.StoreHouse.Count > 0)
-                        return (new Uri(file), directory);
+                        return (origin, directory);
                 }
                 catch (Exception ex) when (ex is System.Text.Json.JsonException or InvalidDataException or FormatException) { }
+                // Never let a supplemental channel file shadow a real repository in the same ZIP.
+                if (playlist is null && Live.LiveService.IsPlaylist(bytes,new Models.LiveSource { Url = origin.AbsoluteUri }))
+                    playlist = origin;
             }
-            throw new InvalidDataException("本地包内未找到有效的仓库配置。");
+            if (playlist is not null) return (playlist,directory);
+            throw new InvalidDataException("没有找到可用仓库或频道列表。单个 HLS 视频请用网络串流打开。");
         }
         catch { Directory.Delete(directory, true); throw; }
     }

@@ -84,5 +84,6 @@
         <ScrollViewer Grid.Row="1" x:Name="Scroll" HorizontalScrollMode="Disabled" VerticalScrollBarVisibility="Auto">
             <controls:WrapPanel x:Name="Rows" HorizontalSpacing="4" VerticalSpacing="18" Margin="0,0,2,16"/>
         </ScrollViewer>
+        <controls:FeedTopButton Grid.Row="1" Target="{Binding ElementName=Scroll}" />
     </Grid>
 </Page>

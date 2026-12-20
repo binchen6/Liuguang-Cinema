@@ -306,7 +306,8 @@ public sealed partial class CloudDriveViewModel : ObservableObject, IDisposable
     private int MergeEntries(IEnumerable<CloudDriveItem> items)
     {
         var added = PageWindow.NewRows(Entries, items, item =>
-            (item.Provider, string.IsNullOrEmpty(item.Id) ? item.Path : item.Id, item.Name));
+            (item.Provider, item.Provider == CloudProviderKind.Ali ? item.Token : string.Empty,
+                string.IsNullOrEmpty(item.Id) ? item.Path : item.Id, item.Name));
         foreach (var entry in added) Entries.Add(entry);
         return added.Count;
     }
@@ -358,9 +359,9 @@ public sealed partial class CloudDriveViewModel : ObservableObject, IDisposable
             StatusMessage = "暂不支持在应用内预览该文件。";
             return;
         }
-        var file = new CloudFile(entry.Provider, "drive", entry.Id, entry.Token, entry.Name, entry.Size,
-            ParentDirectoryId: entry.ParentId, DrivePath: entry.Path);
-        var url = CloudDriveService.GetPlaybackId(file);
+        string url;
+        try { url = _services.Cloud.PersonalFiles.Issue(entry); }
+        catch (CloudShareDecisionException ex) { StatusMessage = ex.Message; return; }
         var line = new PlaybackLine
         {
             Name = SelectedAccount?.Name ?? "我的云盘",

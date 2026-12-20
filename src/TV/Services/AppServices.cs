@@ -96,7 +96,7 @@ public sealed class AppServices : IDisposable
         _http = new Lazy<SourceHttpClient>(() => new SourceHttpClient(_dns.Value, _siteSessions.Value));
         _linkedHttp = new(() => new SourceHttpClient(_dns.Value, null, useSystemDns: false, publicOnly: true));
         _thumbnails = new Lazy<SeekThumbnailService>(() => new SeekThumbnailService(_http.Value));
-        _bilibiliAccount = new Lazy<BilibiliAccountService>(() => new BilibiliAccountService(Database, _dns.Value));
+        _bilibiliAccount = new Lazy<BilibiliAccountService>(() => new BilibiliAccountService(Database, _dns.Value, _siteSessions.Value));
         _danmaku = new Lazy<DanmakuService>(() => new DanmakuService(_http.Value));
         _danDanPlay = new Lazy<DanDanPlayService>(() => new DanDanPlayService(_http.Value, Database));
         _aggregateDanmaku = new Lazy<AggregateDanmakuService>(() => new AggregateDanmakuService(_http.Value, Database));
@@ -110,7 +110,12 @@ public sealed class AppServices : IDisposable
         _siteLink = new Lazy<Link.SiteLink>(() => new Link.SiteLink(Database, () => _config.Value));
         _cms = new Lazy<CmsClient>(() => new CmsClient(_http.Value));
         _spiderRuntime = new Lazy<SpiderRuntime>(() => new SpiderRuntime(Database));
-        _cloud = new Lazy<CloudDriveService>(() => new CloudDriveService(Database, _dns.Value));
+        _cloud = new Lazy<CloudDriveService>(() =>
+        {
+            var cloud = new CloudDriveService(Database, _dns.Value);
+            cloud.ShareActions.Prompt = (prompt, token) => MainWindow.RequestCloudShareAsync(_uiDispatcher, prompt, token);
+            return cloud;
+        });
         _cloudLogin = new Lazy<CloudLoginCoordinator>(() => new CloudLoginCoordinator(_cloud.Value, _uiDispatcher ?? DispatcherQueue.GetForCurrentThread()));
         _sniffer = new Lazy<SniffService>(() =>
         {

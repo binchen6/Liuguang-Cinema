@@ -108,6 +108,7 @@ $launch.Environment['TV_DATA_ROOT'] = $profile
 $process = [Diagnostics.Process]::Start($launch)
 
 try {
+    & "$PSScriptRoot/Invoke-NoticeUi.ps1" -Process $process -Profile $profile -Decision Accept
     Wait-ForLog $process 'NavigateCore tag=vod prev='
     $root = Wait-ForMainWindow $process
     $null = Find-UiaByName $root '导入仓库'

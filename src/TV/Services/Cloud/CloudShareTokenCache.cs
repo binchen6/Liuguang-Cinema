@@ -6,6 +6,7 @@ internal sealed class CloudShareTokenCache
 {
     private sealed record Entry(Lazy<Task<string>> Request, DateTimeOffset ExpiresAt);
     private readonly ConcurrentDictionary<(string ShareId, string Passcode), Entry> _entries = new();
+    internal void Clear() => _entries.Clear();
 
     public async Task<string> GetAsync(string shareId, string passcode, Func<Task<string>> fetch, CancellationToken cancellationToken)
     {

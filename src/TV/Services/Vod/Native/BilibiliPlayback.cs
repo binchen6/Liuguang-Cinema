@@ -5,6 +5,38 @@ using TV.Services.Persistence;
 
 namespace TV.Services.Vod.Native;
 
+// Seek targets and the first resumed timestamp are hints. Require two progressing decoder
+// snapshots before reporting, and drain only the last confirmed sample on pause or exit.
+internal sealed class BilibiliProgressClock
+{
+    private long _previous = -1;
+    private long _at;
+    private long? _confirmed;
+
+    internal long? Observe(long position, long now, bool paused, bool pending)
+    {
+        if (pending || position < 0) { Reset(); return null; }
+        if (paused) return Finish();
+        if (position == _previous) return null;
+        var delta = position - _previous;
+        var elapsed = now - _at;
+        var advanced = _previous >= 0 && elapsed is > 0 and <= 10000 && delta > 0 && delta <= elapsed * 6 + 1500;
+        _previous = position;
+        _at = now;
+        _confirmed = advanced ? position : null;
+        return _confirmed;
+    }
+
+    internal long? Finish()
+    {
+        var sample = _confirmed;
+        Reset();
+        return sample;
+    }
+
+    internal void Reset() { _previous = -1; _confirmed = null; }
+}
+
 internal static class BilibiliPlayback
 {
     internal static readonly string[] Qualities = ["auto","127","126","125","120","116","112","80","64","32","16"];

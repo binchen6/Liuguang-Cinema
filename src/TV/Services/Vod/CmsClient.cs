@@ -25,12 +25,23 @@ public sealed class CmsClient
         return Prepare(response, site);
     }
 
-    public async Task<CmsResponse> GetCategoryAsync(SourceSite site, string categoryId, int page, CancellationToken cancellationToken = default)
+    public Task<CmsResponse> GetCategoryAsync(SourceSite site, string categoryId, int page, CancellationToken cancellationToken = default) =>
+        GetCategoryAsync(site, categoryId, page, null, cancellationToken);
+
+    internal async Task<CmsResponse> GetCategoryAsync(SourceSite site, string categoryId, int page,
+        IReadOnlyDictionary<string, string>? filters, CancellationToken cancellationToken)
     {
         EnsureSupported(site);
         var parameters = new List<(string Key, string Value)> { ("ac", "videolist"), ("pg", page.ToString(CultureInfo.InvariantCulture)) };
         if (!string.IsNullOrWhiteSpace(categoryId)) parameters.Add(("t", categoryId));
-        return Prepare(await FetchAsync(site, BuildUrl(site.Api, parameters), cancellationToken).ConfigureAwait(false), site);
+        // Ordinary CMS query fields share a namespace with the endpoint's
+        // credentials and action. Keep unrelated fields unchanged.
+        if (site.Filterable != 0 && filters is not null)
+            foreach (var (key,value) in filters)
+                if (CmsPayload.FilterKey(key) &&
+                    value is { Length: > 0 and <= 2048 } && !value.Any(char.IsControl))
+                    parameters.Add((key, value));
+        return Prepare(await FetchAsync(site, BuildUrl(site.Api, parameters), cancellationToken).ConfigureAwait(false), site, categoryId);
     }
 
     public async Task<CmsResponse> SearchAsync(SourceSite site, string keyword, int page = 1, CancellationToken cancellationToken = default)
@@ -83,8 +94,9 @@ public sealed class CmsClient
         }
     }
 
-    private static CmsResponse Prepare(CmsResponse response, SourceSite site)
+    private static CmsResponse Prepare(CmsResponse response, SourceSite site, string? category = null)
     {
+        response.Filters = site.Filterable != 0 ? CmsPayload.CategoryFilters(response.Filters, category) : default;
         response.List.RemoveAll(item => item is null);
         response.Categories.RemoveAll(category => category is null);
         foreach (var item in response.List)

@@ -52,6 +52,18 @@ public sealed class RepoPackVodProvider : ICategoryFilterVodProvider, INativePla
     }
 
     public bool CanHandle(SourceSite site) => _packs.TryFindRule(site, overrideUniversalOnly: false, out _, out _);
+    // Resolve exactly the same provider as normal pack playback. In particular a
+    // label or alias name alone must not enable account actions for a different route.
+    internal (BilibiliVodProvider Provider, SourceSite Site)? BilibiliRoute(SourceSite site)
+    {
+        if (!_packs.TryFindRule(site, false, out _, out var rule)) return null;
+        if (rule.Kind.Equals("bili-preset", StringComparison.OrdinalIgnoreCase))
+            return (_bilibili, site);
+        if (!rule.Kind.Equals("alias", StringComparison.OrdinalIgnoreCase)) return null;
+        var target = CreateAliasedSite(site, rule);
+        return _native.TryGet(target, out var provider) && provider is BilibiliVodProvider bili
+            ? (bili, target) : null;
+    }
     public bool IsInfoOnly(SourceSite site) => _packs.TryFindRule(site, false, out _, out var rule) && rule.Kind.Equals("info", StringComparison.OrdinalIgnoreCase);
 
     internal SiteUnavailableException? Notice(SourceSite site) =>

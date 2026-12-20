@@ -52,6 +52,7 @@ internal static class WidgetWorker
             start.Environment.Clear();
             foreach (var name in new[] { "SystemRoot", "WINDIR", "TEMP", "TMP" })
                 start.Environment[name] = Environment.GetEnvironmentVariable(name);
+            start.Environment["TV_DATA_ROOT"] = Persistence.AppPaths.Root;
             using var job = WorkerJob.CreateLimitedJob();
             using var process = Process.Start(start) ?? throw new IOException("无法启动组件进程。");
             if (!WorkerJob.AssignProcessToJobObject(job, process.SafeHandle))
@@ -78,6 +79,7 @@ internal static class WidgetWorker
                 throw new InvalidDataException(code.GetString() switch
                 {
                     "network" => "无法连接数据源，请检查网络或组件代理后重试。",
+                    "offline" => "当前处于离线模式。请在设置中阅读并同意用户协议后再联网。",
                     "policy" => "地址、重定向或响应大小超出组件网络限制。",
                     "proxy" => "无法使用代理，请检查组件网络设置或系统代理。",
                     "tls" => "无法建立安全连接，请检查证书或代理。",
@@ -128,7 +130,8 @@ internal static class WidgetWorker
             }
             var job = JsonSerializer.Deserialize<Job>(buffer.ToArray())!;
             if (Encoding.UTF8.GetByteCount(job.Source) > MaxSource) return 2;
-            if (job.Function != null && job.Proxy != null)
+            var networkAllowed = job.Function != null && Persistence.NoticeConsent.AllowsNetwork();
+            if (networkAllowed && job.Proxy != null)
             {
                 failure = "proxy";
                 WidgetNetwork.WorkerProxy = WidgetProxy.Decode(job.Proxy);
@@ -146,6 +149,7 @@ internal static class WidgetWorker
             {
                 requestIssue = null;
                 if (!running || --remaining < 0 || json.Length > 100000) return "null";
+                if (!networkAllowed) { requestIssue = "offline"; return "null"; }
                 try
                 {
                     var args = JsonSerializer.Deserialize<JsonElement>(json);

@@ -17,6 +17,19 @@ public sealed class VodItem
     [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingDefault)]
     public bool FromLinkedDevice { get; set; }
     [JsonIgnore] internal object? LinkedCatalogSession { get; set; }
+    [JsonIgnore] internal bool LinkedAction { get; set; }
+    [JsonIgnore] internal bool LinkedFolder { get; set; }
+    [JsonIgnore] internal bool LinkedTitle { get; set; }
+    [JsonIgnore] internal string? LinkedCard { get; set; }
+    [JsonIgnore] internal string? LinkedNode { get; set; }
+    [JsonIgnore] internal string BrowseKey => LinkedNode is { } node ? "node:" + node : "id:" + Id;
+    [JsonIgnore] internal bool LinkedTemporary => LinkedAction || LinkedFolder || LinkedTitle ||
+        FromLinkedDevice && Id.StartsWith("lgc-entry:",StringComparison.Ordinal);
+    [JsonIgnore] internal int? BilibiliDetailRevision { get; set; }
+    [JsonIgnore] internal string? SelectedLocalPath { get; set; }
+    [JsonIgnore] internal bool IsLocalSelection => SiteKey == "local" && SelectedLocalPath is { Length: > 0 } path &&
+        Id == path && !FromLinkedDevice && LinkedSiteDigest == null && LibrarySiteDigest == null;
+    [JsonIgnore] internal string? BilibiliRequestedPart { get; set; }
     [JsonPropertyName("vod_id"), JsonConverter(typeof(FlexibleStringConverter))] public string Id { get; set; } = string.Empty;
     [JsonPropertyName("vod_name")] public string Name { get; set; } = string.Empty;
     [JsonPropertyName("vod_pic")] public string Picture { get; set; } = string.Empty;
@@ -41,6 +54,11 @@ public sealed class VodItem
     // Only a verified linked record supplies this provenance; never infer it from the active repository.
     [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
     public string? LinkedSiteDigest { get; set; }
+    // A local library owner is not proof of a phone connection. Only a verified
+    // source may assign this field when recording a desktop card.
+    [JsonInclude, JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    internal string? LibrarySiteDigest { get; set; }
+    [JsonIgnore] internal bool AmbiguousLibraryKey { get; set; }
     [JsonIgnore] public string? DoubanId { get; set; }
     [JsonIgnore] public string? DoubanPicture { get; set; }
     private string? _enrichedRating;
@@ -147,6 +165,12 @@ public sealed class PlaybackRequest
     [JsonIgnore] internal IReadOnlyList<LiveChannel> LiveLines { get; set; } = [];
     [JsonIgnore] internal DateTimeOffset? LiveReplayFrom { get; set; }
     [JsonIgnore] internal bool IsIncomingCast { get; set; }
+    // Created by the local file picker, library, or a validated local history
+    // record. An episode URL arriving through JSON cannot add itself to this set.
+    [JsonIgnore] internal IReadOnlySet<string>? SelectedLocalFiles { get; set; }
+    [JsonIgnore] internal bool HasLocalAccess => Kind == PlaybackKind.Vod && SiteKey == "local" &&
+        LinkedSiteDigest == null && Headers is { Count: 0 } && (Item == null || Item.IsLocalSelection) &&
+        (IsIncomingCast && Item == null || SelectedLocalFiles?.Contains(Url) == true);
     public List<Uri> Subtitles { get; set; } = [];
     [JsonIgnore] internal bool ManualSidecars { get; set; }
     [JsonIgnore] internal bool CaptionOverlay { get; set; }
@@ -171,6 +195,7 @@ public sealed class PlaybackRequest
     [JsonIgnore] internal bool HasFixedVideoTrack { get; set; }
     [JsonIgnore] internal bool SeekOnAudioTrackChange { get; set; }
     [JsonIgnore] internal IReadOnlyList<string> BiliAudioChoices { get; set; } = [];
+    [JsonIgnore] internal bool OfficialBilibiliPage { get; set; }
     [JsonIgnore] internal bool UseAvformatDemuxer { get; set; }
     [JsonIgnore] internal bool ForceSoftwareDecoding { get; set; }
     [JsonIgnore] internal bool IsDiscImage { get; set; }
@@ -179,6 +204,7 @@ public sealed class PlaybackRequest
     [JsonIgnore] internal string? PreviewUrl { get; set; }
     [JsonIgnore] internal Dictionary<string, string>? PreviewHeaders { get; set; }
     [JsonIgnore] internal int MainVideoHeight { get; set; }
+    [JsonIgnore] internal TV.Services.Link.LinkRangeMedia? PhoneMedia { get; set; }
     [JsonIgnore] internal bool MagnetApproved { get; set; }
     [JsonIgnore] internal TV.Services.Playback.MagnetPlayback? Magnet { get; set; }
     public Uri? Danmaku { get; set; }
@@ -194,7 +220,7 @@ public sealed class PlaybackRequest
         IsMusic = IsMusic, MusicCover = MusicCover, MusicLyrics = MusicLyrics,
         MusicTranslatedLyrics = MusicTranslatedLyrics, MusicTitle = MusicTitle, MusicArtist = MusicArtist, MusicAlbum = MusicAlbum,
         Item = Item, Sources = Sources, Lines = Lines, LineIndex = LineIndex, EpisodeIndex = EpisodeIndex, Channel = Channel,
-        LiveLines = LiveLines, LiveReplayFrom = LiveReplayFrom, IsIncomingCast = IsIncomingCast,
+        LiveLines = LiveLines, LiveReplayFrom = LiveReplayFrom, IsIncomingCast = IsIncomingCast, SelectedLocalFiles = SelectedLocalFiles,
         ManualSidecars = ManualSidecars, CaptionOverlay = CaptionOverlay,
         Subtitles = [.. Subtitles], AudioTracks = [.. AudioTracks], CloudSubtitles = CloudSubtitles, Danmaku = Danmaku,
         RecoverMissingSource = RecoverMissingSource, LinkedSiteDigest = LinkedSiteDigest,
@@ -208,6 +234,7 @@ public sealed class PlaybackRequest
         UsesProviderVideoHeights = UsesProviderVideoHeights, UsesNativeAdaptiveBitrate = UsesNativeAdaptiveBitrate, HasFixedVideoTrack = HasFixedVideoTrack,
         HlsVodTimelineProvider = HlsVodTimelineProvider,
         BiliAudioChoices = BiliAudioChoices,
+        OfficialBilibiliPage = OfficialBilibiliPage,
         SeekOnAudioTrackChange = SeekOnAudioTrackChange, UseAvformatDemuxer = UseAvformatDemuxer, IsDiscImage = IsDiscImage,
         ForceSoftwareDecoding = ForceSoftwareDecoding,
         Has48KhzSbr = Has48KhzSbr,
@@ -215,6 +242,7 @@ public sealed class PlaybackRequest
         PreviewUrl = PreviewUrl,
         PreviewHeaders = PreviewHeaders is null ? null : new(PreviewHeaders, StringComparer.OrdinalIgnoreCase),
         MainVideoHeight = MainVideoHeight,
+        PhoneMedia = PhoneMedia,
         MagnetApproved = MagnetApproved,
         Magnet = Magnet
     };
@@ -235,6 +263,8 @@ public sealed record QualityOption(string Name, int Height)
 
 public sealed class LiveChannel
 {
+    [JsonIgnore] internal string LineName { get; set; } = string.Empty;
+    [JsonIgnore] internal bool PublicOnly { get; set; }
     public string Name { get; set; } = string.Empty;
     public string Url { get; set; } = string.Empty;
     public string Group { get; set; } = string.Empty;

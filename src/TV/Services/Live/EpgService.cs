@@ -52,16 +52,18 @@ public sealed class EpgService : IDisposable
         if (string.IsNullOrWhiteSpace(channel.EpgUrl)) return [];
         var name = string.IsNullOrWhiteSpace(channel.EpgName) ? channel.Name : channel.EpgName;
         var url = channel.EpgUrl.Replace("{name}", Uri.EscapeDataString(name), StringComparison.OrdinalIgnoreCase);
+        if (channel.PublicOnly && (!Uri.TryCreate(url,UriKind.Absolute,out var guide) || !LiveService.PublicWeb(guide))) return [];
+        var cacheKey = channel.PublicOnly ? "public\n" + url : url;
         Cache? cache = null;
         await _lock.WaitAsync(cancellationToken).ConfigureAwait(false);
         try
         {
-            if (_cache.TryGetValue(url, out var cached) && cached.LoadedAt >= DateTimeOffset.UtcNow.AddMinutes(-10)) cache = cached;
+            if (_cache.TryGetValue(cacheKey, out var cached) && cached.LoadedAt >= DateTimeOffset.UtcNow.AddMinutes(-10)) cache = cached;
         }
         finally { _lock.Release(); }
         if (cache is null)
         {
-            cache = await SharedRequests.ReadAsync(_pending, url, () => LoadCacheAsync(url), cancellationToken).ConfigureAwait(false);
+            cache = await SharedRequests.ReadAsync(_pending, cacheKey, () => LoadCacheAsync(url,cacheKey,channel.PublicOnly), cancellationToken).ConfigureAwait(false);
         }
         var now = DateTimeOffset.UtcNow;
         var earliest = now.AddDays(-(channel.Archive?.Days ?? 1));
@@ -87,9 +89,10 @@ public sealed class EpgService : IDisposable
         return [];
     }
 
-    private async Task<Cache> LoadCacheAsync(string url)
+    private async Task<Cache> LoadCacheAsync(string url, string cacheKey, bool publicOnly)
     {
-        var payload = await _http.GetBytesAsync(url, maxBytes: 32 * 1024 * 1024, cancellationToken: _lifetimeToken, scopeRedirectHeaders: true).ConfigureAwait(false);
+        using var route = publicOnly ? new SourceHttpClient(null,null,false,publicOnly:true) : null;
+        var payload = await (route ?? _http).GetBytesAsync(url, maxBytes: 32 * 1024 * 1024, cancellationToken: _lifetimeToken, scopeRedirectHeaders: true).ConfigureAwait(false);
         var loadedAt = DateTimeOffset.UtcNow;
         var (programs, nameMap) = Parse(payload.Content, loadedAt);
         var cache = new Cache(loadedAt, programs.GroupBy(program => program.ChannelId, StringComparer.OrdinalIgnoreCase)
@@ -97,9 +100,9 @@ public sealed class EpgService : IDisposable
         await _lock.WaitAsync(_lifetimeToken).ConfigureAwait(false);
         try
         {
-            if (_cache.Count >= 8 && !_cache.ContainsKey(url))
+            if (_cache.Count >= 8 && !_cache.ContainsKey(cacheKey))
                 _cache.Remove(_cache.MinBy(pair => pair.Value.LoadedAt).Key);
-            _cache[url] = cache;
+            _cache[cacheKey] = cache;
         }
         finally { _lock.Release(); }
         return cache;

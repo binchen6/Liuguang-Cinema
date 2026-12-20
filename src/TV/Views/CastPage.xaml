@@ -111,6 +111,7 @@
                     <Button Content="投屏帮助" Style="{StaticResource GhostButtonStyle}" Click="OnHelpClick" HorizontalAlignment="Center" />
                 </StackPanel>
             </ScrollViewer>
+            <controls:FeedTopButton x:Name="CastTop" Grid.Column="1" Target="{Binding ElementName=CastScroll}" />
 
             <controls:GlassSurface x:Name="StageFrame" Grid.Column="0" CornerRadius="{StaticResource RadiusPanel}"
                                    Padding="0" AutomationProperties.Name="投屏内容">

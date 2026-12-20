@@ -48,6 +48,7 @@ public sealed partial class MediaServerDialog : ContentDialog
     {
         _lastPassedTest = null;
         _cancelOperation?.Invoke();
+        UpdateSecretHint();
     }
 
     private MediaServerKind SelectedKind => (MediaServerKind)Math.Clamp(KindBox.SelectedIndex, 0, 3);
@@ -103,28 +104,34 @@ public sealed partial class MediaServerDialog : ContentDialog
             UsernameLabel.Text = "匹配用户名（选填）";
             UsernameBox.PlaceholderText = "留空自动选用首个可用用户";
             SecretLabel.Text = "API Key";
-            SecretBox.PlaceholderText = _editing is not null && !string.IsNullOrEmpty(_editing.ProtectedSecret)
-                ? "已加密保存，留空保持不变" : "请输入 Emby / Jellyfin API Key";
+            SecretBox.PlaceholderText = "请输入 Emby / Jellyfin API Key";
         }
         else if (isEmbyFamily)
         {
             UsernameLabel.Text = "用户名";
             UsernameBox.PlaceholderText = "请输入 Emby / Jellyfin 用户名";
             SecretLabel.Text = "密码";
-            SecretBox.PlaceholderText = _editing is not null && !string.IsNullOrEmpty(_editing.ProtectedSecret)
-                ? "已加密保存，留空保持不变" : "请输入密码（可为空）";
+            SecretBox.PlaceholderText = "请输入密码（可为空）";
         }
         else
         {
             UsernameLabel.Text = kind == MediaServerKind.Nas ? "NAS 用户名（免密可留空）" : "WebDAV 用户名（匿名可留空）";
             UsernameBox.PlaceholderText = "选填";
             SecretLabel.Text = "密码（免密可留空）";
-            SecretBox.PlaceholderText = _editing is not null && !string.IsNullOrEmpty(_editing.ProtectedSecret)
-                ? "已加密保存，留空保持不变" : "本机 DPAPI 加密存储";
+            SecretBox.PlaceholderText = "本机 DPAPI 加密存储";
         }
+        UpdateSecretHint();
     }
 
-    private MediaServerConfig BuildDraft(out string? plainSecret)
+    private void UpdateSecretHint()
+    {
+        if (_editing is not { ProtectedSecret.Length: > 0 } || SecretBox is null || AddressBox is null || NameBox is null ||
+            RootPathBox is null || UsernameBox is null || UseApiKeySwitch is null) return;
+        SecretBox.PlaceholderText = MediaServerService.CanReuseLogin(_editing, ReadFields())
+            ? "已加密保存，留空保持不变" : "地址或账号已变，留空不使用旧凭据";
+    }
+
+    private MediaServerConfig ReadFields()
     {
         var draft = _editing?.Copy() ?? new MediaServerConfig();
         draft.Kind = SelectedKind;
@@ -133,11 +140,22 @@ public sealed partial class MediaServerDialog : ContentDialog
         draft.RootPath = RootPathBox.Text.Trim();
         draft.Username = UsernameBox.Text.Trim();
         draft.UseApiKey = draft.Kind is MediaServerKind.Emby or MediaServerKind.Jellyfin && UseApiKeySwitch.IsOn;
+        return draft;
+    }
 
-        // When editing an existing config and PasswordBox is left empty, keep existing protected secret (pass null).
-        plainSecret = _editing is not null && string.IsNullOrEmpty(SecretBox.Password) && !string.IsNullOrEmpty(_editing.ProtectedSecret)
+    private MediaServerConfig BuildDraft(out string? plainSecret)
+    {
+        var draft = ReadFields();
+        var sameAccount = _editing is not null && MediaServerService.CanReuseLogin(_editing, draft);
+        if (!sameAccount)
+        {
+            draft.ProtectedSecret = draft.ProtectedToken = draft.UserId = "";
+            draft.ServerName = draft.ServerVersion = "";
+        }
+        plainSecret = sameAccount && string.IsNullOrEmpty(SecretBox.Password) && !string.IsNullOrEmpty(draft.ProtectedSecret)
             ? null
             : SecretBox.Password;
+        if (draft.UseApiKey && !string.IsNullOrEmpty(plainSecret)) draft.UserId = "";
         return draft;
     }
 
@@ -211,7 +229,7 @@ public sealed partial class MediaServerDialog : ContentDialog
             if (!string.IsNullOrWhiteSpace(test.ServerName)) draft.ServerName = test.ServerName;
             if (!string.IsNullOrWhiteSpace(test.ServerVersion)) draft.ServerVersion = test.ServerVersion;
             if (!string.IsNullOrWhiteSpace(test.UserId)) draft.UserId = test.UserId;
-            SavedServer = await _service.SaveServerAsync(draft, plainSecret, test.AccessToken, operation.Token);
+            SavedServer = await _service.SaveDraftAsync(draft, plainSecret, test.AccessToken, _editing, operation.Token);
         }
         catch (OperationCanceledException) when (operation.IsCancellationRequested)
         {

@@ -7,7 +7,8 @@ internal sealed record CloudShareLink(CloudProviderKind Provider, string ShareId
     public static bool TryParse(string url, out CloudShareLink link)
     {
         link = null!;
-        if (!Uri.TryCreate(url, UriKind.Absolute, out var uri) || uri.Scheme is not ("http" or "https") || uri.UserInfo.Length > 0)
+        if (!Uri.TryCreate(url, UriKind.Absolute, out var uri) || uri.Scheme is not ("http" or "https") ||
+            uri.UserInfo.Length > 0 || !uri.IsDefaultPort)
             return false;
 
         CloudProviderKind? provider = uri.IdnHost switch

@@ -14,15 +14,187 @@ using TV.Models;
 using TV.Services.Cloud;
 using TV.Services.Configuration;
 using TV.Services.Http;
+using TV.Services.Link;
 using TV.Services.Packs;
 using TV.Services.Persistence;
 using TV.Services.Playback;
 using TV.Services.Spider;
 using TV.Services.Vod;
 using TV.Services.Vod.Native;
+using FilterSet = TV.ViewModels.VodCategoryFilterSet;
+using PhoneCatalog = TV.Services.Link.LinkCatalog;
 
 internal static class RepositoryAdaptationRegressions
 {
+    private static void CheckBilibiliPages(Action<bool, string> check)
+    {
+        const string target = "https://www.bilibili.com/video/BV1eF411e72y";
+        using var detail = JsonDocument.Parse("""
+            {"aid":123,"bvid":"BV1eF411e72y","pages":[{"page":1,"cid":72},{"page":2,"cid":75}]}
+            """);
+        var video = detail.RootElement;
+        check(BilibiliPage.Parse(target + "?p=2&cid=75&tracking=ignored")?.Select(video) == "123+75" &&
+              BilibiliPage.Parse("http://m.bilibili.com/video/av123/?cid=75")?.Select(video) == "123+75" &&
+              BilibiliPage.Parse("https://bilibili.com/video/av123")?.Select(video) == "123+72",
+            "Official Bilibili links use the matching raw part and only a plain video defaults to part one");
+        bool Reject(string raw, JsonElement data)
+        {
+            try { return BilibiliPage.Parse(raw)?.Select(data) == null; }
+            catch (InvalidDataException) { return true; }
+        }
+        check(Reject(target + "?p=1&cid=75", video) && Reject(target + "?p=2&p=1", video) &&
+              Reject(target + "?p", video) && Reject(target + "?cid=", video) &&
+              Reject(target + "?cid=0", video) && Reject(target + "?p=2147483648", video) &&
+              Reject(target + "?p=3", video) && Reject(target.Replace("e72y", "e72z"), video) &&
+              Reject("https://bilibili.com/video/av124", video),
+            "An invalid, missing or inconsistent official part cannot silently play the first episode");
+        check(BilibiliPage.Parse(target.Replace("www.", "user@www.")) == null &&
+              BilibiliPage.Parse(target.Replace(".com/", ".com.example.invalid/")) == null &&
+              BilibiliPage.Parse(target.Replace(".com/", ".com:8080/")) == null &&
+              BilibiliPage.Parse("https://catalog.example.invalid/?target=" + target) == null &&
+              BilibiliPage.Parse("https://www.bilibili.com/video/ep11") == null &&
+              BilibiliPage.Parse("https://www.bilibili.com/bangumi/play/av123") == null,
+            "Nested URLs, lookalikes, non-standard authorities and unrelated paths are never account routes");
+        const string season = "https://www.bilibili.com/bangumi/play/";
+        using var series = JsonDocument.Parse("""
+            {"season_id":8,"title":"正片","episodes":[
+                {"aid":1,"cid":9,"id":30,"badge":"预告","title":"1"},
+                {"aid":2,"cid":10,"id":31,"title":"1"},
+                {"aid":3,"cid":11,"id":32,"title":"2"}]}
+            """);
+        var list = series.RootElement;
+        check(BilibiliPage.Parse(season + "ep32")?.Select(list) == "3+11+ep32" &&
+              BilibiliPage.Parse(season + "ss8?cid=10")?.Select(list) == "2+10+ep31" &&
+              Reject(season + "ss8", list) && Reject(season + "ep30", list) &&
+              Reject(season + "ep31?cid=11", list) && Reject(season + "ep31?p=1", list) &&
+              Reject(season + "ss9?cid=10", list),
+            "Only one matching full Bilibili episode can satisfy a season link, excluding trailers and wrong episodes");
+        var source = new SourceSite { Name = "同名仓", RepositoryUrl = "https://user:private@catalog.example.invalid/private?token=hidden" };
+        var identity = new BilibiliPagePermission(source, 1, new string('a', 56) + "abcd1234");
+        check(identity.OriginLabel == "站点「同名仓」\n仓库域名 catalog.example.invalid · 识别码 abcd1234",
+            "A Bilibili permission prompt shows the host and a short identity without credentials, query or path");
+        source.RepositoryUrl = @"C:\Users\private\videos.json";
+        source.Name = "同名仓\u202e\nfake.example.invalid";
+        check(identity.OriginLabel == "本地或未标注来源的仓库 · 识别码 abcd1234",
+            "Local paths and deceptive display names never enter a Bilibili permission prompt");
+    }
+
+    private sealed class BiliRouteFixture : HttpMessageHandler
+    {
+        internal int Count;
+        internal HttpStatusCode Status = HttpStatusCode.OK;
+        internal string Body = """{"code":0,"data":{"v_voucher":"manual"}}""";
+        protected override Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, CancellationToken token)
+        {
+            token.ThrowIfCancellationRequested();
+            if (request.RequestUri is not { Scheme: "https", IdnHost: "api.bilibili.com", IsDefaultPort: true,
+                    AbsolutePath: "/x/player/playurl" } uri || !uri.Query.Split('&').Contains("qn=64") ||
+                !request.Headers.TryGetValues("Cookie", out var cookies) || cookies.Single() != "buvid3=fixture" ||
+                request.Headers.Contains("X-Imported"))
+                throw new InvalidOperationException("Unexpected Bilibili quality, target or account fields");
+            Interlocked.Increment(ref Count);
+            return Task.FromResult(new HttpResponseMessage(Status)
+            {
+                RequestMessage = request,
+                Content = new StringContent(Body, Encoding.UTF8, "application/json")
+            });
+        }
+    }
+
+    private sealed class LiveImportFixture : HttpMessageHandler
+    {
+        internal bool Leaked;
+        protected override Task<HttpResponseMessage> SendAsync(HttpRequestMessage request,CancellationToken token)
+        {
+            if (request.RequestUri!.Host == "config.example.invalid")
+                return Task.FromResult(new HttpResponseMessage(HttpStatusCode.Found) { RequestMessage = request,
+                    Headers = { Location = new Uri("https://list.example.invalid/folder/main.m3u") } });
+            Leaked |= request.Headers.Contains("X-Token");
+            return Task.FromResult(new HttpResponseMessage(HttpStatusCode.OK) { RequestMessage = request,
+                Content = new StringContent("""
+                    #EXTM3U x-tvg-url="../guide.xml"
+                    #EXTINF:-1 tvg-id='id' tvg-logo="./logo.png" tvg-name="City, TV",City, TV
+                    #EXTGRP:新闻
+                    ./one.m3u8
+                    #EXTINF:-1 tvg-name=其他,
+                    ./two.m3u8
+                    体育，#genre#
+                    节目，../a.m3u8$高清#//media.example.invalid/channel$备用
+                    节目，../a.m3u8
+                    动画，https://media.example.invalid/s?sig=x$y#part
+                    危险,http://u:p@example.invalid/channel
+                    本地,file:///outside
+                    """) });
+        }
+    }
+
+    private static async Task CheckLiveImportsAsync(string directory,DatabaseService database,Action<bool,string> check)
+    {
+        using var fixture = new LiveImportFixture();
+        using var http = new SourceHttpClient(fixture);
+        var live = new TV.Services.Live.LiveService(http);
+        var source = new LiveSource { Name = "测试",Url = "https://config.example.invalid/route", UserAgent = "Sample/1",
+            Header = JsonSerializer.SerializeToElement(new Dictionary<string,string> { ["X-Token"] = "local-only" }) };
+        var rows = await live.LoadAsync([source]);
+        check(rows.Count == 5 && rows[0].Name == "City, TV" && rows[0].Group == "新闻" && rows[0].EpgId == "id" &&
+            rows[0].Url == "https://list.example.invalid/folder/one.m3u8" && rows[0].Logo == "https://list.example.invalid/folder/logo.png" &&
+            rows[0].EpgUrl == "https://list.example.invalid/guide.xml" && rows[1].Group != "新闻" && rows[1].Name == "其他",
+            "Live playlists use the final URL for media and guide links and respect quoted titles and EXTGRP scope");
+        check(!fixture.Leaked && rows.All(r => !r.Headers.ContainsKey("X-Token") && r.Headers.GetValueOrDefault("User-Agent") == "Sample/1") &&
+            rows[2].Group == "体育" && rows[2].LineName == "高清" && rows[3].LineName == "备用" &&
+            rows[4].Url == "https://media.example.invalid/s?sig=x$y#part",
+            "TXT lines retain route labels and signed fragments without leaking authentication to redirect targets");
+        var nested = SourceConfigService.Parse("""
+            {"lives":[[],[{"name":"合并","channels":[
+              {"name":"新闻","channels":[{"name":"一,二","tvg-id":"abc","logo":"logo.png","urls":[
+                {"name":"主线","url":"./a.m3u8"},"./a.m3u8",{"label":"备用","url":"//media.example.invalid/b.m3u8"}]}]},
+              {"name":"体育","list":[{"name":"一,二","urls":{"直播":"../c.m3u8"}}]}]}]]}
+            """);
+        SourceConfigService.NormalizeLinks(nested,new Uri("https://list.example.invalid/folder/manifest.json"));
+        var channels = await live.LoadAsync(nested.Lives);
+        check(channels.Count == 3 && channels[0].Url == "https://list.example.invalid/folder/a.m3u8" &&
+            channels[0].Group == "新闻" && channels[0].LineName == "主线" && channels[1].LineName == "备用" &&
+            channels[2].Group == "体育" && channels[2].Url == "https://list.example.invalid/c.m3u8" && channels[2].LineName == "直播",
+            "Nested inline JSON groups keep same-name channels separate and preserve route maps and relative links");
+        var peer = new LiveSource { PublicOnly = true, UserAgent = "Ignore/1", Inline = """
+            #EXTM3U x-tvg-url="http://127.0.0.1/guide"
+            #EXTINF:-1 tvg-logo="http://192.168.1.10/logo",公开
+            https://media.example.invalid/a.m3u8#http://localhost/b.m3u8
+            本地,rtsp://10.0.0.2/live
+            """ };
+        var channel = (await live.LoadAsync([peer])).Single();
+        check(channel.PublicOnly && channel.Headers.Count == 0 && channel.EpgUrl.Length == 0 && channel.Logo.Length == 0 &&
+            channel.Url == "https://media.example.invalid/a.m3u8", "Linked live imports reject local routes, metadata and custom headers");
+        check(await ThrowsAsync<InvalidOperationException>(() => live.LoadAsync([new LiveSource {
+                Url = "proxy://do=live&type=txt&ext=http://127.0.0.1/list" }])) &&
+            await ThrowsAsync<OperationCanceledException>(() => live.LoadAsync([peer],new CancellationToken(true))),
+            "Legacy live wrappers cannot address loopback and cancellation wins before processing an inline list");
+
+        using var config = new SourceConfigService(http,database);
+        foreach (var (suffix,body) in new[] {
+            ("m3u","#EXTM3U\n#EXTINF:-1,示例\nhttps://media.example.invalid/one.m3u8"),
+            ("m3u8","#EXTM3U\n#EXTINF:-1,示例\nhttps://media.example.invalid/one.m3u8"),
+            ("txt","示例,https://media.example.invalid/one.m3u8"),
+            ("json","""[{"name":"示例","url":"https://media.example.invalid/one.m3u8"}]""") })
+        {
+            var path = Path.Combine(directory,"live-test." + suffix);
+            await File.WriteAllTextAsync(path,body);
+            await config.ImportLocalAsync(path,"直播测试");
+            var imported = (await config.GetImportsAsync()).Single(row => row.Name == "直播测试");
+            try
+            {
+                var entries = await live.LoadAsync(imported.Document.Lives);
+                check(entries.Count == 1 && entries[0].Name == "示例" && entries[0].Url == "https://media.example.invalid/one.m3u8",
+                    "Standalone local " + suffix + " reaches the live service through managed repository storage");
+            }
+            finally { await config.RemoveImportAsync(imported.Url); }
+        }
+        var video = Path.Combine(directory,"not-a-channel-list.m3u8");
+        await File.WriteAllTextAsync(video,"#EXTM3U\n#EXT-X-TARGETDURATION:5\n#EXTINF:5,片段\nhttps://media.example.invalid/1.ts");
+        check(await ThrowsAsync<InvalidDataException>(() => config.ImportLocalAsync(video)) &&
+            !TV.Services.Live.LiveService.IsPlaylist(Encoding.UTF8.GetBytes("#EXTM3U\n#EXT-X-STREAM-INF:BANDWIDTH=10\n./one.m3u8"),source),
+            "Media and master HLS manifests never populate the IPTV channel list");
+    }
 
     private sealed class SubscriptionFixture : HttpMessageHandler
     {
@@ -45,6 +217,98 @@ internal static class RepositoryAdaptationRegressions
                 _ => throw new InvalidOperationException("Unexpected fixture path " + path)
             };
             return Task.FromResult(new HttpResponseMessage(HttpStatusCode.OK) { RequestMessage = request, Content = new StringContent(body) });
+        }
+    }
+
+    private static async Task CheckReservedLibraryAsync(DatabaseService database, SourceHttpClient http, Action<bool,string> check)
+    {
+        const string json = """
+            {"sites":[{"key":"app:personal:bilibili","name":"哔哩哔哩","api":"csp_Bili","type":3},
+                      {"key":" APP:PERSONAL:BILIBILI ","api":"./other","type":1},
+                      {"key":"app:personal:bilibili-copy","api":"./cms","type":1}]}
+            """;
+        var parsed = SourceConfigService.Parse(json);
+        check(parsed.Sites is [{ Key: "app:personal:bilibili-copy" }],
+            "Both local and remote imports strip only the host-reserved account key");
+        var untrusted = JsonSerializer.Deserialize<ConfigDocument>(json, JsonUtil.Options)!;
+        const string origin = "https://fixture.example.invalid/catalog";
+        check(TV.Services.Link.LinkIdentity.Digest(untrusted.Sites[0], origin) == "" &&
+              TV.Services.Link.LinkIdentity.Digest(untrusted.Sites[1], origin) == "",
+            "The host account cannot be addressed by a paired catalog or library update");
+        var previous = await database.GetSettingAsync("source.imports");
+        try
+        {
+            var entries = new[] { new ImportedRepository(origin, "local", untrusted),
+                new ImportedRepository(origin + "-paired", "paired", untrusted) { IsLinked = true } };
+            await database.SetSettingAsync("source.imports", JsonSerializer.Serialize(entries, JsonUtil.Options));
+            using var recovered = new SourceConfigService(http, database);
+            var imports = await recovered.GetImportsAsync();
+            check(imports.Count == 2 && imports.All(r => r.Document.Sites is [{ Key: "app:personal:bilibili-copy" }]) &&
+                recovered.FindSite(BilibiliVodProvider.LibraryKey)?.IsPersonalBilibili == true &&
+                recovered.FindParsesForSite(BilibiliVodProvider.LibraryKey).Count == 0,
+                "Reloading local or paired legacy snapshots cannot substitute a site for the account library");
+            await CheckLocalKeyAsync(database, http, check);
+        }
+        finally
+        {
+            if (previous == null) await database.DeleteSettingAsync("source.imports");
+            else await database.SetSettingAsync("source.imports", previous);
+        }
+    }
+
+    private static async Task CheckLocalKeyAsync(DatabaseService database, SourceHttpClient http, Action<bool,string> check)
+    {
+        const string origin = "https://example.com/fixture";
+        var catalog = SourceConfigService.Parse("""
+            {"sites":[{"key":" local ","type":3,"api":"csp_Bili"},{"key":"~repo~local","type":3,"api":"csp_Bili"},
+                      {"key":"~repo~~repo~local","type":3,"api":"csp_Bili"},{"key":"~REPO~LOCAL","type":3,"api":"csp_Bili"},
+                      {"key":"mediaserver:demo","type":3,"api":"csp_Bili"},{"key":"~repo~mediaserver:demo","type":3,"api":"csp_Bili"},
+                      {"key":"ordinary","type":3,"api":"csp_Bili"}]}
+            """);
+        string[] raw = ["local", "~repo~local", "~repo~~repo~local", "~REPO~LOCAL", "mediaserver:demo", "~repo~mediaserver:demo", "ordinary"];
+        var keys = catalog.Sites.Select(site => site.Key).ToArray();
+        check(keys.Distinct(StringComparer.Ordinal).Count() == raw.Length && keys.All(key => !RepositorySiteKeyConverter.HostKey(key)) &&
+            catalog.Sites.Select(site => site.RepositoryKey).SequenceEqual(raw) && catalog.Sites[0].Name == "local" && keys[^1] == "ordinary",
+            "A repository named local and arbitrary alias prefixes remain distinct from host files");
+        check(!NativeVodProviderRouter.AllowsAutomaticTitleSearch("mediaserver:demo", null) &&
+            VodClientRouter.DesktopCard(new VodItem { SiteKey = "MediaServer:demo" }).SiteKey == "",
+            "Private media library titles and server identities cannot be supplied through a remote catalog");
+        var roundTrip = SourceConfigService.Parse(JsonSerializer.Serialize(catalog, JsonUtil.Options));
+        check(roundTrip.Sites.Select(site => site.Key).SequenceEqual(keys) && roundTrip.Sites.Select(site => site.RepositoryKey).SequenceEqual(raw) &&
+            TV.Services.Link.LinkIdentity.Digest(roundTrip.Sites[0], "scope") == LinkIdentity.Hash("LGC15:scope5:local1:38:csp_Bili0:0:--"),
+            "Escaping is reversible and does not change the Android digest input");
+        await database.SetSettingAsync("source.imports", JsonSerializer.Serialize(new[] { new ImportedRepository(origin, "local", catalog) }, JsonUtil.Options));
+        using var restored = new SourceConfigService(http, database);
+        var sites = (await restored.GetImportsAsync()).Single().Document.Sites;
+        var digest = LinkIdentity.Digest(sites[0]);
+        var old = new VodItem { SiteKey = keys[0], Id = "qa-alias-" + Guid.NewGuid().ToString("N"), Name = "旧记录" };
+        var current = old.Copy();
+        current.Name = "新记录";
+        current.LibrarySiteDigest = digest;
+        var oldId = DatabaseService.GetVodId(old.SiteKey, old.Id);
+        var sync = new LinkSync(database, () => restored);
+        try
+        {
+            await database.SetVodFavoriteAsync(old, true);
+            await database.SetVodFavoriteAsync(current, true);
+            await database.SaveHistoryAsync(new PlaybackRequest { Kind = PlaybackKind.Vod, Title = current.Name, SiteKey = current.SiteKey,
+                VodId = current.Id, Item = current }, 2400, 20000);
+            var rows = await sync.SnapshotAsync(LinkScope.Repositories | LinkScope.History | LinkScope.Favorites, CancellationToken.None);
+            var records = rows.Where(row => row.Id == current.Id).ToList();
+            check((await database.GetFavoritesAsync()).Any(entry => entry.Id == oldId && entry.Title == old.Name) &&
+                records.Count == 2 && records.Select(row => row.Scope).Distinct().Count() == 2 &&
+                records.All(row => row.Site == digest && row.Title == current.Name) && sync.Excluded > 0,
+                "Only digest-bound history and favorites reach the phone, preserving a legacy literal alias without guessing its owner");
+            check(restored.FindSite("local") == null && sites.Select(site => site.Key).SequenceEqual(keys) &&
+                rows.Any(row => row.Scope == (int)LinkScope.Repositories && row.Id == origin && row.Site == "") &&
+                digest == LinkIdentity.Hash("LGC1" + origin.Length + ":" + origin + "5:local1:38:csp_Bili0:0:--"),
+                "A computer sends only the original repository location and portable Android site identity");
+        }
+        finally
+        {
+            await database.DeleteHistoryAsync(oldId);
+            await database.SetFavoriteAsync(oldId, "", "", "Vod", "", "", false);
+            await database.SetVodFavoriteAsync(current, false);
         }
     }
 
@@ -174,8 +438,84 @@ internal static class RepositoryAdaptationRegressions
     }
 
 
+    private static void CheckDynamicCategoryFilters(Action<bool, string> check)
+    {
+        var site = new SourceSite { Key = "fixture", Name = "目录", Type = 3, Api = "csp_Directory" };
+        var session = new object();
+        const int revision = 3;
+        const string opaque = "{\"section\":3,\"sort\":\"date desc\"}";
+        var sub = new { key = "uzSub", name = "子分类", value = new[] {
+            new { n = "全部", v = "" }, new { n = "甲", v = opaque } } };
+        var year = new { key = "uzF0", name = "年份", value = new[] {
+            new { n = 2026, v = 2026 }, new { n = 2025, v = 2025 } } };
+        var home = PhoneCatalog.Parse(JsonSerializer.SerializeToElement(new {
+            @class = new[] { new { type_id = "A", type_name = "电影" }, new { type_id = "B", type_name = "剧集" } },
+            filters = new { A = new[] { sub }, B = new[] { year } }
+        }), site, "home", "");
+        JsonElement Category(object filters) => PhoneCatalog.Parse(JsonSerializer.SerializeToElement(
+            new { filters, page = 2, pagecount = 3 }), site, "category", "A").Filters;
+        var set = new FilterSet();
+        set.Reset(site, session, revision, home.Filters);
+        int events = 0;
+        void Changed() => events++;
+        var first = set.Open("A", Changed).Single();
+        first.Selected = first.Values[1];
+        var sent = FilterSet.Selected(new[] { first });
+        check(events == 1 && sent.Count == 1 && sent["uzSub"] == opaque,
+            "Desktop sends the selected linked filter value as an opaque string");
+        var update = Category(new { A = new object[] { sub, year }, B = new string('x', 130 * 1024) });
+        check(update.ValueKind == JsonValueKind.Object && !update.TryGetProperty("B", out _) &&
+            set.Merge(site, session, revision, "A", update) && !set.Merge(site, session, revision, "A", update) &&
+            home.Filters.GetProperty("A").GetArrayLength() == 1,
+            "Later category pages can extend home filters without importing siblings or mutating cached home data");
+        var choices = set.Open("A", Changed, sent);
+        first.Selected = first.Default;
+        check(events == 1 && choices.Count == 2 && choices[0].Selected.Value == opaque &&
+            choices[1].Selected.Value == "" && FilterSet.Selected(choices).Count == 1,
+            "Matching selections survive a refresh without replaying callbacks or selecting the first real option");
+        choices[1].Selected = choices[1].Values.Single(v => v.Name == "2026");
+        sent = FilterSet.Selected(choices);
+        check(events == 2 && sent["uzF0"] == "2026" && sent["uzSub"] == opaque &&
+            FilterSet.Matches(sent,choices),
+            "Linked subcategory and numeric filter groups submit together");
+        var invalid = new object[] {
+            new { B = new[] { sub } }, new { A = new[] { sub, sub } }, new { A = new { key = "bad" } },
+            new { A = new[] { new { key = "k\n", value = sub.value } } },
+            new { A = new[] { new { key = "k", value = new[] { new { n = "值", v = new string('a', 2049) } } } } },
+            new { A = Enumerable.Range(0, 33).Select(i => new { key = "k" + i, value = sub.value }) }
+        };
+        check(invalid.All(bad => !set.Merge(site, session, revision, "A", Category(bad))) &&
+            set.Open("A", Changed, sent).Count == 2,
+            "Omitted, malformed, duplicate and oversized filter updates leave the previous category intact");
+        var sibling = set.Open("B", Changed).Single();
+        choices[1].Selected = choices[1].Default;
+        check(events == 2 && sibling.Key == "uzF0" && sibling.Selected.Value == "" &&
+            FilterSet.Selected(set.Open("A", Changed)).Count == 0,
+            "Changing categories isolates selections and disables callbacks from old controls");
+        var replacement = Category(new { A = new[] { year } });
+        check(set.Merge(site, session, revision, "A", replacement) &&
+            !FilterSet.Matches(sent,set.Open("A", Changed, sent)) &&
+            FilterSet.Selected(set.Open("A", Changed, sent)).Single().Key == "uzF0",
+            "Revoked filter keys disappear from the next request");
+        var clear = Category(new { A = Array.Empty<object>() });
+        check(!set.Merge(new SourceSite { Key = site.Key }, session, revision, "A", clear) &&
+            !set.Merge(site, new object(), revision, "A", clear) &&
+            !set.Merge(site, session, revision + 1, "A", clear) &&
+            set.Merge(site, session, revision, "A", clear) && set.Open("A", Changed).Count == 0 &&
+            set.Open("B", Changed).Count == 1,
+            "Only the current source, link and catalog generation may explicitly clear a category");
+        var old = set.Open("B", Changed).Single();
+        set.Reset(site, null, revision);
+        old.Selected = old.Values[1];
+        check(events == 2 && set.Open("B", Changed).Count == 0 &&
+            !set.Merge(site, session, revision, "A", update) && set.Merge(site, null, revision, "A", replacement) &&
+            set.Open("A", Changed).Single().Selected.Value == "2026",
+            "Disconnect forgets phone filters and rejects late replies while preserving native provider defaults");
+    }
+
     internal static async Task RunAsync(string directory, Action<bool, string> check)
     {
+        CheckDynamicCategoryFilters(check);
         await SiteLinkRegressions.RunAsync(check);
         CheckAnimeTransport(check);
         await CheckRepeatedInsertAsync(check);
@@ -240,6 +580,13 @@ internal static class RepositoryAdaptationRegressions
         using var http = new SourceHttpClient(handler);
         var database = new DatabaseService();
         await CheckSubscriptionsAsync(database,check);
+        await CheckReservedLibraryAsync(database, http, check);
+        CheckBilibiliPages(check);
+        await CheckLiveImportsAsync(directory,database,check);
+        await UzVideoRegressions.RunAsync(directory, database, check);
+        await WebDavRangeRegressions.RunAsync(database, check);
+        await CloudShareRegressions.RunAsync(database, check);
+        await CloudDirectoryPagingRegressions.RunAsync(database, check);
         await CheckDiyCmsAsync(database, check);
         var huaziSessions = new SiteSessionStore(database);
         await huaziSessions.SaveAsync(new Uri("https://www.huazidm.com/"), "verified=1", "Verified UA");
@@ -606,6 +953,58 @@ internal static class RepositoryAdaptationRegressions
         var packedProvider = new RepoPackVodProvider(packs, NativeVodProviderRouter.CreateDefault(http, cloud, bili), bili, js, new CmsClient(http), http);
         var protocolHome = await packedProvider.GetHomeAsync(new SourceSite { Key = "protocol", Api = "csp_ProtocolFixture", Type = 3, Ext = JsonSerializer.SerializeToElement(new { key = AppFixture.Key }) });
         check(protocolHome.List.Single().Id == "recipe", "Imported declarative pack performs real HTTP, AES, mapping and media-model dispatch");
+        var biliZip = Path.Combine(directory, "bili-route.zip");
+        using (var archive = ZipFile.Open(biliZip, ZipArchiveMode.Create)) Write(archive, "pack.json", """
+            {"id":"bili-route","name":"账号与画质","version":"1.0.0","sites":[
+                {"api":"csp_AccountFixture","kind":"alias","aliasApi":"csp_Bili"},
+                {"api":"csp_TopicFixture","kind":"bili-preset"}]}
+            """);
+        await packs.ImportPackAsync(biliZip);
+        using (var biliRouteHandler = new BiliRouteFixture())
+        using (var scoped = new SourceHttpClient(biliRouteHandler))
+        using (var runtime = new SpiderRuntime(database))
+        {
+            var official = new BilibiliVodProvider(scoped, cloud);
+            using var providers = new NativeVodProviderRouter([official]);
+            var pack = new RepoPackVodProvider(packs, providers, official, js, new CmsClient(scoped));
+            using var router = new VodClientRouter(new CmsClient(scoped), new SpiderVodClient(runtime, scoped), providers, repoPack: pack);
+            foreach (var apiName in new[] { "csp_Bili", "csp_AccountFixture", "csp_TopicFixture" })
+            {
+                var source = new SourceSite { Type = 3, Key = "origin-" + apiName, Api = apiName, Name = "fixture",
+                    Header = JsonSerializer.SerializeToElement(new Dictionary<string, string>
+                        { ["Cookie"] = "buvid3=fixture", ["X-Imported"] = "excluded" }) };
+                SiteVerificationRequiredException? pending = null;
+                try { await router.ResolvePlayAsync(source, "B站", "11+12", new QualityOption("720p", 720),
+                    null, true, false, false, CancellationToken.None); }
+                catch (SiteVerificationRequiredException challenge) { pending = challenge; }
+                check(router.UsesBilibiliAccount(source) && pending != null && pending.SiteKey == source.Key &&
+                      pending.Kind == SiteVerificationKind.BrowserChallenge && pending.TargetUri.AbsoluteUri == "https://search.bilibili.com/",
+                    apiName + " preserves account scope, download quality and manual challenge ownership");
+            }
+            check(biliRouteHandler.Count == 3 && !router.UsesBilibiliAccount(new SourceSite
+                { Type = 3, Key = "csp_Bili", Name = "B站账号", Api = "csp_OtherFixture" }),
+                "An arbitrary label cannot become an official account route");
+            foreach (var (status, body, expected) in new[]
+            {
+                (HttpStatusCode.Forbidden, """{"code":-352}""", "HTTP 403 with a verification envelope"),
+                (HttpStatusCode.TooManyRequests, """{"code":-101,"v_voucher":"required"}""", "non-200 expired login with a voucher"),
+                (HttpStatusCode.OK, """{"code":-101,"result":{"v_voucher":"required"}}""", "verification before login retry"),
+                (HttpStatusCode.OK, """<html>请完成验证<div class="geetest"></div></html>""", "challenge HTML labeled as JSON")
+            })
+            {
+                biliRouteHandler.Status = status;
+                biliRouteHandler.Body = body;
+                var count = biliRouteHandler.Count;
+                var wrapped = new SourceSite { Key = "wrapped", Type = 3, Api = "csp_AccountFixture",
+                    Header = JsonSerializer.SerializeToElement(new Dictionary<string, string> { ["Cookie"] = "buvid3=fixture" }) };
+                SiteVerificationRequiredException? pending = null;
+                try { await router.ResolvePlayAsync(wrapped, "B站", "11+12", new QualityOption("720p", 720),
+                    null, true, false, false, CancellationToken.None); }
+                catch (SiteVerificationRequiredException challenge) { pending = challenge; }
+                check(pending is { Kind: SiteVerificationKind.BrowserChallenge, SiteKey: "wrapped" } &&
+                      biliRouteHandler.Count == count + 1, "Bilibili manual check without anonymous retries: " + expected);
+            }
+        }
         var aliasZip = Path.Combine(directory, "stateful-alias.zip");
         using (var archive = ZipFile.Open(aliasZip, ZipArchiveMode.Create)) Write(archive, "pack.json", """
             {"id":"session-alias","name":"会话别名","version":"1.0.0","sites":[{"api":"csp_WarehouseSession","kind":"alias","aliasApi":"csp_SessionFixture"}]}

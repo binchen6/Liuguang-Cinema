@@ -19,7 +19,7 @@ public sealed partial class VodCardViewModel : ObservableObject
     {
         Item = item;
         _services = services;
-        SourceSite = services.Config.FindSite(item.SiteKey);
+        SourceSite = Services.Link.LinkSync.SiteFor(services,item);
     }
 
     public VodItem Item { get; private set; }
@@ -47,7 +47,8 @@ public sealed partial class VodCardViewModel : ObservableObject
             if (SetProperty(ref _searchSourceCount, value)) OnPropertyChanged(nameof(SearchSourceLabel));
         }
     }
-    public string Badge => Item.Remarks?.Trim() is { Length: > 0 } remark && remark is not ("0" or "-" or "暂无") ? remark : "";
+    public string Badge => Item.LinkedFolder ? "目录" : Item.LinkedTitle ? "全站找片" :
+        Item.Remarks?.Trim() is { Length: > 0 } remark && remark is not ("0" or "-" or "暂无") ? remark : "";
     public string SpotlightMetadata => MetadataLine(Item, _compactFeature);
     internal void SetCompactFeature(bool compact)
     {
@@ -186,9 +187,10 @@ public sealed partial class VodCardViewModel : ObservableObject
         _largeArtwork = false;
         IsMetadataLoading = false;
         if (changed) Poster = null;
-        if (Item.SiteKey != item.SiteKey)
+        if (Item.SiteKey != item.SiteKey || Item.LinkedSiteDigest != item.LinkedSiteDigest ||
+            Item.LibrarySiteDigest != item.LibrarySiteDigest)
         {
-            SourceSite = _services.Config.FindSite(item.SiteKey);
+            SourceSite = Services.Link.LinkSync.SiteFor(_services,item);
             SourceRevision = SourceSite is null ? 0 : _services.Vod.CatalogRevision(SourceSite);
             SearchLoadedAt = 0;
         }
@@ -224,7 +226,7 @@ public sealed partial class VodCardViewModel : ObservableObject
                 if (fallback != null) Poster = fallback;
             }
             if (Poster == null && item.DoubanPicture is { Length: > 0 } linked && linked != primaryUrl &&
-                NativeVodProviderRouter.AllowsAutomaticTitleSearch(item.SiteKey, SourceSite))
+                !item.LinkedTemporary && NativeVodProviderRouter.AllowsAutomaticTitleSearch(item.SiteKey, SourceSite))
             {
                 var fallback = await _services.Images.GetImageAsync(linked, large, token);
                 if (revision != _visualRevision) return;
@@ -232,7 +234,7 @@ public sealed partial class VodCardViewModel : ObservableObject
             }
         }
         Rating = item.Rating ?? string.Empty;
-        if (!NativeVodProviderRouter.AllowsAutomaticTitleSearch(item.SiteKey, SourceSite)) return;
+        if (item.LinkedTemporary || !NativeVodProviderRouter.AllowsAutomaticTitleSearch(item.SiteKey, SourceSite)) return;
         if (!priority && Poster is not null && !string.IsNullOrWhiteSpace(Rating)) return;
         IsMetadataLoading = true;
         try

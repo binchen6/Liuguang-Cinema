@@ -29,6 +29,7 @@ public sealed partial class App : Application
     public static IReadOnlyList<string> StartupVideoPaths { get; internal set; } = [];
     internal static MainWindow Window { get; private set; } = null!;
     internal static MainWindow PlaybackWindow => Window.PlaybackWindow;
+    private static Views.OfflineWindow? _offline;
 
     internal static void OpenLocal(string path) => OpenLocal([path]);
 
@@ -37,10 +38,50 @@ public sealed partial class App : Application
         if (paths.Count == 0) return;
         StartupVideoPath = paths[0];
         StartupVideoPaths = paths;
-        Window?.OpenLocal(paths);
+        if (_offline != null) _offline.Restore(paths);
+        else Window?.OpenLocal(paths);
+    }
+
+    internal static void RestoreActiveWindow()
+    {
+        if (_offline != null) _offline.Restore();
+        else Window?.RestoreWindow();
     }
 
     protected override void OnLaunched(LaunchActivatedEventArgs args)
+    {
+        if (NoticeConsent.AllowsNetwork()) StartApprovedApp();
+        else
+        {
+            _offline = new Views.OfflineWindow(StartupVideoPaths,ContinueAfterReading);
+            _offline.Activate();
+        }
+    }
+
+    private static void ContinueAfterReading(bool fromSettings)
+    {
+        if (_offline is not { } gate || !NoticeConsent.AllowsNetwork()) return;
+        if (fromSettings)
+        {
+            StartupVideoPath = null;
+            StartupVideoPaths = [];
+        }
+        PlayerOnly = StartupVideoPaths.Count != 0;
+        try { StartApprovedApp(); }
+        catch (Exception ex)
+        {
+            Diagnostics.Log("完整模式启动失败 " + ex.GetType().Name);
+            try { Services?.Dispose(); }
+            finally { Current.Exit(); }
+        }
+        finally
+        {
+            _offline = null;
+            gate.Close();
+        }
+    }
+
+    private static void StartApprovedApp()
     {
         Services = new AppServices(PlayerOnly);
         if (!PlayerOnly) _ = Task.Run(Services.SiteLink.Resume);
@@ -60,8 +101,9 @@ public sealed partial class App : Application
         TryFlushPlaybackHistoryOnExit();
         try
         {
-            AppPaths.EnsureCreated();
             var path = Path.Combine(AppPaths.Root, "last-error.log");
+            if (!TV.Services.Library.OfflineMedia.LocalPath(path,allowMissing:true)) return;
+            Directory.CreateDirectory(AppPaths.Root);
             File.AppendAllText(path, $"[{DateTimeOffset.Now:O}] {Diagnostics.Redact(e.Exception?.ToString() ?? e.Message)}\n");
         }
         catch { }

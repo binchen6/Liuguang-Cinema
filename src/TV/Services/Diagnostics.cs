@@ -22,12 +22,13 @@ public static partial class Diagnostics
             if (_closed) return;
             try
             {
+                var path = Path.Combine(Persistence.AppPaths.Root, "diagnostic.log");
+                if (_writer is null && !Library.OfflineMedia.LocalPath(path,allowMissing:true)) return;
                 if (!_dirCreated)
                 {
                     Directory.CreateDirectory(Persistence.AppPaths.Root);
                     _dirCreated = true;
                 }
-                var path = Path.Combine(Persistence.AppPaths.Root, "diagnostic.log");
                 if (_writer is null)
                 {
                     _size = File.Exists(path) ? new FileInfo(path).Length : 0;
@@ -71,7 +72,7 @@ public static partial class Diagnostics
 
     private static void RotateCore(string path)
     {
-        if (!File.Exists(path)) return;
+        if (!Library.OfflineMedia.LocalPath(path) || !Library.OfflineMedia.LocalPath(path + ".1",allowMissing:true)) return;
         File.Move(path, path + ".1", true);
         _size = 0;
     }

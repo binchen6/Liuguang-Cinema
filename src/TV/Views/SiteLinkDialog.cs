@@ -84,7 +84,8 @@ internal static class SiteLinkDialog
         {
             Header = "电脑连接地址", HorizontalAlignment = HorizontalAlignment.Stretch,
             ItemsSource = networks.Select(network => $"{network.Name} · {network.Address}").ToArray(),
-            SelectedIndex = networks.Length == 0 ? -1 : Math.Max(0, Array.FindIndex(networks, item => item.Address.ToString() == link.Address))
+            SelectedIndex = Array.FindIndex(networks, item => link.Address.Length > 0
+                ? item.Address.ToString() == link.Address : item.Name == link.SavedNetwork)
         };
         var path = link.BluetoothOnly ? 2 : link.Usb ? 1 : 0;
         var instructions = Note("");
@@ -170,9 +171,74 @@ internal static class SiteLinkDialog
         var syncStatus = Note(link.SyncStatus, "MetaText");
         var choices = new StackPanel { Spacing = 2 };
         var updating = false;
+        var directions = new[] { SyncDirection.PhoneToComputer, SyncDirection.ComputerToPhone, SyncDirection.Both };
+        var syncDirection = new ComboBox
+        {
+            Header = "本机允许的同步方向", HorizontalAlignment = HorizontalAlignment.Stretch,
+            ItemsSource = directions.Select(LinkSyncGrant.Label).ToArray(),
+            SelectedIndex = Array.IndexOf(directions, link.Direction),
+            PlaceholderText = "请选择同步方向"
+        };
+        var directionHint = Note("", "MetaText");
+        var applyDirection = new Button { Style = (Style)Application.Current.Resources["PrimaryButtonStyle"] };
+        var cancelDirection = new Button { Content = "取消", Style = (Style)Application.Current.Resources["SecondaryButtonStyle"] };
+        var directionActions = new StackPanel
+        {
+            Orientation = Orientation.Horizontal, Spacing = 8, Children = { applyDirection, cancelDirection },
+            Visibility = Visibility.Collapsed
+        };
+        SyncDirection? proposed = null;
+        void ShowDirection()
+        {
+            var current = link.Direction;
+            var target = proposed ?? current;
+            var hint = target switch
+            {
+                SyncDirection.PhoneToComputer => "只更新电脑，手机上的数据保持原样。",
+                SyncDirection.ComputerToPhone => "只更新手机，电脑上的数据保持原样。",
+                SyncDirection.Both => "双方都允许时，两台设备都能接收更新。",
+                _ => "当前方向无效，已暂停同步。"
+            };
+            directionHint.Text = proposed == null ? hint : $"当前为「{LinkSyncGrant.Label(current)}」。应用后，{hint}";
+            directionActions.Visibility = proposed == null ? Visibility.Collapsed : Visibility.Visible;
+            applyDirection.Content = "应用「" + LinkSyncGrant.Label(target) + "」";
+            foreach (var choice in choices.Children.OfType<CheckBox>())
+                choice.IsEnabled = proposed == null && current != SyncDirection.None;
+            syncNow.IsEnabled = proposed == null && link.ActiveScopes != LinkScope.None;
+        }
+        void SaveDirection()
+        {
+            if (proposed is not { } target) return;
+            try
+            {
+                link.SetDirection(target);
+                proposed = null;
+                ShowDirection();
+            }
+            catch (Exception ex)
+            {
+                Diagnostics.Log($"联动方向保存失败: {ex.GetType().Name}");
+                directionHint.Text = "无法保存同步方向，仍沿用原设置。请检查数据目录。";
+            }
+        }
+        syncDirection.SelectionChanged += (_, _) =>
+        {
+            if (updating || syncDirection.SelectedIndex < 0) return;
+            var selection = directions[syncDirection.SelectedIndex];
+            proposed = selection == link.Direction ? null : selection;
+            ShowDirection();
+            if (link.Scopes == LinkScope.None) SaveDirection();
+        };
+        applyDirection.Click += (_, _) => SaveDirection();
+        cancelDirection.Click += (_, _) =>
+        {
+            proposed = null;
+            syncDirection.SelectedIndex = Array.IndexOf(directions, link.Direction);
+            ShowDirection();
+        };
         void Scope(LinkScope scope, string label)
         {
-            var check = new CheckBox { Content = label, IsChecked = link.Scopes.HasFlag(scope), Tag = scope };
+            var check = new CheckBox { Content = Note(label), IsChecked = link.Scopes.HasFlag(scope), Tag = scope };
             check.Click += (_, _) =>
             {
                 if (updating) return;
@@ -187,9 +253,10 @@ internal static class SiteLinkDialog
             choices.Children.Add(check);
         }
         Scope(LinkScope.Repositories, "仓库 · 补齐公共订阅，保留本机配置");
-        Scope(LinkScope.History, "播放记录 · 以最近观看的分集和进度为准");
+        Scope(LinkScope.History, "播放记录 · 播放或打开记录时自动同步，不改变正在播放的位置");
         Scope(LinkScope.Favorites, "收藏 · 合并点播收藏，删除只影响本机");
         Scope(LinkScope.Preferences, "通用偏好 · 外观、搜索、播放、字幕、弹幕与屏蔽规则、片头片尾、选集顺序");
+        ShowDirection();
         syncNow.Click += (_, _) => { link.SyncNow(); syncStatus.Text = "已请求同步"; };
         var confirm = new CheckBox { Content = "确认解除绑定，原手机将无法重连", Visibility = Visibility.Collapsed };
         var dialog = DialogKit.Configure(new ContentDialog
@@ -203,8 +270,8 @@ internal static class SiteLinkDialog
                 {
                     status, routes, instructions, addressRow, lanNote, usbNote, usbSetup, standby, radio, bluetoothActions,
                     titleHint, frame, fingerprint, copy, next,
-                    Note("双向同步", "LabelText"), syncStatus, syncNow, choices,
-                    Note("只同步双方开启的项目。账号、文件和组件授权留在本机。手机会收到所选站点的搜索词与作品编号，播放沿用电脑设置。", "MetaText"),
+                    Note("数据同步", "LabelText"), syncDirection, directionHint, directionActions, syncStatus, syncNow, choices,
+                    Note("只按两端共同允许的方向和类别同步。偏好逐项保留较新的值。账号、文件和组件授权留在本机。站点读取和解析不受同步方向影响。", "MetaText"),
                     confirm
                 } }
             }
@@ -254,10 +321,12 @@ internal static class SiteLinkDialog
             forgetTool.Visibility=UsbTools.Configured ? Visibility.Visible : Visibility.Collapsed;
             titleHint.Visibility = link.Paired ? Visibility.Collapsed : Visibility.Visible;
             next.Text = link.Paired ? "绑定已保存。手机开启联动后会自动连接，两端使用同一仓库即可选片。"
-                : "二维码两分钟有效，关闭此页后失效。无法扫码时可在手机上粘贴完整配对串。";
+                : "二维码两分钟有效，关闭此页后失效。无法扫码时可在手机上粘贴完整配对串。" +
+                    (link.Scopes.HasFlag(LinkScope.History) ? "双方均允许时将自动同步播放记录，可在数据同步中关闭。" : "");
             syncStatus.Text = link.SyncStatus;
-            syncNow.IsEnabled = link.Connected && link.Scopes != LinkScope.None;
+            syncNow.IsEnabled = proposed == null && link.ActiveScopes != LinkScope.None;
             updating = true;
+            if (proposed == null) syncDirection.SelectedIndex = Array.IndexOf(directions, link.Direction);
             foreach (var check in choices.Children.OfType<CheckBox>())
                 check.IsChecked = link.Scopes.HasFlag((LinkScope)check.Tag);
             updating = false;
@@ -396,7 +465,7 @@ internal static class SiteLinkDialog
             if (busy) return;
             if (link.Paired && confirm.IsChecked == true)
             {
-                try { link.Forget(); confirm.IsChecked = false; }
+                try { link.Forget(); proposed = null; ShowDirection(); confirm.IsChecked = false; }
                 catch (Exception ex) { Diagnostics.Log($"解除绑定失败: {ex.GetType().Name}"); status.Text = "无法解除绑定，请检查数据目录。"; return; }
             }
             await PairAsync();

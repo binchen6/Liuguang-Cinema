@@ -137,14 +137,35 @@ internal static partial class NativeSiteToolkit
         return fallback;
     }
 
-    internal static bool IsBrowserChallenge(HttpExchangeResult exchange, string html) =>
-        exchange.HasCloudflareChallenge ||
-        html.Contains("cf-browser-verification", StringComparison.OrdinalIgnoreCase) ||
-        html.Contains("browser verification required", StringComparison.OrdinalIgnoreCase) ||
-        html.Contains("cf-turnstile", StringComparison.OrdinalIgnoreCase) && html.Contains("challenge-platform", StringComparison.OrdinalIgnoreCase) ||
-        html.Contains("Just a moment...", StringComparison.OrdinalIgnoreCase) &&
-            (html.Contains("challenge-platform", StringComparison.OrdinalIgnoreCase) ||
-             html.Contains("_cf_chl_opt", StringComparison.OrdinalIgnoreCase));
+    internal static bool IsBrowserChallenge(HttpExchangeResult exchange, string html)
+    {
+        if (exchange.HasCloudflareChallenge) return true;
+        // A shared captcha script may also be present on a perfectly usable listing.
+        // Require a challenge page or a widget accompanied by an actual request to verify.
+        var head = html.AsSpan(0, Math.Min(html.Length, 96 * 1024));
+        if (head.Contains("cf-browser-verification", StringComparison.OrdinalIgnoreCase) ||
+            head.Contains("browser verification required", StringComparison.OrdinalIgnoreCase) ||
+            head.Contains("cf-turnstile", StringComparison.OrdinalIgnoreCase) && head.Contains("challenge-platform", StringComparison.OrdinalIgnoreCase) ||
+            head.Contains("Just a moment", StringComparison.OrdinalIgnoreCase) &&
+                (head.Contains("challenge-platform", StringComparison.OrdinalIgnoreCase) ||
+                 head.Contains("_cf_chl_opt", StringComparison.OrdinalIgnoreCase))) return true;
+        if (!head.Contains('<')) return false;
+        if (head.Contains("vdimgck", StringComparison.OrdinalIgnoreCase) && head.Contains("<form", StringComparison.OrdinalIgnoreCase))
+            return true;
+        if ((int)exchange.StatusCode is not (403 or 429 or 503) &&
+            !head.Contains("人机验证", StringComparison.Ordinal) && !head.Contains("安全验证", StringComparison.Ordinal) &&
+            !head.Contains("请完成验证", StringComparison.Ordinal) && !head.Contains("滑块验证", StringComparison.Ordinal) &&
+            !head.Contains("请拖动滑块", StringComparison.Ordinal) && !head.Contains("请输入验证码", StringComparison.Ordinal) &&
+            !head.Contains("verify you are human", StringComparison.OrdinalIgnoreCase) &&
+            !head.Contains("verify that you are human", StringComparison.OrdinalIgnoreCase) &&
+            !head.Contains("security check", StringComparison.OrdinalIgnoreCase)) return false;
+        return head.Contains("cf-turnstile", StringComparison.OrdinalIgnoreCase) ||
+            head.Contains("challenges.cloudflare.com", StringComparison.OrdinalIgnoreCase) ||
+            head.Contains("captcha", StringComparison.OrdinalIgnoreCase) ||
+            head.Contains("geetest", StringComparison.OrdinalIgnoreCase) ||
+            head.Contains("verifycode", StringComparison.OrdinalIgnoreCase) ||
+            head.Contains("nc_wrapper", StringComparison.OrdinalIgnoreCase);
+    }
 
     internal static bool IsSameSiteOrUpgrade(Uri requested, Uri actual)
     {
@@ -163,21 +184,42 @@ internal static partial class NativeSiteToolkit
 
     internal static bool IsVerifiedResponse(Uri requested, HttpExchangeResult exchange)
     {
-        if ((int)exchange.StatusCode is < 200 or >= 300 || !IsSameSiteOrUpgrade(requested, exchange.Payload.FinalUri))
+        if ((int)exchange.StatusCode is < 200 or >= 300 || !SiteVerification.SameOrigin(requested, exchange.Payload.FinalUri) ||
+            requested.PathAndQuery != exchange.Payload.FinalUri.PathAndQuery)
             return false;
         var text = SourceHttpClient.DecodeText(exchange.Payload.Content);
-        if (IsBrowserChallenge(exchange, text)) return false;
+        if (IsBrowserChallenge(exchange, text) || SiteVerification.IsImageChallenge(text)) return false;
         var trimmed = text.TrimStart('\uFEFF', ' ', '\r', '\n', '\t');
-        if (trimmed.StartsWith('{'))
+        if (trimmed.StartsWith('{') || trimmed.StartsWith('['))
         {
             try
             {
                 using var document = JsonDocument.Parse(trimmed);
-                if (ReadJsonString(document.RootElement, "code") == "4001") return false;
+                var root = document.RootElement;
+                if (root.ValueKind == JsonValueKind.Array) return true;
+                if (root.ValueKind != JsonValueKind.Object || !root.EnumerateObject().Any()) return false;
+                var code = ReadJsonString(root, "code");
+                if (code.Length > 0 && code is not ("0" or "1" or "200" or "ok" or "success") ||
+                    ReadJsonString(root, "success") is "false" or "0" ||
+                    ReadJsonString(root, "status") is "error" or "failed" or "forbidden" ||
+                    ReadJsonString(root, "v_voucher").Length > 0 ||
+                    root.TryGetProperty("data", out var data) && ReadJsonString(data, "v_voucher").Length > 0)
+                    return false;
+                return true;
             }
             catch (JsonException) { return false; }
         }
-        return true;
+        if (!trimmed.StartsWith('<') || trimmed.Contains("access denied", StringComparison.OrdinalIgnoreCase) ||
+            trimmed.Contains("permission denied", StringComparison.OrdinalIgnoreCase) ||
+            trimmed.Contains("正在验证您的浏览器", StringComparison.Ordinal) ||
+            trimmed.Contains("<title>Just a moment", StringComparison.OrdinalIgnoreCase) ||
+            trimmed.Contains("<title>安全验证", StringComparison.Ordinal) ||
+            trimmed.Contains("<title>人机验证", StringComparison.Ordinal)) return false;
+        return trimmed.Contains("<a ", StringComparison.OrdinalIgnoreCase) ||
+            trimmed.Contains("<main", StringComparison.OrdinalIgnoreCase) ||
+            trimmed.Contains("<body", StringComparison.OrdinalIgnoreCase) &&
+            (trimmed.Contains("<div", StringComparison.OrdinalIgnoreCase) ||
+             trimmed.Contains("<script", StringComparison.OrdinalIgnoreCase));
     }
 
     internal static async Task<(IDocument Document, Uri FinalUri)> FetchHtmlAsync(
@@ -205,7 +247,7 @@ internal static partial class NativeSiteToolkit
                 var html = SourceHttpClient.DecodeText(exchange.Payload.Content);
                 if (detectChallenge && IsBrowserChallenge(exchange, html))
                 {
-                    challengedOrigin ??= target;
+                    challengedOrigin ??= exchange.Payload.FinalUri;
                     continue;
                 }
                 if ((int)exchange.StatusCode is >= 200 and < 300 && html.Length >= minHtmlLength)
@@ -352,12 +394,10 @@ internal static partial class NativeSiteToolkit
     internal static async Task<SpiderPlayResult?> TryResolveDirectCloudShareAsync(
         CloudDriveService cloud, string candidateUrl, CancellationToken token, string? emptyMessage = null)
     {
-        if (!CloudShareLink.TryParse(candidateUrl, out var shareLink)) return null;
-        var share = await cloud.GetShareAsync(shareLink.ToShareUrl(), token).ConfigureAwait(false);
-        if (share.Files.Count == 0)
-            throw new InvalidDataException(emptyMessage ?? "网盘分享中没有可播放的媒体文件。");
+        if (!CloudShareLink.TryParse(candidateUrl, out _)) return null;
+        var file = await cloud.SelectShareFileAsync(candidateUrl, token, emptyMessage).ConfigureAwait(false);
         var resolved = await cloud.ResolveAsync(
-            CloudDriveService.GetPlaybackId(share.Files[0]),
+            CloudDriveService.GetPlaybackId(file),
             new QualityOption("原画", 0) { IsOriginal = true },
             token).ConfigureAwait(false);
         return new SpiderPlayResult(

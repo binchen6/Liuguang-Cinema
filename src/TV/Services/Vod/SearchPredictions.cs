@@ -32,6 +32,14 @@ internal sealed class SearchPredictions(string query)
 
 internal static class SearchAttempts
 {
+    // Search providers often expose one unsized result set. Only explicit pagination
+    // metadata can trigger another request. A repeated page must make no further requests.
+    internal static bool HasNext(CmsResponse response, int requested, int additions) =>
+        requested is > 0 and < 100000 && additions > 0 && response.List.Count > 0 &&
+        (response.Page == 0 || response.Page == requested) &&
+        (response.PageCount > requested || response.PageCount <= 0 && response.Limit > 0 &&
+            (long)requested * response.Limit < response.Total);
+
     // Keep the original answer and verification flow intact. The small optional
     // retry shares the caller's concurrency slot, site deadline and cancellation.
     internal static async Task<(CmsResponse Page,bool Expanded)> RunAsync(string query, string? alternate,

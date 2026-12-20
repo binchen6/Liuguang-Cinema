@@ -12,6 +12,10 @@ param(
     [switch]$AllowExternal,
     [switch]$RoutesOnly,
     [switch]$ManifestOnly,
+    [ValidatePattern('^emulator-55(80|82|84|86)$')][string]$CompareManifestSerial,
+    [ValidateSet('system','ali','dnspod')][string]$CompareDns='system',
+    [string]$Sources,
+    [ValidateRange(1,12)][int]$InputNumber,
     [string]$SearchTerm,
     [ValidateRange(2, 60)][int]$RequestTimeoutSeconds = 15,
     [string]$LiveChannel,
@@ -23,6 +27,24 @@ param(
 )
 
 $ErrorActionPreference = 'Stop'
+if ($CompareManifestSerial) {
+    if (!$ManifestOnly -or !$Sources -or !$InputNumber -or $ImportUrl -or $SiteKey -or $RepositoryId -or $RepositoryName -or
+        $SearchTerm -or $LiveChannel -or $VodId -or $AllLines) { throw 'Comparison requires one private source list and input number only.' }
+    . "$PSScriptRoot/Use-Workspace.ps1" -AndroidBuild
+    $adbPath = (Get-Command adb.exe -CommandType Application -ErrorAction Stop | Select-Object -First 1).Source
+    $inputFile = Get-Item -LiteralPath $Sources
+    if ($inputFile.PSIsContainer -or $inputFile.Length -gt 262144) { throw 'Invalid input list.' }
+    $inputs = @(Get-Content -LiteralPath $inputFile.FullName -Encoding utf8 | Where-Object { $_.Trim() })
+    if ($inputs.Count -gt 12 -or $InputNumber -gt $inputs.Count) { throw 'Invalid input number.' }
+    $line = $inputs[$InputNumber-1]
+    if ($line -notmatch '(https?://\S+)\s*$' -or [regex]::Matches($line,'(?i)https?://').Count -ne 1) { throw 'Expected one source URL.' }
+    $ImportUrl = @($Matches[1])
+    $address = $null
+    if ($ImportUrl[0].Length -gt 4096 -or ![Uri]::TryCreate($ImportUrl[0],[UriKind]::Absolute,[ref]$address) -or
+        $address.UserInfo -or !$address.IsWellFormedOriginalString()) { throw 'Invalid input address.' }
+} elseif ($Sources -or $InputNumber -or $PSBoundParameters.ContainsKey('CompareDns')) {
+    throw 'Source-list selection requires an explicit AVD comparison.'
+}
 if ($ManifestOnly -and (@($ImportUrl).Count -ne 1 -or $AllowExternal -or $RoutesOnly -or $DecodeSample -or $DecodeAllLines -or $LocalRepository -or $RepoPack -or $Config -ne '-')) {
     throw 'ManifestOnly accepts one import address, without component preparation or site queries.'
 }
@@ -58,18 +80,24 @@ try {
     $arguments = @('/nologo','/target:exe','/nullable:enable','/langversion:latest',
         ('/out:"{0}"' -f $testBuild), ('/reference:"{0}/TV.dll"' -f $app),
         ('/reference:"{0}/CommunityToolkit.Mvvm.dll"' -f $app), ('/reference:"{0}/LibVLCSharp.dll"' -f $app))
-    $arguments + $platformReferences + ('"{0}/site-probe.cs"' -f $PSScriptRoot) |
+    $arguments + $platformReferences + ('"{0}/site-probe.cs"' -f $PSScriptRoot) + ('"{0}/site-manifest-compare.cs"' -f $PSScriptRoot) |
         Set-Content -LiteralPath $responseFile -Encoding UTF8
     try {
         & "$PSScriptRoot/Build-RegressionTool.ps1" -Tool site-probe -Dotnet $dotnet -Compiler ".dotnet/sdk/$sdk/Roslyn/bincore/csc.dll" -ResponseFile $responseFile -OutputFile $testBuild
         [IO.File]::Copy($testBuild,$assembly,$false)
         $hostArguments = @('exec', '--runtimeconfig', "$app/TV.runtimeconfig.json", '--depsfile', "$app/TV.deps.json",
             $assembly, $Config, $env:TV_DATA_ROOT) + $SiteKey
-        foreach ($url in $ImportUrl) { $hostArguments += "--import=$url" }
+        if ($ManifestOnly) {
+            if ($ImportUrl[0].Length -gt 8192 -or $ImportUrl[0] -match '[\x00-\x1f\x7f]') { throw 'Invalid import address.' }
+            $hostArguments += '--import-stdin'
+        } else {
+            foreach ($url in $ImportUrl) { $hostArguments += "--import=$url" }
+        }
         if ($LocalRepository) { $hostArguments += "--local=$((Get-Item -LiteralPath $LocalRepository).FullName)" }
         foreach ($pack in $RepoPack) { $hostArguments += "--pack=$((Get-Item -LiteralPath $pack).FullName)" }
         if ($AllowExternal) { $hostArguments += '--allow-external' }
         if ($ManifestOnly) { $hostArguments += '--manifest-only' }
+        if ($CompareManifestSerial) { $hostArguments += @("--manifest-avd=$CompareManifestSerial","--manifest-adb=$adbPath","--manifest-dns=$($CompareDns.ToLowerInvariant())") }
         if ($RoutesOnly) { $hostArguments += '--routes-only' }
         if ($RepositoryId) { $hostArguments += "--repository-id=$RepositoryId" }
         if ($RepositoryName) { $hostArguments += "--repository-name=$RepositoryName" }
@@ -84,7 +112,13 @@ try {
         $previousErrorActionPreference = $ErrorActionPreference
         $ErrorActionPreference = 'Continue'
         $probeStartedAt = [DateTimeOffset]::UtcNow
-        & $dotnet @hostArguments 1> (Join-Path $report 'probe.jsonl') 2> (Join-Path $report 'probe.stderr')
+        if ($ManifestOnly) {
+            # Test subscription query strings must not appear in the child command line.
+            $OutputEncoding = [Text.UTF8Encoding]::new($false)
+            $ImportUrl[0] | & $dotnet @hostArguments 1> (Join-Path $report 'probe.jsonl') 2> (Join-Path $report 'probe.stderr')
+        } else {
+            & $dotnet @hostArguments 1> (Join-Path $report 'probe.jsonl') 2> (Join-Path $report 'probe.stderr')
+        }
         $probeExitCode = $LASTEXITCODE
         $ErrorActionPreference = $previousErrorActionPreference
         $engineJar = Join-Path $app 'runtime/catvod-engine.jar'
@@ -95,11 +129,16 @@ try {
             try {
                 $record = $line | ConvertFrom-Json -ErrorAction Stop
                 $fields = @($record.PSObject.Properties.Name)
-                $required = if ($ManifestOnly) { 'Groups','Backups','Sites','Lives','Uz' } else { 'Key','Home','Category','Search','Detail','Play' }
+                $required = if ($CompareManifestSerial) {
+                    'Android','Windows','Ordered','Sorted','Exact','Paired','Moved','Mismatch','EqualThrough','Differences'
+                } elseif ($ManifestOnly) { 'Groups','Backups','Sites','Lives','Uz' } else { 'Key','Home','Category','Search','Detail','Play' }
                 if ($required | Where-Object { $_ -notin $fields }) { $parseErrors++ }
                 else { $validRecords++ }
             }
             catch { $parseErrors++ }
+        }
+        if ($CompareManifestSerial -and ($probeExitCode -or $validRecords -ne 1 -or $parseErrors)) {
+            throw "Input $InputNumber comparison failed. No valid result."
         }
         [ordered]@{
             startedAtUtc = $probeStartedAt.ToString('o')

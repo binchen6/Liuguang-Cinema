@@ -148,6 +148,8 @@ public sealed partial class CastPage : Page, IDisposable
         BodyGrid.RowSpacing = narrow ? 12 : 0;
         Grid.SetRow(CastScroll, narrow ? 1 : 0);
         Grid.SetColumn(CastScroll, narrow ? 0 : 1);
+        Grid.SetRow(CastTop, Grid.GetRow(CastScroll));
+        Grid.SetColumn(CastTop, Grid.GetColumn(CastScroll));
         if (!_fullScreen) PageLayout.Padding = DesktopSpacing.Body(width, ActualHeight);
         Radar.Visibility = narrow && ActualHeight < 480 ? Visibility.Collapsed : Visibility.Visible;
     }

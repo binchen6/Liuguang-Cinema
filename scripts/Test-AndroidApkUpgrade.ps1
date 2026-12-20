@@ -4,15 +4,19 @@
 param(
     [Parameter(Mandatory)][string]$Apk,
     [Parameter(Mandatory)][ValidateSet('phone','tv')][string]$Profile,
-    [string]$UpgradeFrom = (Join-Path $PSScriptRoot '../artifacts/installers/Android-3.0.3/Liuguang-Cinema-Android-3.0.3.apk'),
-    [ValidatePattern('^v[0-9]+\.[0-9]+\.[0-9]+$')][string]$Tag = 'v3.0.6'
+    [string]$UpgradeFrom = (Join-Path $PSScriptRoot '../artifacts/installers/Android-3.0.6/Liuguang-Cinema-Android-3.0.6.apk'),
+    [ValidatePattern('^v[0-9]+\.[0-9]+\.[0-9]+$')][string]$Tag = 'v3.2.0'
 )
 $ErrorActionPreference = 'Stop'
 . "$PSScriptRoot/Use-Workspace.ps1" -AndroidBuild
 $oldApk = (Resolve-Path -LiteralPath $UpgradeFrom).Path
 $newApk = (Resolve-Path -LiteralPath $Apk).Path
-$previousHash = 'f9e80ce513c4f0e6539d2f27a8e02f38c368ff855a1bdc81ef84d6b62c7a0781'
-if ((Get-FileHash -Algorithm SHA256 -LiteralPath $oldApk).Hash -ne $previousHash) { throw 'Expected the original signed 3.0.3 APK.' }
+$baselines = @{
+    'e49b2dbcc46af8268a72bf45dceebf8c29d07cab5cbccb600240fd090d87128e' = 30006
+    'f9e80ce513c4f0e6539d2f27a8e02f38c368ff855a1bdc81ef84d6b62c7a0781' = 30003
+}
+$previousCode = $baselines[(Get-FileHash -Algorithm SHA256 -LiteralPath $oldApk).Hash]
+if (!$previousCode) { throw 'Expected an original signed 3.0.6 or 3.0.3 APK.' }
 $signer = 'ec4cfb37ef3e86e0470b4790c6e044832dd37929c41bf2c9a5d625aa7695e429'
 & "$PSScriptRoot/../Android/scripts/Test-ReleaseApk.ps1" -Tag $Tag -Signed -UpgradeFrom $oldApk -Apk $newApk -ExpectedCertificate $signer
 $expected = [version]$Tag.TrimStart('v')
@@ -34,8 +38,11 @@ $code = 10000*$expected.Major + 100*$expected.Minor + $expected.Build
             $tree=[xml]$Matches[1]
             # AOSP's first immersive screen has a system-owned one-time tutorial.
             # Match both tutorial strings and its exact owner. Do not accept permission prompts.
-            if ($tree.SelectSingleNode("//node[(@package='com.android.systemui' or @package='android') and contains(@text,'Viewing full screen')]")) {
-                $accept=$tree.SelectSingleNode("//node[(@package='com.android.systemui' or @package='android') and @clickable='true' and translate(@text,'GOTI','goti')='got it']")
+            $system=$tree.SelectNodes("//node[@package='com.android.systemui' or @package='android']")
+            $tutorial=$system | Where-Object { $_.text -match '^(Viewing full screen|正在全屏观看|正在全屏显示|以全屏模式观看|以全屏模式显示|正在使用全屏模式)$' } | Select-Object -First 1
+            if ($tutorial) {
+                $accept=$system | Where-Object { $_.package -eq $tutorial.package -and $_.clickable -eq 'true' -and
+                    $_.enabled -eq 'true' -and $_.text -match '^(Got it|知道了|我知道了|明白了)$' } | Select-Object -First 1
                 if ($null -ne $accept -and $accept.bounds -match '^\[(\d+),(\d+)\]\[(\d+),(\d+)\]$'){
                     $x=[int](([int]$Matches[1]+[int]$Matches[3])/2)
                     $y=[int](([int]$Matches[2]+[int]$Matches[4])/2)
@@ -51,9 +58,9 @@ $code = 10000*$expected.Major + 100*$expected.Minor + $expected.Build
       }
       throw 'No application window available'
     }
-    function Start-UpgradeApp {
+    function Start-UpgradeApp([switch]$Reading) {
       $null=Invoke-UpgradeDevice shell am start -W -n "$package/.MainActivity" -a android.intent.action.MAIN -c android.intent.category.LAUNCHER
-      Start-Sleep -Milliseconds 1300
+      if (!$Reading) { Start-Sleep -Milliseconds 1300 }
     }
     function Import-UpgradeFixture {
       $null=Invoke-UpgradeDevice shell am start -W -n "$package/.MainActivity" -a android.intent.action.SEND -t text/plain --es android.intent.extra.TEXT 'http://10.0.2.2:41792/box.json'
@@ -77,13 +84,83 @@ $code = 10000*$expected.Major + 100*$expected.Minor + $expected.Build
       }
       throw "Expected $Pattern"
     }
-    function Select-UpgradeControl([string]$Pattern,[int]$Scrolls=0){
-      $target=Find-UpgradeControl $Pattern $Scrolls
+    function Invoke-UpgradeTap($Target,[string]$Pattern,[switch]$Immediate){
+      if ($target.package -ne $package -or $target.enabled -ne 'true') { throw "Inactive target $Pattern" }
       if ($target.bounds -notmatch '^\[(\d+),(\d+)\]\[(\d+),(\d+)\]$') { throw "No bounds for $Pattern" }
+      if ([int]$Matches[3] -le [int]$Matches[1] -or [int]$Matches[4] -le [int]$Matches[2]) { throw "Empty bounds for $Pattern" }
       $x=[int](([int]$Matches[1]+[int]$Matches[3])/2)
       $y=[int](([int]$Matches[2]+[int]$Matches[4])/2)
       $null=Invoke-UpgradeDevice shell input tap $x $y
-      Start-Sleep -Milliseconds 920
+      if (!$Immediate) { Start-Sleep -Milliseconds 920 }
+    }
+    function Select-UpgradeControl([string]$Pattern,[int]$Scrolls=0){
+      Invoke-UpgradeTap (Find-UpgradeControl $Pattern $Scrolls) $Pattern
+    }
+    function Get-ReadingButton($Nodes,[string]$Pattern) {
+        # Compose may put the disabled state on the button and the name on its child.
+        $items=@($Nodes | Where-Object { $_.text -match $Pattern -or $_.'content-desc' -match $Pattern })
+        if (!$items.Count) { return }
+        $owners=@(foreach ($item in $items) {
+            $owner=$item.SelectSingleNode("ancestor-or-self::node[@package='$package' and (@class='android.widget.Button' or @clickable='true' or @enabled='false')][1]")
+            if ($null -eq $owner) { throw "No reading control for $Pattern" }
+            $owner
+        })
+        if (@($owners.bounds | Sort-Object -Unique).Count -ne 1) { throw "Ambiguous reading control for $Pattern" }
+        $owners[0]
+    }
+    function Confirm-UpgradeReading([Diagnostics.Stopwatch]$Clock) {
+        # The clock starts before the launch or the gesture opening that document.
+        # Require actual disabled and enabled UI states. Never infer consent from time alone.
+        foreach ($step in 'notice','decline','agree') {
+            $notice=$step -eq 'notice'
+            $title=if ($notice) { '^(免责声明|Disclaimer)$' } else { '^(用户协议|User Agreement)$' }
+            $number=if ($notice) { '^1\s*/\s*2$' } else { '^2\s*/\s*2$' }
+            $label=if ($notice) { '(?:已阅|I have read)' } else { '(?:同意|Agree)' }
+            $observed=$false
+            $pressed=$false
+            while ($Clock.ElapsedMilliseconds -lt 30000) {
+                $nodes=@(Get-UpgradeNodes)
+                if (($nodes.text -match $title) -and ($nodes.text -match $number)) {
+                    $pending=Get-ReadingButton $nodes ("^$label\s*[(（][1-5][)）]$")
+                    $ready=Get-ReadingButton $nodes ("^$label$")
+                    if ($pending) {
+                        if ($pending.enabled -ne 'false' -or $ready) { throw "Invalid disabled state for $step" }
+                        $observed=$true
+                        if ($step -eq 'decline') {
+                            $decline=Get-ReadingButton $nodes '^(不同意|Disagree|Decline)$'
+                            if (!$decline -or $decline.enabled -ne 'true') { throw 'Decline must be available during countdown' }
+                            Invoke-UpgradeTap $decline 'decline'
+                            $pressed=$true
+                            break
+                        }
+                    } elseif ($ready) {
+                        if (!$observed -or $step -eq 'decline') { throw "Missing visible disabled countdown for $step" }
+                        if ($ready.enabled -ne 'true' -or $Clock.ElapsedMilliseconds -lt 5000) { throw "Premature confirmation for $step" }
+                        "PASS $step disabled then enabled, transitionMs=$($Clock.ElapsedMilliseconds)"
+                        $Clock.Restart()
+                        Invoke-UpgradeTap $ready $step -Immediate
+                        $pressed=$true
+                        break
+                    }
+                }
+                Start-Sleep -Milliseconds 100
+            }
+            if (!$pressed) { throw "Missing upgrade reading step $step" }
+            if ($step -eq 'decline') {
+                $null=Find-UpgradeControl '^(离线模式|Offline mode)$'
+                $null=Find-UpgradeControl '^(打开本地文件|Open local file)$' 2
+                Select-UpgradeControl '^(查看已下载媒体|View downloaded media)$' 3
+                $null=Find-UpgradeControl '^(已下载媒体|Downloaded media)$'
+                Select-UpgradeControl '^(返回离线首页|Back to offline home)$'
+                $null=Invoke-UpgradeDevice shell am force-stop $package
+                Start-UpgradeApp
+                $null=Find-UpgradeControl '^(离线模式|Offline mode)$'
+                $again=Find-UpgradeControl '^(重新阅读用户协议|Read user agreement again)$' 4
+                'PASS immediate decline, offline actions and offline restart'
+                $Clock.Restart()
+                Invoke-UpgradeTap $again 'read agreement again' -Immediate
+            }
+        }
     }
     function Open-UpgradeSettings {
       $null=Invoke-UpgradeDevice shell am force-stop $package
@@ -102,7 +179,7 @@ $code = 10000*$expected.Major + 100*$expected.Minor + $expected.Build
       [pscustomobject]@{ uid=$uid; installed=$installed; version=$Matches[1] }
     }
 
-    $null=Invoke-UpgradeDevice install $oldApk
+    if ((Invoke-UpgradeDevice install $oldApk) -notcontains 'Success') { throw 'Baseline install failed' }
     Start-UpgradeApp
 
     Import-UpgradeFixture
@@ -143,14 +220,16 @@ $code = 10000*$expected.Major + 100*$expected.Minor + $expected.Build
     }
 
     $before=Get-UpgradeIdentity
-    if ($before.version -ne 30003){throw 'Expected 3.0.3'}
+    if ([int]$before.version -ne $previousCode){throw 'Unexpected baseline version'}
     $null=Invoke-UpgradeDevice shell am force-stop $package
     $res=Invoke-UpgradeDevice install -r $newApk
     if ($res -notcontains 'Success'){throw 'Upgrade install failed'}
     $after=Get-UpgradeIdentity
     if ([int]$after.version -ne $code -or $after.uid -ne $before.uid -or $after.installed -ne $before.installed){throw 'Upgrade identity mismatch'}
-    "PASS 30003=>$code, identical UID and firstInstallTime"
-    Start-UpgradeApp
+    "PASS $previousCode=>$code, identical UID and firstInstallTime"
+    $readingClock=[Diagnostics.Stopwatch]::StartNew()
+    Start-UpgradeApp -Reading:($code -gt 30006)
+    if ($code -gt 30006) { Confirm-UpgradeReading $readingClock }
     Start-Sleep -Milliseconds 1400
 
     if ($Profile -eq 'tv') {

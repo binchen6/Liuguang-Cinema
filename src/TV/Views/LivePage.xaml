@@ -122,18 +122,21 @@
             <TextBlock x:Name="NarrowStageText" Style="{StaticResource SecondaryText}" VerticalAlignment="Center" />
         </StackPanel>
 
-        <ScrollViewer Grid.Row="2" Visibility="{Binding NeedsSources, Converter={StaticResource BoolToVisibility}}"
+        <ScrollViewer x:Name="SourcesScroll" Grid.Row="2" Visibility="{Binding NeedsSources, Converter={StaticResource BoolToVisibility}}"
                       VerticalScrollBarVisibility="Auto" VerticalContentAlignment="Center">
             <StackPanel Spacing="13" HorizontalAlignment="Center" MaxWidth="420" Padding="12,24">
                 <controls:LineIcon PathData="{StaticResource IconLive}" Foreground="{ThemeResource AccentBrush}"
                                    IconSize="42" HorizontalAlignment="Center" />
                 <TextBlock Text="添加直播源" Style="{StaticResource SectionTitleText}" TextAlignment="Center" />
+                <TextBlock Text="从链接或本地文件导入 M3U、TXT、JSON 频道列表。单个视频地址可直接打开网络串流。"
+                           Style="{StaticResource MetaText}" TextAlignment="Center" TextWrapping="Wrap" />
                 <controls:WrapPanel HorizontalAlignment="Center" Margin="0,6,0,0">
-                    <Button Content="导入仓库" Style="{StaticResource PrimaryButtonStyle}" Click="OnImport" />
+                    <Button Content="导入列表或仓库" Style="{StaticResource PrimaryButtonStyle}" Click="OnImport" />
                     <Button Content="打开网络串流" Style="{StaticResource SecondaryButtonStyle}" Click="OnDirect" />
                 </controls:WrapPanel>
             </StackPanel>
         </ScrollViewer>
+        <controls:FeedTopButton Grid.Row="2" Target="{Binding ElementName=SourcesScroll}" />
         <Grid x:Name="BodyGrid" Grid.Row="2" Margin="0,14,0,0"
               ColumnSpacing="{StaticResource SpaceLarge}">
             <Grid.ColumnDefinitions>
@@ -174,6 +177,7 @@
                                     <TransitionCollection />
                                 </ListView.ItemContainerTransitions>
                             </ListView>
+                            <controls:FeedTopButton Target="{Binding ElementName=GroupList}" />
                             <Border x:Name="GroupGlideIndicator" Width="3" Height="18" CornerRadius="1.5"
                                     Background="{ThemeResource SelectionIndicatorBrush}"
                                     HorizontalAlignment="Left" VerticalAlignment="Top"
@@ -210,6 +214,7 @@
                         </DataTemplate>
                     </GridView.ItemTemplate>
                 </GridView>
+                <controls:FeedTopButton Target="{Binding ElementName=ChannelList}" />
 
                     <StackPanel Orientation="Horizontal" Spacing="{StaticResource SpaceSmall}"
                                 HorizontalAlignment="Center" VerticalAlignment="Center"
@@ -246,7 +251,7 @@
                                        Visibility="{Binding HasSelectedChannel, Converter={StaticResource BoolToVisibility}, ConverterParameter=Inverse}" />
                     <Grid x:Name="ChannelDetailContent" RowSpacing="14" Visibility="{Binding HasSelectedChannel, Converter={StaticResource BoolToVisibility}}">
                         <Grid.RowDefinitions><RowDefinition Height="*" /><RowDefinition Height="Auto" /></Grid.RowDefinitions>
-                        <ScrollViewer VerticalScrollBarVisibility="Auto" HorizontalScrollMode="Disabled" Padding="0,0,3,0">
+                        <ScrollViewer x:Name="ChannelScroll" VerticalScrollBarVisibility="Auto" HorizontalScrollMode="Disabled" Padding="0,0,3,0">
                             <StackPanel Spacing="16">
                                 <StackPanel Spacing="5" Margin="0,2,0,0">
                                     <TextBlock Text="{Binding SelectedChannel.Group}" Style="{StaticResource LabelText}" Foreground="{ThemeResource SelectionIndicatorBrush}"
@@ -286,6 +291,7 @@
                                 <TextBlock Text="{Binding FavoriteNotice}" Style="{StaticResource SecondaryText}" TextWrapping="Wrap" Visibility="{Binding FavoriteNotice, Converter={StaticResource StringToVisibility}}" />
                             </StackPanel>
                         </ScrollViewer>
+                        <controls:FeedTopButton Target="{Binding ElementName=ChannelScroll}" />
                         <Grid Grid.Row="1" ColumnSpacing="10">
                             <Grid.ColumnDefinitions>
                                 <ColumnDefinition Width="*" />

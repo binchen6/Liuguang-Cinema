@@ -9,7 +9,8 @@ public sealed record BilibiliFolder(long Id, string Name, long Count)
     public override string ToString() => Count > 0 ? $"{Name}（{Count}）" : Name;
 }
 
-internal sealed record BilibiliListPage(IReadOnlyList<VodItem> Items, bool HasMore, int Unavailable);
+internal sealed record BilibiliListPage(IReadOnlyList<VodItem> Items, bool HasMore, int Unavailable,
+    IReadOnlyDictionary<string, DateTimeOffset>? Added = null);
 internal sealed class BilibiliSessionExpiredException() : InvalidOperationException("B 站登录已过期，请重新扫码。");
 
 public sealed partial class BilibiliAccountService
@@ -18,6 +19,7 @@ public sealed partial class BilibiliAccountService
     {
         var revision = AccountRevision;
         var cookie = await GetPlaybackCookieAsync(token).ConfigureAwait(false);
+        EnsureCurrent(revision, token);
         if (cookie is null) return null;
         var reply = await GetAsync(Api + "/x/web-interface/nav", cookie, token).ConfigureAwait(false);
         EnsureCurrent(revision, token);
@@ -84,7 +86,6 @@ public sealed partial class BilibiliAccountService
         return Code(reply.Json) switch
         {
             -101 => throw new BilibiliSessionExpiredException(),
-            -352 or -412 => throw new InvalidOperationException("B 站暂时限制了访问，请稍后再试。"),
             53013 or -403 => throw new InvalidOperationException("当前账号无权读取这个列表。"),
             _ => RequireData(reply.Json)
         };

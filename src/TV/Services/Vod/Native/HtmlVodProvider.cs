@@ -106,15 +106,7 @@ public sealed class HtmlVodProvider(SourceHttpClient http) : INativePlaybackProv
 
     private async Task<CmsResponse> ReadListAsync(SourceSite site, Layout layout, string path, int page, CancellationToken token)
     {
-        var (html, root, _, setCookies) = await ReadPageWithExchangeAsync(site, layout, path, token).ConfigureAwait(false);
-        if (html.QuerySelector("#f_login img[src*='vdimgck']") is { } captchaImg)
-        {
-            if (http.Sessions is not null)
-                await http.Sessions.ClearAsync(root, token).ConfigureAwait(false);
-            var challenge = BuildImageCaptchaChallenge(html, captchaImg, root, setCookies, Headers(site));
-            throw new SiteVerificationRequiredException(site.Key, site.Name, root, SiteVerificationKind.ImageCaptcha,
-                "站点搜索需要验证码。", challenge);
-        }
+        var (html, root, _, _) = await ReadPageWithExchangeAsync(site, layout, path, token).ConfigureAwait(false);
         var list = new Dictionary<string, VodItem>(StringComparer.Ordinal);
         foreach (var card in html.QuerySelectorAll(layout.Cards))
         {
@@ -156,27 +148,48 @@ public sealed class HtmlVodProvider(SourceHttpClient http) : INativePlaybackProv
     private static ImageCaptchaChallenge? BuildImageCaptchaChallenge(
         IDocument html, IElement captchaImg, Uri pageUri, IReadOnlyList<string> setCookies, IReadOnlyDictionary<string, string> requestHeaders)
     {
-        var form = html.QuerySelector("form#f_login") ?? captchaImg.Closest("form");
-        var actionAttr = form?.GetAttribute("action") ?? string.Empty;
-        var imgSrc = captchaImg.GetAttribute("src") ?? "include/vdimgck.php";
+        var form = captchaImg.Closest("form");
+        if (form is null || html.QuerySelector("base[href]") != null ||
+            form.QuerySelector("input[type='password'],input[type='file']") != null ||
+            form.GetAttribute("method") is { Length: > 0 } method && !method.Equals("post", StringComparison.OrdinalIgnoreCase))
+            return null;
+        var actionAttr = form.GetAttribute("action") ?? string.Empty;
+        var imgSrc = captchaImg.GetAttribute("src");
+        if (string.IsNullOrWhiteSpace(imgSrc)) return null;
         if (!Uri.TryCreate(pageUri, string.IsNullOrWhiteSpace(actionAttr) ? pageUri.PathAndQuery : actionAttr, out var actionUri) ||
             !Uri.TryCreate(pageUri, imgSrc, out var imageUri))
             return null;
-        var codeInput = form?.QuerySelector("input[name='validate'], input#vdcode, input[type='text']");
-        var codeField = codeInput?.GetAttribute("name") is { Length: > 0 } name ? name : "validate";
+        var codeInput = form.QuerySelector("input[name='validate'], input#vdcode, input[name='captcha'], input[name='verifycode'], input[name='verify_code'], input[name='vcode']");
+        if (codeInput is null && imgSrc.Contains("vdimgck", StringComparison.OrdinalIgnoreCase))
+            codeInput = form.QuerySelector("input[type='text']");
+        if (codeInput?.GetAttribute("name") is not { Length: > 0 } codeField ||
+            codeInput.GetAttribute("type")?.ToLowerInvariant() is "hidden" or "password" or "file") return null;
         var hidden = new List<KeyValuePair<string, string>>();
-        if (form is not null)
+        foreach (var input in form.QuerySelectorAll("input[type='hidden'][name]"))
         {
-            foreach (var input in form.QuerySelectorAll("input[type='hidden'][name]"))
-            {
-                var fieldName = input.GetAttribute("name");
-                if (!string.IsNullOrWhiteSpace(fieldName))
-                    hidden.Add(new KeyValuePair<string, string>(fieldName, input.GetAttribute("value") ?? string.Empty));
-            }
+            if (hidden.Count >= 64) return null;
+            var fieldName = input.GetAttribute("name");
+            if (!string.IsNullOrWhiteSpace(fieldName))
+                hidden.Add(new KeyValuePair<string, string>(fieldName, input.GetAttribute("value") ?? string.Empty));
         }
         var seedCookies = SiteSessionStore.MergeCookies(string.Empty, setCookies);
         var ua = requestHeaders.GetValueOrDefault("User-Agent") ?? BrowserUserAgent;
-        return new ImageCaptchaChallenge(actionUri, imageUri, codeField, hidden, seedCookies, pageUri, ua);
+        var challenge = new ImageCaptchaChallenge(actionUri, imageUri, codeField, hidden, seedCookies, pageUri, ua)
+            { SeedSetCookies = setCookies };
+        return SiteVerification.CanUseForm(pageUri, challenge) ? challenge : null;
+    }
+
+    internal static async Task<bool> ReturnedListingAsync(ImageCaptchaChallenge challenge, HttpExchangeResult response,
+        CancellationToken token)
+    {
+        if (challenge.ResultSelector is not { Length: > 0 } selector ||
+            !NativeSiteToolkit.IsVerifiedResponse(challenge.RefererUri, response)) return false;
+        var html = await new HtmlParser().ParseDocumentAsync(SourceHttpClient.DecodeText(response.Payload.Content), token)
+            .ConfigureAwait(false);
+        return html.QuerySelectorAll(selector).Any(card =>
+            TryPageLink(card.GetAttribute("href"), challenge.RefererUri, out _) &&
+            NonEmpty(card.GetAttribute("title"), card.QuerySelector("img")?.GetAttribute("alt"),
+                card.QuerySelector("h2,h3")?.TextContent).Length > 0);
     }
 
     private static int ReadAuetePageCount(IDocument html, Uri root, int page)
@@ -289,14 +302,21 @@ public sealed class HtmlVodProvider(SourceHttpClient http) : INativePlaybackProv
         if (!TryPageLink(path, origin, out var uri)) throw new InvalidDataException("站点页面地址无效。");
         var exchange = await http.GetExchangeAsync(uri.AbsoluteUri, Headers(site), maxBytes: 4 * 1024 * 1024, cancellationToken: token,
             scopeRedirectHeaders: true).ConfigureAwait(false);
-        if ((int)exchange.StatusCode >= 400)
-        {
-            if (exchange.StatusCode == HttpStatusCode.Forbidden && exchange.HasCloudflareChallenge)
-                throw new SiteVerificationRequiredException(site.Key, site.Name, uri, SiteVerificationKind.BrowserChallenge,
-                    $"{site.Name} 需要完成浏览器安全验证。");
+        var text = SourceHttpClient.DecodeText(exchange.Payload.Content);
+        var root = exchange.Payload.FinalUri;
+        var challenge = NativeSiteToolkit.IsBrowserChallenge(exchange, text);
+        if ((int)exchange.StatusCode >= 400 && !challenge)
             throw new HttpRequestException($"站点请求失败（HTTP {(int)exchange.StatusCode}）。", null, exchange.StatusCode);
+        var html = await new HtmlParser().ParseDocumentAsync(text, token).ConfigureAwait(false);
+        var image = html.QuerySelector("form img[src*='vdimgck'],form img[src*='captcha'],form img[src*='verifycode']");
+        if (challenge || image != null && html.QuerySelector("form#f_login img[src*='vdimgck']") != null)
+        {
+            var form = image is null ? null : BuildImageCaptchaChallenge(html, image, root, exchange.SetCookies, Headers(site));
+            if (form != null) form = form with { ResultSelector = layout.Cards };
+            throw new SiteVerificationRequiredException(site.Key, site.Name, root,
+                form is null ? SiteVerificationKind.BrowserChallenge : SiteVerificationKind.ImageCaptcha,
+                form is null ? "请在原站页面完成安全验证。" : "请完成原站图形验证码。", form);
         }
-        var html = await new HtmlParser().ParseDocumentAsync(SourceHttpClient.DecodeText(exchange.Payload.Content), token).ConfigureAwait(false);
         return (html, exchange.Payload.FinalUri, uri, exchange.SetCookies);
     }
 

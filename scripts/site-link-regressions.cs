@@ -15,6 +15,8 @@ using TV.Models;
 using TV.Services;
 using TV.Services.Casting;
 using TV.Services.Link;
+using HostType = Windows.Networking.HostNameType;
+using TransportProtection = Windows.Networking.Sockets.SocketProtectionLevel;
 using TV.Services.Persistence;
 using TV.Services.Playback;
 using TV.Services.Vod;
@@ -26,7 +28,9 @@ internal static class SiteLinkRegressions
     {
         RepositoryUrl = "https://example.org/box.json", Key = "link-fixture", Name = "目录验收",
         Type = 3, Api = "csp_NiuLai", Jar = "https://example.org/example.jar",
-        Ext = JsonSerializer.SerializeToElement(Convert.ToBase64String(new byte[] { 1 }.Concat(new byte[64]).ToArray()))
+        Ext = JsonSerializer.SerializeToElement(Convert.ToBase64String(new byte[] {
+            Environment.GetEnvironmentVariable("CINEMA_LINK_DEVICE") == "1" ? (byte)2 : (byte)1
+        }.Concat(new byte[64]).ToArray()))
     };
     private static readonly string Hash = LinkIdentity.Digest(Site);
 
@@ -162,8 +166,103 @@ internal static class SiteLinkRegressions
             check(!LinkSyncPolicy.Valid(new SyncItem(8,id,stamp,Value:bad),LinkScope.All,stamp),"Reject invalid shared field "+id.Split('.')[0]);
     }
 
+    private static void CheckSyncDirections(AppServices services, Action<bool,string> check)
+    {
+        var choices = new[] { SyncDirection.PhoneToComputer, SyncDirection.ComputerToPhone, SyncDirection.Both };
+        var desktop = LinkScope.Preferences | LinkScope.History;
+        foreach (var own in choices)
+        foreach (var peer in choices)
+        {
+            var auth = JsonSerializer.SerializeToElement(new { scopes = 6, syncDirection = (int)peer });
+            var grant = LinkSyncGrant.Negotiate(desktop, own, auth);
+            var expected = own & peer;
+            check(grant.Direction == expected && grant.Scopes == (expected == 0 ? LinkScope.None : LinkScope.History) &&
+                grant.Send == expected.HasFlag(SyncDirection.ComputerToPhone) &&
+                grant.Receive == expected.HasFlag(SyncDirection.PhoneToComputer),
+                $"Desktop respects both category and direction grants ({own}, {peer})");
+        }
+        var legacy = JsonSerializer.SerializeToElement(new { scopes = 15 });
+        check(choices.Take(2).All(mode => !LinkSyncGrant.Negotiate(desktop,mode,legacy).Enabled) &&
+            LinkSyncGrant.Negotiate(desktop,SyncDirection.Both,legacy) == new LinkSyncGrant(desktop,SyncDirection.Both,true),
+            "Legacy phones cannot silently turn one-way sync into a two-way exchange");
+        foreach (var invalid in new object[] { 0, -1, 4, 7, "3", true })
+            check(!LinkSyncGrant.Negotiate(desktop,SyncDirection.Both,
+                JsonSerializer.SerializeToElement(new { scopes = 15, syncDirection = invalid })).Enabled,
+                "Unsupported or malformed direction grants do not expand access");
+        var send = new LinkSyncGrant(LinkScope.History,SyncDirection.ComputerToPhone,false);
+        var receive = new LinkSyncGrant(LinkScope.History,SyncDirection.PhoneToComputer,false);
+        var receipt = new { scopes = 2, syncDirection = 2, applied = 1, deferred = 0, rows = Array.Empty<object>() };
+        send.CheckReply(JsonSerializer.SerializeToElement(receipt),false);
+        bool Rejected(LinkSyncGrant grant, object message)
+        {
+            try { grant.CheckReply(JsonSerializer.SerializeToElement(message),grant.Receive); return false; }
+            catch (InvalidDataException) { return true; }
+        }
+        check(Rejected(send,receipt with { rows = [new { scope = 2 }] }) &&
+            Rejected(send,receipt with { syncDirection = 3 }) && Rejected(send,receipt with { scopes = 4 }) &&
+            Rejected(receive,receipt with { syncDirection = 1 }) && Rejected(send,new { scopes = 2, rows = new int[0] }),
+            "Reject unrequested rows, reverse writes, changed scopes and downgraded acknowledgments");
+        var link = services.SiteLink;
+        var previous = (link.Scopes,link.Direction);
+        try
+        {
+            link.SetScopes(desktop);
+            link.SetDirection(SyncDirection.ComputerToPhone);
+            using var stored = JsonDocument.Parse(SecretStore.Unprotect(File.ReadAllText(Path.Combine(AppPaths.Root,"site-link.bin"))));
+            using var restored = new SiteLink(services.Database, () => services.Config);
+            check(restored.Scopes == desktop && restored.Direction == SyncDirection.ComputerToPhone &&
+                stored.RootElement.GetProperty("Scopes").GetInt32() == 0,
+                "Reopening restores one-way categories while a downgraded app reads no grant");
+            link.SetDirection(SyncDirection.Both);
+            check(link.Scopes == desktop && link.Direction == SyncDirection.Both,
+                "Explicitly switching back to both directions preserves selected categories");
+        }
+        finally
+        {
+            link.SetScopes(previous.Scopes);
+            link.SetDirection(previous.Direction);
+        }
+    }
+
     private static async Task CheckSyncAsync(AppServices services, Action<bool,string> check, CancellationToken token)
     {
+        ProgressSyncRegressions.Run(check);
+        CheckSyncDirections(services,check);
+        var catalogStamp = new object();
+        var live = new PlaybackRequest
+        {
+            SiteKey = Site.Key, LinkedSiteDigest = Hash, LineIndex = 1, EpisodeIndex = 1,
+            Item = new VodItem { LinkedSiteDigest = Hash, FromLinkedDevice = true, LinkedCatalogSession = catalogStamp },
+            Url = LinkEpisode.PhoneMarker + Hash + ":" + new string('c',32),
+            Lines = [
+                new PlaybackLine { Name = "第一条", Episodes = [new Episode { Name = "第1集" }] },
+                new PlaybackLine { Name = "第二条", Episodes = [new Episode { Name = "第1集" },new Episode { Name = "第2集" }] }
+            ]
+        };
+        check(!LinkSync.NeedsResume(live,catalogStamp) && LinkSync.NeedsResume(live,new object()) &&
+            LinkSync.NeedsResume(live,null), "Only a stale or persisted phone handle requires a fresh detail lookup");
+        live.Item!.Id = live.VodId = "work";
+        live.Item.SiteKey = live.SiteKey;
+        live.Lines[1].Episodes[1].Url = live.Url;
+        check(LinkSync.CanRenew(live,catalogStamp) && !LinkSync.CanRenew(live,new object()) &&
+            !LinkSync.CanRenew(live,null),"An evicted episode is renewed only in the original authenticated session");
+        live.Item.Id = live.VodId = LinkCatalog.Entry + "11773355aabbccdd11773355aabbccdd";
+        check(!LinkSync.CanRenew(live,catalogStamp),"A session-only file alias cannot become a provider ID on renewal");
+        live.Item.Id = live.VodId = "work";
+        live.EpisodeIndex = 0;
+        check(!LinkSync.CanRenew(live,catalogStamp),"A different selected episode cannot reuse an expired handle");
+        live.EpisodeIndex = 1;
+        var direct = live.Copy();
+        direct.Url = "https://media.example.org/backup/2.mp4";
+        check(!LinkSync.NeedsResume(direct,null),"Independent media keeps the selected episode across disconnect");
+        direct.Url = "";
+        check(LinkSync.NeedsResume(direct,catalogStamp) && LinkSync.ResumeEpisode(direct,direct.Lines) == (1,1) &&
+            LinkSync.ResumeEpisode(direct,[direct.Lines[1],direct.Lines[0]]) == (0,1) &&
+            LinkSync.ResumeEpisode(direct,[direct.Lines[1],direct.Lines[1]]) == null &&
+            LinkSync.ResumeEpisode(direct,[direct.Lines[0]]) == null,
+            "Linked resume follows the selected line and episode after reordering and rejects ambiguity or missing episodes");
+        check(LinkSession.Unavailable("请在手机上完成确认").Cause == "请在手机上完成确认",
+            "Linked search preserves the actionable phone error");
         var db = services.Database;
         foreach (var forbidden in new[] { "file:///test", "https://intranet/", "https://user:pass@example.org/box",
                          "https://example.org/box?key=abc", "http://10.0.0.1/file", "https://127.0.0.1:9443/secret" })
@@ -196,13 +295,28 @@ internal static class SiteLinkRegressions
         check(LinkSyncPolicy.Batch(sample, new string('f',64)) is { Rows.Count: 0, Remaining: 0 }, "An obsolete cursor ends the sweep");
         check(LinkSyncPolicy.Batch([sample[0] with { At = 2 },sample[0]],"").Rows.Single().At == 2,
             "Multiple revisions of one identity consume one slot and send the newest version");
-        foreach (var unsafeId in new[] { "https://example.org/work", "file:///private", "../private", "token=secret", "." })
+        foreach (var unsafeId in new[] { "https://example.org/work", "file:///private", "../private", "token=secret", ".",
+            "lgc-phone:previous", "lgc-action:previous", "lgc-id:previous", "SESSDATA=fixture", "BDUSS=fixture" })
             check(!LinkSyncPolicy.PortableId(unsafeId),"Unsafe record identities remain local");
+        var bookmark = new SyncItem(4,"work:42",1,Hash,"作品");
+        check(LinkSyncPolicy.Valid(bookmark,LinkScope.Favorites,2) &&
+            !LinkSyncPolicy.Valid(bookmark with { Episode = "第1集" },LinkScope.All,2) &&
+            !LinkSyncPolicy.Valid(bookmark with { Position = 12 },LinkScope.All,2) &&
+            !LinkSyncPolicy.Valid(bookmark with { Value = "private" },LinkScope.All,2) &&
+            !LinkSyncPolicy.Valid(bookmark with { Title = "Cookie: fixture" },LinkScope.All,2) &&
+            !LinkSyncPolicy.Valid(sample[0] with { Site = Hash },LinkScope.All,2),
+            "Each selected category accepts only its own fields and no credential or session labels");
+        var legacyFavorite = JsonSerializer.SerializeToElement(new { rows = new[] {
+            bookmark with { Line = "1", Episode = "2", Position = 100, Duration = 200 } } },JsonSerializerOptions.Web);
+        check(LinkSyncPolicy.Decode(legacyFavorite,LinkScope.Favorites,2).Single() == bookmark,
+            "Legacy favorites retain the card without transferring a viewing history into the library");
         var repo = new ImportedRepository(Site.RepositoryUrl,"目录验收",new ConfigDocument { Sites = [Site] })
             { ResolvedUrl = "https://mirror.example.org/final.json" };
         await db.SetSettingAsync("source.imports", JsonSerializer.Serialize(new[] {repo},JsonUtil.Options),token);
         await services.Config.InvalidateImportsCacheAsync(token);
         check(LinkIdentity.Digest(services.Config.FindSite(Site.Key)!) == Hash, "Redirected subscriptions retain the same Android identity after reload");
+        await CheckSyncLegacyLibraryAsync(services,check,token);
+        await ProgressSyncRegressions.CheckStorageAsync(services,Site,check,token);
         var relative = new SourceSite { RepositoryUrl = Site.RepositoryUrl, Key = "relative", Type = 3, Api = "csp_NiuLai",
             Jar = "./component.jar", Ext = JsonSerializer.SerializeToElement("./rules.json") };
         TV.Services.Configuration.SourceConfigService.NormalizeLinks(new ConfigDocument { Sites = [relative] },
@@ -270,6 +384,129 @@ internal static class SiteLinkRegressions
         await CheckSyncCapacityAsync(services, repo, check, token);
     }
 
+    private static async Task CheckSyncLegacyLibraryAsync(AppServices services,Action<bool,string> check,CancellationToken token)
+    {
+        var db = services.Database;
+        var work = "legacy-library-" + Guid.NewGuid().ToString("N");
+        var id = DatabaseService.GetVodId(Site.Key,work);
+        var item = new VodItem { SiteKey = Site.Key, SiteName = Site.Name, Id = work, Name = "旧版历史" };
+        var play = new PlaybackRequest { SiteKey = Site.Key, VodId = work, Title = item.Name, Item = item,
+            Lines = [new PlaybackLine { Name = "主线", Episodes = [
+                new Episode { Name = "第1集" },new Episode { Name = "第2集" }] }] };
+        try
+        {
+            var old = JsonSerializer.Serialize(item,JsonUtil.Options);
+            check(!old.Contains("LibrarySiteDigest",StringComparison.Ordinal) && LinkSync.CanOpenSaved(services,Site.Key,null),
+                "Single-source legacy records remain readable without a new library property");
+            await db.SaveHistoryAsync(play,1100,10000,token);
+            await db.SetFavoriteAsync(id,item.Name,"","Vod",item.SiteName,old,true,token);
+            LinkSync.BindLibraryItem(services,LinkSync.BoundSite(services,Site.Key,Hash),item);
+            check((await db.GetVodHistoryAsync(item,token))?.Id == id && await db.IsVodFavoriteAsync(item,token) &&
+                (await db.GetEpisodeProgressAsync(play,token))?.PositionMs == 1100,
+                "A verified unambiguous site can recover legacy history, episode progress and favorite in place");
+            await db.SaveHistoryAsync(play,1200,10000,token);
+            await db.SetVodFavoriteAsync(item,true,token);
+            var saved = (await db.GetHistoryEntryAsync(id,token))?.ReadRequest();
+            var favorite = (await db.GetFavoritesAsync(DatabaseService.LinkQueryLimit,token)).Single(row => row.Id == id);
+            check(saved?.Item?.LibrarySiteDigest == Hash && saved.LinkedSiteDigest == null && !saved.Item.FromLinkedDevice &&
+                JsonSerializer.Deserialize<VodItem>(favorite.DataJson,JsonUtil.Options)?.LibrarySiteDigest == Hash &&
+                await db.GetHistoryEntryAsync(DatabaseService.PendingHistoryId(play),token) == null,
+                "An ordinary desktop write upgrades the original row without manufacturing phone authorization or a second key");
+        }
+        finally
+        {
+            await db.DeleteHistoryAsync(id,CancellationToken.None);
+            await db.SetFavoriteAsync(id,"","","Vod","","",false,CancellationToken.None);
+        }
+    }
+
+    private static async Task CheckSyncLibraryAsync(AppServices services,string otherDigest,Action<bool,string> check,
+        CancellationToken token)
+    {
+        var db = services.Database;
+        var key = "linked-library-" + Guid.NewGuid().ToString("N");
+        var backup = Path.Combine(AppPaths.Root,key + ".json");
+        PlaybackRequest Create(string digest)
+        {
+            var site = LinkSync.BoundSite(services,Site.Key,digest)!;
+            var item = new VodItem { SiteKey = site.Key, SiteName = site.Name, Id = key, Name = site.Name };
+            LinkSync.BindLibraryItem(services,site,item);
+            return new PlaybackRequest
+            {
+                SiteKey = site.Key, VodId = key, Item = item, Title = item.Name, EpisodeIndex = 1,
+                Lines = [new PlaybackLine { Name = "主线", Episodes = [
+                    new Episode { Name = "第1集" }, new Episode { Name = "第2集" } ] }]
+            };
+        }
+        var a = Create(Hash);
+        var b = Create(otherDigest);
+        var firstId = DatabaseService.GetRequestId(a);
+        var secondId = DatabaseService.PendingHistoryId(b);
+        try
+        {
+            check(a.Item!.LinkedSiteDigest == null && !a.Item.FromLinkedDevice &&
+                a.Item.LibrarySiteDigest == Hash && b.Item!.LibrarySiteDigest == otherDigest &&
+                DatabaseService.PendingHistoryId(a) != secondId,
+                "Local library provenance isolates queued saves without granting linked playback");
+            var itemJson = JsonSerializer.Serialize(a.Item,JsonUtil.Options);
+            var decoded = JsonSerializer.Deserialize<VodItem>(itemJson,JsonUtil.Options);
+            check(decoded?.Copy().LibrarySiteDigest == Hash && !decoded.AmbiguousLibraryKey &&
+                !itemJson.Contains("AmbiguousLibraryKey",StringComparison.Ordinal) &&
+                LinkSync.CanOpenSaved(services,Site.Key,Hash) && !LinkSync.CanOpenSaved(services,Site.Key,null),
+                "The exact library digest survives serialization and copy but ambiguity is re-evaluated on each open");
+            var raw = new VodItem { Id = key, SiteKey = Site.Key, FromLinkedDevice = true, LinkedSiteDigest = Hash,
+                LibrarySiteDigest = otherDigest, LinkedCatalogSession = new object(), LinkedAction = true };
+            check(VodClientRouter.DesktopCard(raw) is { FromLinkedDevice: false, LinkedSiteDigest: null,
+                    LibrarySiteDigest: null, LinkedCatalogSession: null, LinkedAction: false },
+                "Desktop media JSON cannot claim a linked session, source digest or action");
+            await db.SaveHistoryAsync(a,1000,10000,token);
+            await db.SetVodFavoriteAsync(a.Item!,true,token);
+            check(await db.GetVodHistoryAsync(b.Item!,token) == null && !await db.IsVodFavoriteAsync(b.Item!,token),
+                "Another repository with an identical site key and work ID inherits neither progress nor the favorite");
+            await db.SaveHistoryAsync(b,2000,10000,token);
+            await db.SetVodFavoriteAsync(b.Item!,true,token);
+            check((await db.GetVodHistoryAsync(a.Item!,token))?.Id == firstId &&
+                (await db.GetVodHistoryAsync(b.Item!,token))?.Id == secondId &&
+                (await db.GetEpisodeProgressAsync(a,token))?.PositionMs == 1000 &&
+                (await db.GetEpisodeProgressAsync(b,token))?.PositionMs == 2000 &&
+                await db.IsVodFavoriteAsync(a.Item!,token) && await db.IsVodFavoriteAsync(b.Item!,token),
+                "Local viewing and episode checkpoints are independent across colliding repository keys");
+            var unknown = a.Copy();
+            unknown.Item = new VodItem { SiteKey = Site.Key, Id = key, AmbiguousLibraryKey = true };
+            var conflicts = new List<long>();
+            var writer = new PlaybackHistoryWriter(db) { OnConflict = conflicts.Add };
+            writer.Queue(unknown,4000,10000,7);
+            await writer.FlushAsync(token);
+            writer.Queue(unknown,5000,10000,7);
+            await writer.FlushAsync(token);
+            check(conflicts.SequenceEqual(new long[] { 7 }) && (await db.GetVodHistoryAsync(a.Item!,token))?.PositionMs == 1000 &&
+                (await db.GetVodHistoryAsync(b.Item!,token))?.PositionMs == 2000,
+                "An unresolved desktop write preserves both owners and reports the conflict only once during playback");
+            var summary = await db.ExportUserDataBackupAsync(backup,token);
+            check(summary.HistoryCount > 200 && summary.FavoritesCount > 720,
+                "A backup includes rows beyond the default library display window");
+            await db.SetVodFavoriteAsync(a.Item!,false,token);
+            await db.DeleteHistoryAsync(firstId,token);
+            await db.SaveHistoryAsync(b,3000,10000,token);
+            check(await db.GetHistoryEntryAsync(firstId,token) == null &&
+                (await db.GetEpisodeProgressAsync(b,token))?.PositionMs == 3000 &&
+                !await db.IsVodFavoriteAsync(a.Item!,token) && await db.IsVodFavoriteAsync(b.Item!,token),
+                "Deleting a legacy key does not reassign its sibling or drop the other favorite");
+            await db.ImportUserDataBackupAsync(backup,token);
+            check((await db.GetEpisodeProgressAsync(a,token))?.PositionMs == 1000 &&
+                (await db.GetEpisodeProgressAsync(b,token))?.PositionMs == 3000 &&
+                await db.IsVodFavoriteAsync(a.Item!,token) && await db.IsVodFavoriteAsync(b.Item!,token),
+                "Restoring both owners keeps a newer checkpoint and reattaches each favorite to its own repository");
+        }
+        finally
+        {
+            if (File.Exists(backup)) File.Delete(backup);
+            await db.DeleteHistoryAsync([firstId,secondId],CancellationToken.None);
+            foreach (var id in new[] { firstId,secondId })
+                await db.SetFavoriteAsync(id,"","","Vod","","",false,CancellationToken.None);
+        }
+    }
+
     private static async Task CheckSyncCapacityAsync(AppServices services, ImportedRepository original,
         Action<bool,string> check, CancellationToken token)
     {
@@ -288,6 +525,16 @@ internal static class SiteLinkRegressions
                 (await db.GetHistoryAsync(token)).Count == 200 &&
                 (await db.GetHistoryAsync(DatabaseService.LinkQueryLimit,token)).Count(r => r.ReadRequest()?.VodId.StartsWith("bulk-history-",StringComparison.Ordinal) == true) == 300,
                 "All 300 incoming histories remain readable through the bounded link query while the UI stays at 200");
+            var localEntry = await db.GetHistoryEntryAsync(DatabaseService.GetVodId(Site.Key,"pc-17"),token);
+            await db.SaveHistoryAsync(localEntry!.ReadRequest()!,24120,100000,token);
+            check((await db.GetHistoryAsync(DatabaseService.LinkQueryLimit,token)).Count(r =>
+                    r.ReadRequest()?.VodId.StartsWith("bulk-history-",StringComparison.Ordinal) == true) == 300,
+                "A local playback update keeps the complete synchronized phone history");
+            var overflow = histories[0] with { Id = "older-overflow", At = now-100 };
+            var rejectedHistory = await db.ApplyLinkedAsync([overflow],sites,token);
+            check(rejectedHistory is { Count: 0, Deferred: 1 } && rejectedHistory.Accepted.Count == 0 &&
+                await db.GetHistoryEntryAsync(DatabaseService.GetVodId(Site.Key,overflow.Id),token) == null,
+                "A record outside the phone's history window is deferred, never acknowledged as saved");
             check((await db.ApplyLinkedAsync(favorites,sites,token)).Count == 720 &&
                 (await db.GetFavoritesAsync(token)).Count == 200,
                 "The library can retain 720 favorites without changing the default UI query");
@@ -316,6 +563,12 @@ internal static class SiteLinkRegressions
             sync.Bind("new-peer",LinkScope.All);
             check((await sync.SnapshotAsync(LinkScope.Favorites,token)).SequenceEqual(reset),
                 "A new scope starts with its own first page");
+            sync.Delivered(reset);
+            sync.Bind("new-peer",LinkScope.All,SyncDirection.PhoneToComputer);
+            check(sync.PendingBatch == 0 && sync.Excluded == 0, "Receive-only sync does not inherit outbound pagination");
+            sync.Bind("new-peer",LinkScope.All,SyncDirection.ComputerToPhone);
+            check((await sync.SnapshotAsync(LinkScope.Favorites,token)).SequenceEqual(reset),
+                "Changing direction resets both cursors without changing the peer or scope");
 
             await db.DeleteSettingAsync("link.received.v1",token);
             sync = new LinkSync(db, () => services.Config);
@@ -351,6 +604,11 @@ internal static class SiteLinkRegressions
             await services.Config.InvalidateImportsCacheAsync(token);
             var otherHash = LinkIdentity.Digest(peers[0]);
             check(otherHash != Hash,"Same site keys in different repositories have distinct real digests");
+            var other = LinkSync.BoundSite(services,Site.Key,otherHash);
+            check(other?.RepositoryUrl == peers[0].RepositoryUrl &&
+                LinkSync.SiteFor(services,new VodItem { SiteKey = Site.Key, LinkedSiteDigest = otherHash }) == other &&
+                LinkSync.BoundSite(services,Site.Key,new string('a',64)) == null,
+                "A matching digest can reopen an inactive repository without falling back to another site with the same key");
             var a = new SyncItem(2,"cross-shared",now,Hash,"原仓历史","main","第1集",2000,100000);
             var b = a with { Site = otherHash, Id = "cross-other", Title = "另一仓历史" };
             var explicitRows = new[] { a, b, a with { Scope = 4 }, b with { Scope = 4 } };
@@ -400,11 +658,12 @@ internal static class SiteLinkRegressions
             check((await sync.MergeAsync(LinkScope.History | LinkScope.Favorites,[],retry,token,"capacity")).Applied == 2 &&
                 (await db.GetHistoryEntryAsync(DatabaseService.GetVodId(Site.Key,a.Id),token))?.ReadRequest()?.LinkedSiteDigest == otherHash,
                 "A deferred digest can be imported after the conflicting legacy ID is explicitly removed");
+            await CheckSyncLibraryAsync(services,otherHash,check,token);
         }
         finally
         {
             var ids = histories.Select(row => DatabaseService.GetVodId(Site.Key,row.Id))
-                .Concat(new[] { "cross-shared", "cross-other" }.Select(id => DatabaseService.GetVodId(Site.Key,id)));
+                .Concat(new[] { "cross-shared", "cross-other", "older-overflow" }.Select(id => DatabaseService.GetVodId(Site.Key,id)));
             foreach (var batch in ids.Chunk(200)) await db.DeleteHistoryAsync(batch,token);
             foreach (var row in favorites.Concat(new[] { new SyncItem(4,"cross-shared",now), new SyncItem(4,"cross-other",now) }))
                 await db.SetFavoriteAsync(DatabaseService.GetVodId(Site.Key,row.Id),"","","Vod","","",false,token);
@@ -414,7 +673,84 @@ internal static class SiteLinkRegressions
         }
     }
 
-    private static async Task<SslStream> OpenAsync(string pin, string proofKey, string key, CancellationToken token)
+    private static async Task CheckBrowseCardsAsync(SiteLink link, VodClientRouter router, SslStream tls,
+        Action<bool,string> check, CancellationToken token)
+    {
+        const string handle = "11773355aabbccdd11773355aabbccdd";
+        const string card = "11223344556677889900aabbccddeeff";
+        const string node = "99aa55112233445599aa551122334455";
+        var rows = new object[]
+        {
+            new { vod_id = LinkCatalog.Title + handle, vod_name = "片单", vod_tag = "title", vod_play_url = "bad" },
+            new { vod_id = LinkCatalog.Folder + card, vod_name = "目录", vod_tag = "folder", lgc_node = node },
+            new { vod_id = "unsafe-folder", vod_name = "目录", vod_tag = "folder" },
+            new { vod_id = LinkCatalog.Entry + node, vod_name = "错误标识", lgc_card = card }
+        };
+        var envelope = JsonSerializer.SerializeToElement(new { list = rows });
+        try { LinkCatalog.Parse(envelope,Site,"home",""); throw new InvalidOperationException("Unnegotiated cards accepted"); }
+        catch (SiteUnavailableException) { }
+        var pending = router.GetHomeAsync(Site,token);
+        var query = await LinkWire.ReadAsync(tls,token);
+        async Task Reply(JsonElement frame, object payload) => await LinkWire.WriteAsync(tls,
+            new { kind="result", id=frame.GetProperty("id").GetInt64(), hash=Hash, data=payload },token);
+        await Reply(query,envelope);
+        var home = await pending;
+        check(home.List.Count == 2 && home.List[0].LinkedTitle && home.List[0].PlayUrl == "" &&
+            home.List[1].LinkedFolder && !home.List[1].LinkedAction,
+            "Only negotiated metadata and read-only folders survive without creating a playable episode");
+        var folder = home.List[1];
+        var pages = new LinkedFolderPages(folder);
+        var read = link.ReadAsync(Site,"folder",card,1,null,token,folder);
+        var frame = await LinkWire.ReadAsync(tls,token);
+        check(frame.String("op") == "folder" && frame.String("value") == card &&
+            !frame.TryGetProperty("card",out _) && !frame.GetRawText().Contains("目录"),
+            "Folder browsing uses the session handle alone and never dispatches a write action");
+        await Reply(frame,new { page=1,pagecount=3,list=new[] {
+            new { vod_id=LinkCatalog.Entry+handle,vod_name="作品",lgc_card=handle,lgc_node=node } } });
+        var row = pages.Append(await read,1).Single();
+        try { pages.Append(await read,2); throw new InvalidOperationException("A reply from the previous page was reused"); }
+        catch (SiteUnavailableException) { }
+        check(pages.Next == 2 && row.LinkedTemporary && row.LinkedCard == handle &&
+            !LinkSyncPolicy.Valid(new SyncItem((int)LinkScope.History,row.Id,1,Hash,"作品"),LinkScope.History,2),
+            "Private folder entry aliases cannot become portable history");
+        var more = link.ReadAsync(Site,"folder",card,2,null,token,folder);
+        var next = await LinkWire.ReadAsync(tls,token);
+        await Reply(next,new { page=2,pagecount=3,list=new[] {
+            new { vod_id=LinkCatalog.Entry+card,vod_name="作品",lgc_card=card,lgc_node=node } } });
+        check(next.GetProperty("page").GetInt32() == 2 && pages.Append(await more,2).Count == 0 &&
+            pages.Next == 0 && pages.Rows.Count == 1,"A repeated folder page with renewed handles terminates automatic paging");
+        var clicked = router.GetCardDetailAsync(Site,row,token);
+        var detail = await LinkWire.ReadAsync(tls,token);
+        check(detail.String("op") == "detail" && detail.String("card") == handle && detail.String("value") == row.Id,
+            "A file selection sends only the matching phone-issued card evidence");
+        await Reply(detail,new { list=new[] { new { vod_id=row.Id,vod_name=row.Name,lgc_card=handle,
+            vod_play_from="A",vod_play_url="正片$lgc-phone:" + node } } });
+        var item = await clicked;
+        check(item.PlayUrl.Contains(LinkEpisode.PhoneMarker + Hash + ":" + node) &&
+            item.LinkedCard == handle && !VodClientRouter.DesktopCard(item).LinkedTemporary &&
+            VodClientRouter.DesktopCard(item).LinkedCard == null, "Folder media retains episode identity without granting desktop authority");
+        var request = router.GetCardDetailAsync(Site,row,token);
+        var challenge = await LinkWire.ReadAsync(tls,token);
+        var notice = new { detailNotice=new { vod_tag="action",vod_name="扫码",vod_id="lgc-action:" + card } };
+        await Reply(challenge,notice);
+        var result = await request;
+        check(result.LinkedAction && result.Id != row.Id && result.PlayUrl == "" &&
+            ReferenceEquals(result.LinkedCatalogSession,row.LinkedCatalogSession),
+            "A detail challenge is a manual menu instead of a mismatched movie or automatic submission");
+        try { LinkCatalog.Parse(JsonSerializer.SerializeToElement(notice),Site,"detail",row.Id,true,false,true,handle);
+            throw new InvalidOperationException("Unapproved detail action accepted"); }
+        catch (SiteUnavailableException) { }
+        var stale = folder.Copy();
+        stale.LinkedCatalogSession = new object();
+        try { await link.ReadAsync(Site,"folder",card,1,null,token,stale); throw new InvalidOperationException("Stale folder accepted"); }
+        catch (SiteUnavailableException) { }
+        var changed = new LinkedFolderPages(stale);
+        try { changed.Append(await read,1); throw new InvalidOperationException("Foreign folder page accepted"); }
+        catch (SiteUnavailableException) { }
+        check(changed.Rows.Count == 0 && changed.Next == 1, "A stale folder cannot fetch or publish a different session's response");
+    }
+
+    private static async Task<SslStream> OpenAsync(string pin, string proofKey, string key, CancellationToken token, bool playback = false)
     {
         var client = new TcpClient();
         await client.ConnectAsync(IPAddress.Loopback, LinkWire.Port, token);
@@ -424,11 +760,13 @@ internal static class SiteLinkRegressions
         {
             await tls.AuthenticateAsClientAsync(new SslClientAuthenticationOptions { TargetHost = "cinema" }, token);
             var hello = await LinkWire.ReadAsync(tls, token);
+            if (!hello.GetProperty("browseCards").GetBoolean() || !hello.GetProperty("playback").GetBoolean() || !hello.GetProperty("interaction").GetBoolean() ||
+                !hello.GetProperty("splitAudio").GetBoolean()) throw new InvalidDataException("Missing media or interaction negotiation");
             await LinkWire.WriteAsync(tls, new
             {
                 kind = "auth", version = 1, name = "Android QA", key,
                 proof = LinkWire.Proof(proofKey, hello.String("nonce")),
-                sites = new[] { new { hash = Hash, search = true } }
+                sites = new[] { new { hash = Hash, search = true, playback, interaction = playback, browseCards = playback } }
             }, token);
             if ((await LinkWire.ReadAsync(tls, token)).String("kind") != "ready") throw new IOException();
             return tls;
@@ -471,12 +809,16 @@ internal static class SiteLinkRegressions
                     vod_pic = "http://192.168.0.1/private", SiteKey = "forged" } } }
         }, token);
 
-    private static async Task VerifyLinkedPlaybackAsync(AppServices services, PlaybackRequest resume,
-        Action<bool,string> check, CancellationToken token)
+    private static async Task<LinkRangeMedia?> VerifyLinkedPlaybackAsync(AppServices services, PlaybackRequest resume,
+        Action<bool,string> check, CancellationToken token, Func<long, long, Task>? saveProgress = null, bool expectProxy = false)
     {
         using var guard = CancellationTokenSource.CreateLinkedTokenSource(token);
         guard.CancelAfter(TimeSpan.FromSeconds(80));
         var request = await services.Playback.ResolveAsync(resume, new QualityOption("自动", 0), guard.Token);
+        if (expectProxy)
+            check(request.PhoneMedia is { Active: true } && request.Url == resume.Url &&
+                request.Headers.Count == 0 && request.PreviewUrl == null && request.Subtitles.Count == 0,
+                "A paired phone supplies a private media input without exporting its proxy address or credentials");
         var pcm = new PlaybackStabilityRegressions.PcmMeter();
         using var player = pcm.CreatePlayer(true);
         player.HardwareDecoding = false;
@@ -495,8 +837,31 @@ internal static class SiteLinkRegressions
                 Console.WriteLine($"Linked Android media: t={current.TimeMs} video={stats.DecodedVideo} audio={stats.DecodedAudio} pcm={pcm.Frames}");
                 check(stats.DecodedVideo > 20 && stats.DecodedAudio > 20 && current.TimeMs < 57000,
                     "Android-selected stream resumes near the saved time with decoded video and audible PCM");
+                if (saveProgress != null) await saveProgress(current.TimeMs, current.LengthMs);
                 var lastVideo = stats.DecodedVideo;
                 var lastPcm = pcm.Frames;
+                if (expectProxy)
+                {
+                    player.Seek(12400);
+                    while (true)
+                    {
+                        var rewound = await player.ReadSnapshotAsync(guard.Token);
+                        if (rewound.State == LibVLCSharp.Shared.VLCState.Error)
+                            throw new IOException("Reverse phone media seek failed.");
+                        if (!rewound.PositionPending && rewound.TimeMs is >= 13200 and < 18500 &&
+                            rewound.State == LibVLCSharp.Shared.VLCState.Playing &&
+                            observed.Statistics.DecodedVideo > lastVideo + 10 && pcm.Frames > lastPcm + 24000)
+                        {
+                            Console.WriteLine($"Linked Android reverse seek: t={rewound.TimeMs} video={observed.Statistics.DecodedVideo} pcm={pcm.Frames}");
+                            check(true, "Reverse seek reads fresh video and PCM from the phone");
+                            break;
+                        }
+                        await Task.Delay(80, guard.Token);
+                    }
+                    lastVideo = observed.Statistics.DecodedVideo;
+                    lastPcm = pcm.Frames;
+                    player.Seek(45200);
+                }
                 var lastTime = current.TimeMs;
                 var length = current.LengthMs;
                 while (true)
@@ -512,7 +877,7 @@ internal static class SiteLinkRegressions
                 check(length > 50000 && lastTime > length - 2500 && final.DecodedVideo > lastVideo + 90 && pcm.Frames > lastPcm + 200000,
                     "Android-selected media reaches its natural end with ongoing video and audio");
                 await player.StopAsync();
-                break;
+                return request.PhoneMedia;
             }
             await Task.Delay(100, guard.Token);
         }
@@ -547,11 +912,164 @@ internal static class SiteLinkRegressions
         }
     }
 
+    private sealed class StalledMediaStream : MemoryStream
+    {
+        internal readonly TaskCompletionSource Asked = new(TaskCreationOptions.RunContinuationsAsynchronously);
+        internal readonly TaskCompletionSource Cancelled = new(TaskCreationOptions.RunContinuationsAsynchronously);
+        public override ValueTask WriteAsync(ReadOnlyMemory<byte> memory,CancellationToken token=default)
+        {
+            token.ThrowIfCancellationRequested();
+            var frame = JsonElement.Parse(memory.Span[4..]);
+            if (frame.String("kind") == "query" && frame.String("op") == "range") Asked.TrySetResult();
+            if (frame.String("kind") == "cancel") Cancelled.TrySetResult();
+            return ValueTask.CompletedTask; // Deliberately withhold the reply.
+        }
+    }
+
+    private static async Task CheckStalledMediaAsync(Action<bool,string> check, CancellationToken token)
+    {
+        var marker = LinkEpisode.PhoneMarker + Hash + ":" + new string('a',32);
+        var first = new byte[LinkRangeMedia.Opening];
+        "ftyp"u8.CopyTo(first.AsSpan(4));
+        var opening = JsonSerializer.SerializeToElement(new { mediaRange = new string('f',32),
+            size = 1024*1024, offset = 0, bytes = first });
+        foreach (var action in new[] { "seek","stop","close","disconnect" })
+        {
+            using var wire = new StalledMediaStream();
+            using var session = new LinkSession(wire,token,LinkMedium.Usb) { Ready = true };
+            session.SetSites(JsonSerializer.SerializeToElement(new { sites = new[] {
+                new { hash=Hash,search=false,playback=true,mediaRange=true } } }));
+            var source = LinkRangeMedia.Create(session,Site,Hash,marker,opening);
+            var req = new PlaybackRequest { Kind = PlaybackKind.Vod, SiteKey = Site.Key, Url = marker,
+                PhoneMedia = source, Item = new VodItem { FromLinkedDevice = true, SiteKey = Site.Key,
+                    LinkedSiteDigest = Hash, LinkedCatalogSession = session.CatalogStamp } };
+            using var input = source.CreateInput(req);
+            if (!input.Open(out _) || !input.Seek(LinkRangeMedia.Opening)) throw new IOException("Cannot start media read");
+            var target = System.Runtime.InteropServices.Marshal.AllocHGlobal(32);
+            var read = Task.Run(() => input.Read(target,32));
+            try
+            {
+                await wire.Asked.Task.WaitAsync(TimeSpan.FromSeconds(3),token);
+                var started = Environment.TickCount64;
+                var changed = Task.Run(() =>
+                {
+                    if (action == "seek") return input.Seek(0);
+                    if (action == "stop") input.CancelPending();
+                    if (action == "close") input.Close();
+                    if (action == "disconnect") session.Dispose();
+                    return true;
+                });
+                if (!await changed.WaitAsync(TimeSpan.FromSeconds(2),token)) throw new IOException("Seek refused");
+                var status = await read.WaitAsync(TimeSpan.FromSeconds(2),token);
+                if (action != "disconnect") await wire.Cancelled.Task.WaitAsync(TimeSpan.FromSeconds(2),token);
+                var elapsed = Environment.TickCount64 - started;
+                check(status == -1 && elapsed < 2000, $"A stalled phone read is released by {action} in {elapsed} ms");
+                if (action == "seek")
+                    check(input.Read(target,32) == 32 && System.Runtime.InteropServices.Marshal.ReadByte(target,4) == 'f',
+                        "A cancelled read cannot invalidate the target of a newer seek");
+            }
+            finally
+            {
+                input.CancelPending();
+                await read;
+                System.Runtime.InteropServices.Marshal.FreeHGlobal(target);
+            }
+        }
+    }
+
+    private static void CheckRangeMedia(Action<bool,string> check,CancellationToken token)
+    {
+        var handle = new string('f',32);
+        var marker = LinkEpisode.PhoneMarker + Hash + ":" + new string('a',32);
+        var mp4 = new byte[32];
+        "ftyp"u8.CopyTo(mp4.AsSpan(4));
+        JsonElement Sites(bool playback,bool mediaRange) => JsonSerializer.SerializeToElement(new {
+            sites = new[] { new { hash = Hash, search = false, playback, mediaRange } }
+        });
+        using var session = new LinkSession(new MemoryStream(),token,LinkMedium.Usb) { Ready = true };
+        using var radio = new LinkSession(new MemoryStream(),token,LinkMedium.Bluetooth) { Ready = true };
+        radio.SetSites(Sites(true,true));
+        session.SetSites(Sites(true,false));
+        check(!radio.SupportsRange(Hash) && !session.SupportsRange(Hash),"No range transfer by Bluetooth or without explicit permission");
+        session.SetSites(Sites(false,true));
+        check(!session.SupportsRange(Hash),"Media transfer also requires the episode permission");
+        session.SetSites(Sites(true,true));
+        check(session.SupportsRange(Hash) && !session.SupportsRange(new string('b',64)),
+            "Range addresses are scoped to one granted component");
+        static bool Valid(string offset,string length) => LinkRangeMedia.ValidWindow(new Dictionary<string,string>
+            { ["offset"] = offset, ["length"] = length });
+        check(Valid("0","393216") && !Valid("0","393217") && !Valid("1","0") &&
+            !Valid("-1","1") && !Valid("01","1") && !Valid("1","+4") && !Valid("8796093022208","1") &&
+            !Valid("9223372036854775807","1") && !LinkRangeMedia.ValidWindow(null) &&
+            !LinkRangeMedia.ValidWindow(new Dictionary<string,string> { ["offset"]="0",["length"]="1",["uri"]="x" }),
+            "Non-canonical offsets, oversized reads and smuggled arguments are denied");
+        var opening = JsonSerializer.SerializeToElement(new { mediaRange = handle, offset = 0, size = 32L, bytes = mp4 });
+        foreach (var item in new object[] {
+            new { mediaRange = handle, size = 32, bytes = mp4 },
+            new { mediaRange = handle, offset = 1, size = 32, bytes = mp4 },
+            new { mediaRange = handle, offset = 0, size = 33, bytes = mp4 },
+            new { mediaRange = handle, offset = 0, size = LinkRangeMedia.Limit + 1, bytes = mp4 },
+            new { mediaRange = handle, offset = 0, size = 32, bytes = new byte[32] },
+            new { mediaRange = handle, offset = 0, size = 32, bytes = new string('%',44) },
+            new { mediaRange = handle, offset = 0, size = 32, bytes = mp4, url = "file:///unused" },
+            new { mediaRange = "id", offset = 0, size = 32, bytes = mp4 }
+        })
+        {
+            try
+            {
+                LinkRangeMedia.Create(session, Site, Hash, marker, JsonSerializer.SerializeToElement(item));
+                throw new InvalidOperationException("Invalid media opening accepted");
+            }
+            catch (Exception ex) when (ex is SiteUnavailableException or InvalidDataException)
+            { check(true, "Invalid phone byte envelope refused before native playback"); }
+        }
+        var source = LinkRangeMedia.Create(session,Site,Hash,marker,opening);
+        var request = new PlaybackRequest { Kind = PlaybackKind.Vod, SiteKey = Site.Key, Url = marker,
+            PhoneMedia = source, Item = new VodItem { FromLinkedDevice = true, SiteKey = Site.Key, LinkedSiteDigest = Hash,
+                LinkedCatalogSession = session.CatalogStamp } };
+        check(!JsonSerializer.Serialize(request).Contains(handle,StringComparison.Ordinal),
+            "Saving history cannot export the private media handle");
+        using var input = source.CreateInput(request);
+        check(input.Open(out var size) && size == 32 && input.Seek(32) && input.Read(0,1) == 0 &&
+            !input.Seek(33) && input.Seek(0) && input.Read(0,1) == -1,
+            "Range input bounds and null buffers stay inside the native callback");
+        var changed = request.Copy();
+        changed.Url = marker[..^1] + "b";
+        try { source.CreateInput(changed); throw new InvalidOperationException("Episode mismatch allowed"); }
+        catch (SiteUnavailableException) { check(true, "A different episode cannot reuse a phone input"); }
+        request.LinkedSiteDigest = Hash;
+        request.Item.LinkedSiteDigest = new string('e',64);
+        try { source.CreateInput(request); throw new InvalidOperationException("Digest mismatch allowed"); }
+        catch (SiteUnavailableException) { check(true, "A request hash cannot mask a conflicting source"); }
+        request.Item.LinkedSiteDigest = Hash;
+        request.Item.LinkedCatalogSession = null;
+        try { source.CreateInput(request); throw new InvalidOperationException("Null stamp allowed"); }
+        catch (SiteUnavailableException) { check(true, "A restored row cannot reopen private bytes before resolving its detail"); }
+        request.Item.LinkedCatalogSession = radio.CatalogStamp;
+        try { source.CreateInput(request); throw new InvalidOperationException("Session mismatch allowed"); }
+        catch (SiteUnavailableException) { check(true, "A different connection cannot reuse a phone input"); }
+        input.CancelPending();
+        check(!input.Seek(0) && input.Read(0,1) == -1 && !input.Open(out _),
+            "Stop cancels a pending input and cannot reopen cached bytes");
+        session.SetSites(Sites(true,false));
+        check(!source.Active,"Revocation stops the underlying media");
+    }
+
     private static async Task CheckEpisodesAsync(Action<bool,string> check, SourceSite sample, CancellationToken token)
     {
+        CheckRangeMedia(check,token);
+        await CheckStalledMediaAsync(check,token);
         var t4 = new SourceSite { RepositoryUrl = Site.RepositoryUrl, Key = "t4", Type = 4,
             Api = "https://catalog.example.org/api?source=box&play=old&flag=x&extend=old",
             Header = sample.Header, Ext = JsonSerializer.SerializeToElement("desktop") };
+        var numeric = LinkCatalog.Parse(JsonSerializer.SerializeToElement(
+            new { page = "2", pagecount = "003", total = "50", limit = 20 }),t4,"category","1");
+        check(numeric.Page == 2 && numeric.PageCount == 3 && numeric.Total == 50 && numeric.Limit == 20,
+            "String and number pagination keep the next Android catalog page available");
+        var malformed = LinkCatalog.Parse(JsonSerializer.SerializeToElement(
+            new { page = " 2", pagecount = "2147483648", total = true, limit = 0.5 }),t4,"search","");
+        check(malformed.Page == 0 && malformed.PageCount == 0 && malformed.Total == 0 && malformed.Limit == 0,
+            "Invalid pagination cannot manufacture a next page");
         var endpoint = LinkEpisode.Endpoint(t4,"精选 & A","p2=a.b");
         check(endpoint?.Query == "?source=box&play=p2%3Da.b&flag=%E7%B2%BE%E9%80%89%20%26%20A&extend=desktop",
             "Desktop T4 query keeps local parameters and escapes episode, line and extension");
@@ -574,6 +1092,14 @@ internal static class SiteLinkRegressions
             LinkCatalog.Parse(data, t4, "search", "").List.Single().PlayUrl == "" &&
             LinkCatalog.Parse(data, Site, "detail", "1").List.Single().PlayUrl == "",
             "Only recognized local playback routes accept scoped IDs and partial lists are not cached");
+        var handle = new string('a',32);
+        var phoneData = JsonSerializer.SerializeToElement(new { list = new[] { new { vod_id = "1", vod_name = "原生剧集",
+            vod_play_from = "蓝光", vod_play_url = "第一集$lgc-phone:" + handle + "#第二集$lgc-phone:../private" } } });
+        var phoneDetail = LinkCatalog.Parse(phoneData,Site,"detail","1",phonePlayback:true).List.Single();
+        check(phoneDetail.PlayUrl == "第一集$lgc-phone:" + Hash + ":" + handle &&
+            LinkCatalog.Parse(phoneData,Site,"detail","1").List.Single().PlayUrl == "" &&
+            LinkEpisode.ValidHandle(handle) && !LinkEpisode.ValidHandle(new string('g',32)),
+            "Native episode handles require negotiated capability, exact site digest and bounded token");
         const string ok = """{"parse":0,"data":{"url":"/media/movie.mp4","headers":{"Cookie":"never","User-Agent":"Fixture","Referer":"https://example.org/user?private=1"}}}""";
         var fixture = new EpisodeFixture(ok);
         using var http = new SourceHttpClient(fixture);
@@ -664,6 +1190,18 @@ internal static class SiteLinkRegressions
 
     private static async Task CheckBridgeAsync(Action<bool,string> check,CancellationToken token)
     {
+        foreach (var reported in new[] { TransportProtection.BluetoothEncryptionWithAuthentication, TransportProtection.PlainSocket })
+        {
+            check(BluetoothLink.AllowsPeer(true, HostType.Bluetooth, reported, true, true) &&
+                !BluetoothLink.AllowsPeer(false, HostType.Bluetooth, reported, true, true) &&
+                !BluetoothLink.AllowsPeer(true, HostType.Bluetooth, reported, false, true) &&
+                !BluetoothLink.AllowsPeer(true, HostType.Bluetooth, reported, true, false) &&
+                !BluetoothLink.AllowsPeer(true, HostType.Ipv4, reported, true, true),
+                "RFCOMM requires an encrypted listener, an active OS bond and a Bluetooth address for " + reported);
+        }
+        check(!BluetoothLink.AllowsPeer(true, HostType.Bluetooth, TransportProtection.BluetoothEncryptionAllowNullAuthentication, true, true) &&
+            !BluetoothLink.AllowsPeer(true, HostType.Bluetooth, TransportProtection.Unspecified, true, true),
+            "Null authentication and unspecified Bluetooth protection are rejected");
         var fixture=new AdbFixture { Deny=true };
         var pipe=new UsbBridge(fixture.Open);
         try { await pipe.EnsureAsync(token); throw new Exception("Expected denial"); }
@@ -713,17 +1251,115 @@ internal static class SiteLinkRegressions
         catch { socket.Dispose(); throw; }
     }
 
+    private static async Task<string> CheckUsbPhoneEntryAsync(SiteLink link, VodItem card, string path,
+        Action<bool,string> check, CancellationToken token)
+    {
+        var session = link.CurrentSession ?? throw new InvalidDataException("USB session unavailable");
+        var stamp = card.LinkedCatalogSession ?? throw new InvalidDataException("Missing USB card session");
+        check(session.Usb && !session.Bluetooth && session.SupportsPhoneEntry(Hash) &&
+            ReferenceEquals(stamp,session.CatalogStamp) && card.LinkedSiteDigest == Hash,
+            "Physical USB negotiated native handoff on the explicitly authorized phone site");
+        using var limit = CancellationTokenSource.CreateLinkedTokenSource(token);
+        limit.CancelAfter(TimeSpan.FromSeconds(35));
+        var confirmed = new Dictionary<string,string> { ["_confirmed"]="1" };
+        var pending = Path.Combine(path,"phone-entry-pending.tmp");
+        var cleared = Path.Combine(path,"phone-entry-cleared.tmp");
+        if (File.Exists(pending) || File.Exists(cleared)) throw new InvalidDataException("Old USB handoff markers");
+
+        async Task<string> OpenAsync()
+        {
+            var view = (await link.InteractAsync(Site,card.Id,null,stamp,limit.Token)).GetProperty("interaction");
+            var handle = view.String("phoneEntry");
+            check(view.GetProperty("phone").GetBoolean() && handle.StartsWith("lgc-action:",StringComparison.Ordinal) &&
+                LinkEpisode.ValidHandle(handle[11..]) && handle != card.Id &&
+                !view.GetRawText().Contains("qa-usb-native-entry",StringComparison.Ordinal) &&
+                !view.TryGetProperty("marker",out _) && view.String("submit").Length == 0 &&
+                view.GetProperty("fields").GetArrayLength() == 0 && view.GetProperty("options").GetArrayLength() == 0,
+                "USB native card offers only a phone-owned handle without component arguments");
+            return handle;
+        }
+        async Task RejectReplayAsync(string handle)
+        {
+            try
+            {
+                await link.InteractAsync(Site,handle,confirmed,stamp,limit.Token,phoneEntry:true);
+                throw new InvalidDataException("Replayed a USB phone entry");
+            }
+            catch (SiteUnavailableException ex)
+            {
+                check(ReferenceEquals(session,link.CurrentSession) && ex.Message.Contains("过期"),
+                    "The attached phone rejected the consumed handoff handle");
+            }
+        }
+        var first = await OpenAsync();
+        var receipt = (await link.InteractAsync(Site,first,confirmed,stamp,limit.Token,phoneEntry:true)).GetProperty("interaction");
+        check(receipt.GetProperty("terminal").GetBoolean() && receipt.String("message").Contains("已拒绝") &&
+            !receipt.TryGetProperty("phoneEntry",out _) && !receipt.TryGetProperty("submit",out _) &&
+            !receipt.GetRawText().Contains("qa-usb-native-entry",StringComparison.Ordinal),
+            "Physical phone explicitly declines a USB handoff without running the component");
+        await RejectReplayAsync(first);
+        var second = await OpenAsync();
+        check(first != second,"Reopening the phone card issues a fresh handoff handle");
+        using var waiting = CancellationTokenSource.CreateLinkedTokenSource(limit.Token);
+        var request = link.InteractAsync(Site,second,confirmed,stamp,waiting.Token,phoneEntry:true);
+        // The runner relays only that the real phone queue contains this notice.
+        // Cancel through the actual TLS session, never by clearing the phone queue here.
+        await WaitAsync(() => request.IsCompleted || File.Exists(pending),limit.Token);
+        if (request.IsCompleted || File.Exists(cleared))
+            throw new InvalidDataException("USB request was not waiting for local review");
+        waiting.Cancel();
+        try
+        {
+            await request;
+            throw new InvalidDataException("USB handoff completed despite cancellation");
+        }
+        catch (OperationCanceledException) when (!limit.IsCancellationRequested) { }
+        await WaitAsync(() => File.Exists(cleared),limit.Token);
+        check(ReferenceEquals(session,link.CurrentSession) && session.SupportsPhoneEntry(Hash),
+            "USB cancellation cleared the pending phone entry without dropping the connection");
+        await RejectReplayAsync(second);
+        var unused = await OpenAsync();
+        check(unused != first && unused != second,"Fresh USB handoff available after cancellation");
+        return unused;
+    }
+
     public static async Task RunAsync(Action<bool,string> check)
     {
         var peerDirectory = Environment.GetEnvironmentVariable("CINEMA_LINK_TEST_DIR");
-        using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(peerDirectory == null ? 35 : 210));
+        using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(peerDirectory == null ? 55 : 270));
         var token = timeout.Token;
         using var services = new AppServices();
         var link = services.SiteLink;
         var router = services.Vod;
         var device = peerDirectory != null && Environment.GetEnvironmentVariable("CINEMA_LINK_DEVICE") == "1";
+        var physical = device && Environment.GetEnvironmentVariable("CINEMA_LINK_PHYSICAL") == "1";
+        // Signal cancellation through the isolated test directory so the child
+        // process can dispose the listener, profiles and temporary ADB mapping.
+        using var interrupted = device ? new System.Threading.Timer(_ =>
+        {
+            if (!File.Exists(Path.Combine(peerDirectory!, "phone-aborted.tmp"))) return;
+            try { timeout.Cancel(); } catch (ObjectDisposedException) { }
+        },null,200,200) : null;
+        var radioMode = physical ? Environment.GetEnvironmentVariable("CINEMA_LINK_RADIO") : null;
+        var radioOnly = radioMode == "only";
+        var recovery = radioMode == "fallback";
         var serial=device ? Environment.GetEnvironmentVariable("CINEMA_LINK_CABLE") : null;
+        var lanPeer = physical ? Environment.GetEnvironmentVariable("CINEMA_LINK_TEST_LAN") : null;
+        CastInterface? physicalLan = null;
+        if (!string.IsNullOrEmpty(lanPeer))
+        {
+            if (radioOnly || recovery || serial != null || !IPAddress.TryParse(lanPeer, out var phone))
+                throw new InvalidOperationException("Expected one private LAN route");
+            var choices = CastInterface.ReadAvailable().Where(n => !n.UsbTether && !n.Address.Equals(phone) && n.Contains(phone)).ToArray();
+            if (choices.Length != 1) throw new InvalidOperationException("Expected exactly one matching private network");
+            physicalLan = choices[0];
+        }
+        if (physical && ((radioOnly || physicalLan != null) ? serial != null : serial != "usb"))
+            throw new InvalidOperationException("Missing or mixed physical transport selection.");
         var emulatedCable=!string.IsNullOrWhiteSpace(serial);
+        var verifyProxy = device && !physical && Environment.GetEnvironmentVariable("CINEMA_LINK_TEST_PROXY") == "1";
+        LinkRangeMedia? relayed = null;
+        PlaybackRequest? relayedEpisode = null;
         var largeLibrary = device && Environment.GetEnvironmentVariable("CINEMA_LINK_TEST_PAGES") == "1";
         await CheckBridgeAsync(check,token);
         link.TestIsolatedCable=true;
@@ -750,9 +1386,10 @@ internal static class SiteLinkRegressions
             await services.Database.ApplyLinkedAsync(desktopChoices,new Dictionary<string,SourceSite>(),token);
         }
         if (device) link.SetScopes(LinkScope.All);
+        else if (peerDirectory != null) link.SetScopes(LinkScope.History);
         check(!link.Enabled && !link.Connected && !router.CanSearch(Site), "Link is opt-in and desktop limits remain intact");
         check(!LinkIdentity.Eligible(new SiteUnavailableException("", "external-code-disabled")) &&
-            !LinkIdentity.Eligible(new SiteUnavailableException("", "missing-site-api")), "Link never bypasses user-disabled code or a missing API");
+            !LinkIdentity.Eligible(new SiteUnavailableException("", "missing-site-api")), "A disabled local runtime and a missing API never enable local external code");
         check(LinkCatalog.PublicUrl("http://localhost/a.mp4") == "" && LinkCatalog.PublicUrl("http://10.0.0.8/a.mp4") == "" &&
             LinkCatalog.PublicUrl("file:///tmp/x.mp4") == "" && LinkCatalog.PublicUrl("http://u:p@example.org/video.mp4") == "" &&
             LinkCatalog.PublicUrl("http://[::1]/hls.m3u8") == "", "Device media excludes local resources and credentials");
@@ -811,8 +1448,14 @@ internal static class SiteLinkRegressions
             link.TestUsbTransport = string.Equals(serial, "usb", StringComparison.OrdinalIgnoreCase)
                 ? null
                 : ct => EmulatorAsync(serial!, ct);
-            link.Configure(true,null,usb:true);
-            await WaitAsync(()=>link.CableReady,token);
+            link.Configure(true,null,bluetooth:recovery,usb:true);
+            await WaitAsync(()=>link.CableReady && (!recovery || link.BluetoothReady),token);
+        }
+        if (physicalLan != null) link.Configure(true,physicalLan);
+        if (radioOnly)
+        {
+            link.Configure(true,null,bluetooth:true);
+            await WaitAsync(() => link.BluetoothOnly && link.BluetoothReady,token);
         }
         var invite = link.NewPairing();
         check(invite.Length > 0 && invite != old && link.PairingValid, "Single pending QR with fresh key (" + link.Status + ")");
@@ -831,16 +1474,72 @@ internal static class SiteLinkRegressions
                 try
                 {
                     await File.WriteAllTextAsync(handoff, invite.Replace("host=127.0.0.1", "host=10.0.2.2"), token);
-                    await WaitAsync(() => link.Connected, token);
-                    if (emulatedCable) check(link.CurrentSession?.Usb==true && link.Address=="" && !link.Bluetooth,
+                    await WaitAsync(() => link.Connected && (!physical || link.CurrentSession?.SupportsInteraction(Hash) == true) &&
+                        (!verifyProxy || link.CurrentSession?.SupportsRange(Hash) == true), token);
+                    if (physicalLan != null) check(link.CurrentSession is { Bluetooth:false, Usb:false } &&
+                        !link.CableReady && !link.Bluetooth && link.Address == physicalLan.Address.ToString() &&
+                        Field(invite,"host") == link.Address, "Physical Wi-Fi on one private LAN with no USB or Bluetooth listener");
+                    if (radioOnly) check(link.CurrentSession is { Bluetooth:true, Usb:false } && link.BluetoothOnly &&
+                        link.Address == "" && !link.CableReady && Field(invite,"host") == "" && !invite.Contains("cable="),
+                        "Physical RFCOMM with no network or USB listener");
+                    if (emulatedCable) check(link.CurrentSession?.Usb==true && link.Address=="" && link.Bluetooth == recovery,
                         "ADB USB-only channel carries the authenticated Android session");
                     check(router.CanSearch(Site), "Android and Windows agree on site identity");
                     var remoteHome = await router.GetHomeAsync(Site, token);
                     check(remoteHome.Categories.Single().Id == "cinema", "Android home reaches the desktop router");
+                    var verifyUsbEntry = physical && emulatedCable && !recovery;
+                    string? unusedUsbEntry = null;
+                    var menu = remoteHome.List.SingleOrDefault(entry => entry.LinkedAction &&
+                        (!verifyUsbEntry || entry.Name == "仓库设置"));
+                    if (physical)
+                    {
+                        check(menu?.LinkedCatalogSession != null, "Phone component menu reaches desktop after explicit consent");
+                        var view = (await link.InteractAsync(Site,menu!.Id,null,menu.LinkedCatalogSession!,token)).GetProperty("interaction");
+                        var field = view.GetProperty("fields")[0];
+                        check(field.String("id") == "f0" && field.GetProperty("choices")[1].String("value") == "v1" &&
+                            !view.GetRawText().Contains("double") && !view.GetRawText().Contains("commit"),
+                            "Real phone form keeps provider keys and values local");
+                        var action = view.String("submit");
+                        var values = new Dictionary<string,string> { ["f0"]="v1", ["_confirmed"]="1" };
+                        var response = await link.InteractAsync(Site,action,values,menu.LinkedCatalogSession!,token);
+                        check(response.GetProperty("interaction").String("message") == "已保存",
+                            "Authorized phone component returns a submission receipt");
+                        try
+                        {
+                            await link.InteractAsync(Site,action,values,menu.LinkedCatalogSession!,token);
+                            throw new InvalidDataException("Replayed component write");
+                        }
+                        catch (SiteUnavailableException ex) { check(ex.Message.Contains("过期"),"Already committed form cannot be repeated"); }
+                        if (verifyUsbEntry)
+                        {
+                            check(remoteHome.List.Count(entry => entry.LinkedAction) == 2,
+                                "The USB guest publishes its ordinary menu and one controlled handoff card");
+                            var native = remoteHome.List.Single(entry => entry.LinkedAction && entry.Name == "受控手机接力");
+                            unusedUsbEntry = await CheckUsbPhoneEntryAsync(link,native,path,check,token);
+                        }
+                    }
                     var category = await router.GetCategoryAsync(Site, "cinema", 2, new Dictionary<string,string> { ["year"] = "2026" }, token);
                     check(category.List.Single().Id == "cinema-2026-2", "Desktop pagination and filters reach Android");
                     var search = await router.SearchAsync(Site, "星光", 1, token);
                     check(search.List.Single().Name == "星光", "Chinese query and result survive TLS framing");
+                    if (!device)
+                    {
+                        foreach (var (keyword, hint) in new[] { ("验证流程", "站点解析深度联动"), ("本机验证", "打开原站点"),
+                            ("过期流程", "重新登录"), ("权限流程", "内容权限") })
+                        {
+                            try
+                            {
+                                await router.SearchAsync(Site, keyword, 1, token);
+                                check(false,"A typed phone challenge must not become an empty page");
+                            }
+                            catch (SiteUnavailableException ex)
+                            {
+                                check(ex.Cause.Contains(hint, StringComparison.Ordinal) &&
+                                    !ex.Message.Contains("fixture-private", StringComparison.Ordinal),
+                                    "Typed phone failure prompts a local action without echoing provider text: " + keyword);
+                            }
+                        }
+                    }
                     var movie = await router.GetDetailAsync(Site, search.List.Single().Id, token);
                     var playable = PlaybackParsing.ParseLines(movie);
                     check(playable.Count == 2 && playable.All(line => line.Episodes.Count == 2),
@@ -864,7 +1563,8 @@ internal static class SiteLinkRegressions
                         check(entry?.PositionMs == 41412 && entry.ReadRequest()?.LinkedSiteDigest == Hash, "Android progress entered the Windows library");
                         var resume = entry!.CreateResumeRequest()!;
                         await LinkSync.ResolveResumeAsync(services,resume,token);
-                        check(resume.StartPositionMs == 41412 && resume.Url == resolved.Url && resume.LineIndex == 1 &&
+                        var resumed = await router.ResolvePlayAsync(Site,resume.Lines[resume.LineIndex].Name,resume.Url,cancellationToken:token);
+                        check(resume.StartPositionMs == 41412 && resumed.Url == resolved.Url && resume.LineIndex == 1 &&
                             resume.EpisodeIndex == 1, "Windows resolves the synchronized episode again and preserves the exact position");
                         check(await services.Database.IsFavoriteAsync(entry.Id,token) &&
                             await services.Database.GetSettingAsync("playback.autoNext",token) == "false",
@@ -878,25 +1578,131 @@ internal static class SiteLinkRegressions
                                 { [new string('b',64)]=new string('c',64) }) && saved.ContainsKey(series),
                                 $"Android and Windows synchronize {LinkedChoices.Settings.Count} choices, a work-specific timing and an ordered line");
                         }
+                        async Task ConfirmProgressAsync(long position, long length)
+                        {
+                            check(link.ProgressEnabled, "Physical pair negotiated automatic history progress");
+                            var started = Environment.TickCount64;
+                            using var deadline = CancellationTokenSource.CreateLinkedTokenSource(token);
+                            deadline.CancelAfter(TimeSpan.FromSeconds(14));
+                            var writer = new PlaybackHistoryWriter(services.Database);
+                            writer.Queue(resume, position, length, 1);
+                            await writer.FlushAsync(deadline.Token);
+                            // Phone responds with a backward seek only after receipt. Neither
+                            // host requests a library sync or opens another connection here.
+                            while ((await services.Database.GetHistoryEntryAsync(entry.Id, deadline.Token))?.PositionMs != 13640)
+                                await Task.Delay(50, deadline.Token);
+                            link.RequestProgress(); // Opening history can refresh without editing playback.
+                            check((await services.Database.GetEpisodeProgressAsync(resume, token))?.PositionMs == 13640 &&
+                                resume.StartPositionMs == 41412,
+                                $"Physical live checkpoint and phone seek agree before the next sweep in {Environment.TickCount64 - started} ms");
+                        }
+                        if (verifyProxy)
+                        {
+                            var proxyRequest = resume.Copy();
+                            proxyRequest.LineIndex = proxyRequest.EpisodeIndex = 0;
+                            proxyRequest.Url = proxyRequest.Lines[0].Episodes[0].Url;
+                            check(proxyRequest.Url.StartsWith(LinkEpisode.PhoneMarker,StringComparison.Ordinal),
+                                "The component proxy episode is only a scoped handle");
+                            relayed = await VerifyLinkedPlaybackAsync(services,proxyRequest,check,token,expectProxy:true);
+                            relayedEpisode = proxyRequest;
+                        }
                         if (Environment.GetEnvironmentVariable("CINEMA_LINK_TEST_MEDIA") == "1")
-                            await VerifyLinkedPlaybackAsync(services, resume, check, token);
+                            await VerifyLinkedPlaybackAsync(services, resume, check, token, physical ? ConfirmProgressAsync : null);
+                        else if (physical) await ConfirmProgressAsync(45071, 100000);
+                    }
+                    else
+                    {
+                        await WaitForSweepAsync(link,token);
+                        var row = await services.Database.GetHistoryEntryAsync(DatabaseService.GetVodId(Site.Key,"42"),token);
+                        check(link.CurrentSession?.SyncGrant == new LinkSyncGrant(LinkScope.History,SyncDirection.PhoneToComputer,false,true) &&
+                            row?.PositionMs == 41412, "One-way Android history reaches the desktop over the authenticated JVM channel");
                     }
                     link.Configure(false,null);
-                    if (emulatedCable)
+                    if (verifyProxy)
                     {
-                        await link.CableStopped.WaitAsync(token);
-                        link.Configure(true,null,usb:true);
+                        check(relayed is { Active:false }, "Disconnect invalidates pending and future phone media reads");
+                        try { await relayed!.ReadAsync(0,token); throw new IOException("Stale phone media read accepted"); }
+                        catch (SiteUnavailableException) { check(true, "A revoked media input cannot fetch more bytes"); }
                     }
-                    else link.Configure(true,Loop);
+                    if (emulatedCable) await link.CableStopped.WaitAsync(token);
+                    if (physical)
+                    {
+                        var paused = await services.Database.GetHistoryEntryAsync(DatabaseService.GetVodId(Site.Key,"42"), token);
+                        check(!link.Connected && paused?.PositionMs == 13640, "Physical disconnect retained the phone seek");
+                        await services.Database.SaveHistoryAsync(paused!.ReadRequest()!,19980,100000,token);
+                    }
+                    if (recovery || radioOnly)
+                    {
+                        link.Configure(true,null,bluetooth:true);
+                        await WaitAsync(()=>link.CurrentSession?.Bluetooth == true,token);
+                        check(link.BluetoothOnly && !link.CableReady && (await router.GetHomeAsync(Site,token)).List.Count>0,
+                            "Physical Bluetooth reconnected and carried a fresh catalog request");
+                        if (recovery) link.Configure(false,null);
+                    }
+                    if (emulatedCable) link.Configure(true,null,usb:true);
+                    else if (!radioOnly) link.Configure(true,physicalLan ?? Loop);
                     await WaitAsync(()=>link.Connected,token);
                     if (emulatedCable) check(link.CurrentSession?.Usb==true,"USB reconnect retains the binding and route");
-                    check((await router.GetHomeAsync(Site, token)).List.Count > 0, "Android reconnects with the saved binding and reads again");
+                    var after = await router.GetHomeAsync(Site,token);
+                    check(after.List.Count > 0, "Android reconnects with the saved binding and reads again");
+                    if (verifyProxy)
+                    {
+                        var resumedProxy = relayedEpisode!.Copy();
+                        check(!relayed!.Active && relayed.CanReconnect(resumedProxy,link.CurrentSession),
+                            "Only the same authenticated phone may re-resolve the former relay selection");
+                        await LinkSync.ResolveResumeAsync(services,resumedProxy,token,reconnect:relayed);
+                        var reopened = await services.Playback.ResolveAsync(resumedProxy,new QualityOption("自动",0),token);
+                        check(reopened.PhoneMedia is { Active:true } && reopened.Url != relayedEpisode.Url &&
+                            reopened.StartPositionMs == 41412 && reopened.LineIndex == 0 && reopened.EpisodeIndex == 0 &&
+                            !relayed.Active && !relayed.CanReconnect(resumedProxy,link.CurrentSession),
+                            "Recovery uses fresh detail, episode and media handles at the saved position");
+                    }
+                    if (physical)
+                    {
+                        try
+                        {
+                            await link.InteractAsync(Site,menu!.Id,null,menu.LinkedCatalogSession!,token);
+                            throw new InvalidDataException("Stale menu survived a new physical connection");
+                        }
+                        catch (SiteUnavailableException) { }
+                        var freshMenu = after.List.Single(entry => entry.LinkedAction && (!verifyUsbEntry || entry.Name == "仓库设置"));
+                        if (unusedUsbEntry != null)
+                        {
+                            check(link.CurrentSession?.SupportsPhoneEntry(Hash) == true &&
+                                !ReferenceEquals(freshMenu.LinkedCatalogSession,menu!.LinkedCatalogSession),
+                                "Rejoined USB session negotiated a distinct handoff scope");
+                            using var replay = CancellationTokenSource.CreateLinkedTokenSource(token);
+                            replay.CancelAfter(TimeSpan.FromSeconds(10));
+                            try
+                            {
+                                await link.InteractAsync(Site,unusedUsbEntry,new Dictionary<string,string> { ["_confirmed"]="1" },
+                                    freshMenu.LinkedCatalogSession!,replay.Token,phoneEntry:true);
+                                throw new InvalidDataException("Old unclaimed USB handoff survived reconnect");
+                            }
+                            catch (SiteUnavailableException ex)
+                            {
+                                check(ex.Message.Contains("过期"),"Fresh USB session refuses an unclaimed old phone entry");
+                            }
+                        }
+                        var savedForm = await link.InteractAsync(Site,freshMenu.Id,null,freshMenu.LinkedCatalogSession!,token);
+                        check(savedForm.GetProperty("interaction").GetProperty("fields")[0].String("value") == "v1",
+                            "Reconnected phone preserves the component setting and refuses the stale menu");
+                    }
                     if (device)
                     {
                         // Reading the directory can finish before the new session has
                         // acknowledged its first sync. Do not revoke a channel mid-sweep.
                         await WaitForSweepAsync(link,token);
+                        using var verified = CancellationTokenSource.CreateLinkedTokenSource(token);
+                        verified.CancelAfter(TimeSpan.FromSeconds(25));
+                        await WaitAsync(() => File.Exists(Path.Combine(path, "phone-verified.tmp")),verified.Token);
                         check(link.Connected,"Android reconnect also finishes all pending synchronization pages before revocation");
+                    }
+                    else
+                    {
+                        await WaitForSweepAsync(link,token);
+                        check(link.CurrentSession?.SyncGrant == new LinkSyncGrant(LinkScope.History,SyncDirection.ComputerToPhone,false,true),
+                            "Reconnection negotiates the other direction without inheriting the first grant");
                     }
                 }
                 finally { File.Delete(handoff); }
@@ -905,7 +1711,7 @@ internal static class SiteLinkRegressions
             await ExpectRejectedAsync(pin, Field(old, "code"), token);
             await ExpectRejectedAsync(LinkWire.RandomKey(), code, token);
             check(!link.Paired && !link.Connected, "Stale QR and wrong certificate do not enroll a device");
-            using var tls = await OpenAsync(pin, code, key, token);
+            using var tls = await OpenAsync(pin, code, key, token, playback:true);
             await WaitAsync(() => link.Connected, token);
             check(link.Paired && !link.PairingValid && router.CanBrowse(Site) && router.CanSearch(Site) &&
                 router.DescribeCatalog(Site) == "AndroidLink", "Successful pairing changes only a matching restricted route");
@@ -927,6 +1733,64 @@ internal static class SiteLinkRegressions
             var page = await home;
             check(page.FromLinkedDevice && page.List.Single().Copy().FromLinkedDevice && page.List.Single().SiteKey == Site.Key && page.List.Single().Picture == "" &&
                 page.List.Single().PlayUrl == "" && page.Categories.Count == 1, "Remote cards cannot supply local art, site identity or implicit playback");
+            var sessionStamp = page.List.Single().LinkedCatalogSession;
+            check(sessionStamp != null && ReferenceEquals(sessionStamp,link.CurrentSession?.CatalogStamp),
+                "Every remote home item carries this session for menu and episode isolation");
+            await CheckBrowseCardsAsync(link,router,tls,check,token);
+            const string actionHandle = "lgc-action:ddccbbaa01234567ddccbbaa01234567";
+            var menuReply = link.ReadAsync(Site,"home","",1,null,token);
+            var menuFrame = await LinkWire.ReadAsync(tls,token);
+            await LinkWire.WriteAsync(tls,new { kind="result", id=menuFrame.GetProperty("id").GetInt64(), hash=Hash,
+                data=new { list=new[] { new { vod_id=actionHandle,vod_tag="action",vod_name="菜单" },
+                    new { vod_id="lgc-action:invalid",vod_tag="action",vod_name="无效" } } } },token);
+            var card = (await menuReply).List.Single();
+            check(card.LinkedAction && card.Id == actionHandle && card.LinkedSiteDigest == Hash &&
+                ReferenceEquals(card.LinkedCatalogSession,sessionStamp), "Authorized action cards require an opaque session handle");
+            {
+                static JsonElement Form(params object[] fields) => JsonSerializer.SerializeToElement(new { fields });
+                static object Select(string second) => new { id = "f0",name = "設定",value = "v1",
+                    choices = new[] { new { name = "通常",value = "v0" },new { name = "倍速",value = second } } };
+                var plain = "https://example.invalid/代理?模式=標準&字幕=中文%2B日本語#位置 50% !?" + new string('ش',1900);
+                check(LinkForm.TryRead(Form(Select("v1"),new { id = "f1", name = "Διαδρομή", value = plain }),
+                    out var parsedForm,out _) && parsedForm[0].Selected == 1 && parsedForm[1].Value == plain &&
+                    LinkForm.CanSend(new Dictionary<string,string> { ["f0"]="v1",["f1"]=plain,["_confirmed"]="1" }),
+                    "Legacy fields preserve complete URLs, punctuation and international labels");
+                check(!LinkForm.TryRead(Form(Select("provider-value")),out _,out _) &&
+                    !LinkForm.TryRead(Form(Select("v0")),out _,out _) &&
+                    !LinkForm.TryRead(Form(new { id = "f0",name = "选项",choices = new object[] { null! } }),out _,out _) &&
+                    !LinkForm.TryRead(Form(new { id = "f0",name = "选项",choices = Enumerable.Range(0,65)
+                        .Select(n => new { name = "选项"+n,value = "v"+n }) }),out _,out _),
+                    "An invalid choice map never becomes literal input, a shorter list or a different option");
+                check(!LinkForm.TryRead(Form(Enumerable.Range(0,17).Select(n => (object)new { id = "f"+n,name = "字段"+n }).ToArray()),out _,out _) &&
+                    !LinkForm.TryRead(Form(new { id = "f0",name = "备注",value = new string('x',2049) }),out _,out _) &&
+                    !LinkForm.TryRead(Form(new { id = "f0",name = "密码" }),out _,out _) &&
+                    !LinkForm.CanSend(new Dictionary<string,string> { ["f1"]="ok",["_confirmed"]="1" }),
+                    "Incomplete, oversized or private forms require phone entry");
+                foreach (var unsafeInput in new[] { "Cookie: test=fixture", "Authorization: Bearer fixture", "SESSDATA%253Dfixture",
+                    "https://example.invalid/?access_token=fixture", "{\"password\":\"fixture\"}",
+                    "50% 进度 %2542%2544%2555%2553%2553%253Dfixture", "9%%5F%5Fkps=fixture", "验证码：fixture" })
+                {
+                    try
+                    {
+                        await link.InteractAsync(Site,card.Id,new Dictionary<string,string> { ["f0"]=unsafeInput,["_confirmed"]="1" },
+                            sessionStamp!,token);
+                        throw new InvalidOperationException("Private input sent to peer");
+                    }
+                    catch (SiteUnavailableException ex) when (ex.Message.Contains("内容未发送",StringComparison.Ordinal)) { }
+                }
+            }
+            var submit = link.InteractAsync(Site,card.Id,new Dictionary<string,string> { ["f0"]="v1",["_confirmed"]="1" },
+                sessionStamp!,token);
+            var command = await LinkWire.ReadAsync(tls,token);
+            check(command.String("op") == "action" && command.String("value") == actionHandle[11..] &&
+                command.GetProperty("filters").String("f0") == "v1" && !command.GetRawText().Contains(Site.RepositoryUrl),
+                "Form submission keeps provider keys and commands on the phone");
+            await LinkWire.WriteAsync(tls,new { kind="result", id=command.GetProperty("id").GetInt64(), hash=Hash,
+                data=new { interaction=new { title="状态",message="已更新",terminal=true } } },token);
+            check((await submit).GetProperty("interaction").GetProperty("terminal").GetBoolean(),
+                "A terminal receipt returns to the initiating dialog only");
+            try { await link.InteractAsync(Site,card.Id,null,new object(),token); throw new InvalidOperationException("Old action accepted"); }
+            catch (SiteUnavailableException) { }
             var first = router.SearchAsync(Site, "甲", 1, token);
             var second = router.GetCategoryAsync(Site, "1", 2, new Dictionary<string,string> { ["year"] = "2026" }, token);
             var a = await LinkWire.ReadAsync(tls, token);
@@ -956,6 +1820,48 @@ internal static class SiteLinkRegressions
             check(lines.Count == 2 && lines.All(line => line.Episodes.Count == 1) &&
                 (await router.ResolvePlayAsync(Site, lines[0].Name, lines[0].Episodes[0].Url, cancellationToken: token)).Url ==
                 "https://media.example.org/one.mp4", "Two direct lines enter desktop C# playback without device proxy or file addresses");
+            var handle = new string('b',32);
+            var phonePlay = router.ResolvePlayAsync(Site,"主线",LinkEpisode.PhoneMarker + Hash + ":" + handle,cancellationToken:token);
+            var phoneFrame = await LinkWire.ReadAsync(tls,token);
+            check(phoneFrame.String("op") == "play" && phoneFrame.String("value") == handle &&
+                !phoneFrame.GetRawText().Contains(Site.RepositoryUrl),"Phone-first playback sends only the session episode handle");
+            await LinkWire.WriteAsync(tls,new { kind="result", id=phoneFrame.GetProperty("id").GetInt64(), hash=Hash,
+                data=new { url="https://media.example.org/phone.mp4",headers=new Dictionary<string,string>
+                    { ["Cookie"]="never",["Authorization"]="never",["User-Agent"]="Phone",["Referer"]="https://example.org/private?token=never" } } },token);
+            var resolvedPhone = await phonePlay;
+            check(resolvedPhone.Url == "https://media.example.org/phone.mp4" && resolvedPhone.Headers.Count == 2 &&
+                resolvedPhone.Headers["Referer"] == "https://example.org/","Phone resolution preserves direct media and strips credential headers");
+            foreach (var playbackError in new[] { "episode-expired","expired","timeout","permission","bili-verification","bili-local","bili-expired","bili-denied" })
+            {
+                var attempt = router.ResolvePlayAsync(Site,"主线",LinkEpisode.PhoneMarker + Hash + ":" + handle,cancellationToken:token);
+                var question = await LinkWire.ReadAsync(tls,token);
+                await LinkWire.WriteAsync(tls,new { kind="result", id=question.GetProperty("id").GetInt64(), hash=Hash, error=playbackError },token);
+                try
+                {
+                    await attempt;
+                    check(false,"A phone error cannot yield a playback address");
+                }
+                catch (SiteUnavailableException failure)
+                {
+                    check((failure.Reason == "link-episode-expired") == (playbackError == "episode-expired"),
+                        "Only pre-resolution eviction can renew the phone episode: " + playbackError);
+                }
+            }
+            var split = LinkEpisode.ReadPhoneMedia(JsonSerializer.SerializeToElement(new {
+                url="https://example.org/video.m4s",audio="https://example.org/sound.m4s" }),Site);
+            check(split.AudioTracks?.Single().AbsoluteUri == "https://example.org/sound.m4s",
+                "Validated split audio is delivered to the C# media path");
+            foreach (var bad in new[] { "https://example.org/a.m4s?BDUSS=private",
+                "https://example.org/a.m4s?lg_site%253Dprivate", "https://user@example.org/a.m4s",
+                "http://127.0.0.1/a.m4s", "file:///a.mp4", "https://example.org/hidden.html" })
+            {
+                try
+                {
+                    LinkEpisode.ReadPhoneMedia(JsonSerializer.SerializeToElement(new { url="https://example.org/v.m4s",audio=bad }),Site);
+                    throw new InvalidOperationException("Invalid accompanying audio reached playback");
+                }
+                catch (SiteUnavailableException) { }
+            }
             var unfinished = router.GetHomeAsync(Site, token);
             _ = await LinkWire.ReadAsync(tls, token);
             link.Configure(false, null);
@@ -968,6 +1874,8 @@ internal static class SiteLinkRegressions
             await WaitAsync(() => link.Connected, token);
             check(link.Supports(Site), "Challenge authentication reconnects without scanning again");
             check(!router.HasSearchPlayback(Site,reusable,router.CatalogRevision(Site)), "Reconnection invalidates old search media");
+            try { await link.InteractAsync(Site,card.Id,null,sessionStamp!,token); throw new InvalidOperationException("Menu survived re-pair"); }
+            catch (SiteUnavailableException) { }
             link.Forget();
             await ExpectRejectedAsync(pin, key, token);
             check(!link.Paired && !link.Connected, "Forgetting rotates identity and rejects the former device");

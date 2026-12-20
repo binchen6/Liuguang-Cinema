@@ -14,11 +14,12 @@ $version = $releaseVersion.Split('-', 2)[0]
 if ($releaseVersion -ne $version -and !$PSBoundParameters.ContainsKey('Destination')) {
     $Destination = Join-Path $Destination $Tag
 }
-$releaseJson = gh release view $Tag --repo $Repository --json assets,body
+$releaseJson = gh release view $Tag --repo $Repository --json assets,body,isDraft
 if ($LASTEXITCODE -ne 0) { throw "Could not read the assets for $Tag." }
 $release = $releaseJson | ConvertFrom-Json
 $assets = @($release.assets)
-$packages = @(foreach ($name in "TV-$version-win-x64-portable.zip", "TV-Setup-$version-x64.exe") {
+$fullNames = @("TV-$version-win-x64-portable.zip", "TV-Setup-$version-x64.exe")
+$packages = @(foreach ($name in $fullNames) {
     $package = $assets | Where-Object Name -eq $name
     if (!$package) { throw "$Tag does not publish $name." }
     $package
@@ -27,10 +28,27 @@ if (!$BaselineOnly) {
     $pattern = '^TV-Update-{0}-from-\d+\.\d+\.\d+-x64\.exe$' -f [regex]::Escape($version)
     $incrementals = @($assets | Where-Object { $_.name -match $pattern })
     $notesPath = Join-Path $PSScriptRoot "../docs/releases/release-$releaseVersion.md"
-    $fullOnly = ($release.body -match '\[FORCE-FULL-UPDATE\]') -or
+    $remoteFull = $release.body -match '\[FORCE-FULL-UPDATE\]'
+    $fullOnly = $remoteFull -or
         ((Test-Path -LiteralPath $notesPath) -and ((Get-Content -LiteralPath $notesPath -Raw) -match '\[FORCE-FULL-UPDATE\]'))
     if ($fullOnly) {
         if ($incrementals.Count) { throw "$Tag is full-only but has incremental packages." }
+        # A local copy of the notes cannot tell an installed updater about the policy.
+        # Apply the exact asset contract to drafts and to the release being built.
+        # Older published archives and CI's baseline-only fetch retain their original contract.
+        $properties = ([xml](Get-Content -LiteralPath "$PSScriptRoot/../Directory.Build.props" -Raw)).Project.PropertyGroup
+        $current = [string]$properties.Version
+        $suffix = $properties.SelectSingleNode('VersionSuffix')
+        if ($suffix -and $suffix.InnerText) { $current += '-' + $suffix.InnerText }
+        if ($release.isDraft -or $releaseVersion -eq $current) {
+            if (!$remoteFull) { throw "$Tag is missing the remote full-update marker." }
+            $expected = @($fullNames | ForEach-Object { $_; "$_.sha256" })
+            if ($assets.Count -ne $expected.Count -or
+                @($expected | Where-Object { $assets.name -cnotcontains $_ }).Count -or
+                @($assets | Where-Object { $_.state -cne 'uploaded' -or $_.size -lt 1 }).Count) {
+                throw "$Tag must contain exactly the four completed full-update assets."
+            }
+        }
     } else {
         if (!$incrementals.Count) { throw "$Tag does not publish any incremental package." }
         $packages += $incrementals
@@ -44,6 +62,7 @@ foreach ($package in $packages) {
     $checksumAsset = $assets | Where-Object Name -eq $checksumName
     if (-not $checksumAsset) { throw "$Tag does not publish $checksumName." }
     $staging = (New-Item -ItemType Directory -Path (Join-Path $archive ([guid]::NewGuid()))).FullName
+    $archiveError = $null
     try {
         $checksum = Join-Path $archive $checksumName
         if (!(Test-Path -LiteralPath $checksum -PathType Leaf) -or !$checksumAsset.digest -or
@@ -72,9 +91,27 @@ foreach ($package in $packages) {
             Move-Item -LiteralPath $checksum -Destination (Join-Path $archive $checksumName) -Force
         }
         Write-Host "Archived and verified $file"
+    } catch {
+        $archiveError = $_.Exception.Message
+        throw
     } finally {
-        if ($staging.StartsWith($archive.TrimEnd('\') + '\', [StringComparison]::OrdinalIgnoreCase)) {
-            Remove-Item -LiteralPath $staging -Recurse -Force
+        # A transient file handle can outlive the checksum check. Keep the original
+        # failure visible if even the bounded cleanup retries cannot remove this run.
+        for ($attempt=0; [IO.Directory]::Exists($staging); $attempt++) {
+            try {
+                if ([IO.Path]::GetDirectoryName($staging) -ne [IO.Path]::TrimEndingDirectorySeparator($archive) -or
+                    (Get-Item -LiteralPath $staging -Force).Attributes -band [IO.FileAttributes]::ReparsePoint) {
+                    throw 'Unexpected archive staging directory.'
+                }
+                Remove-Item -LiteralPath $staging -Recurse -Force -ErrorAction Stop
+                break
+            } catch [IO.IOException] {
+                if ($attempt -ge 2) {
+                    if ($archiveError) { throw "$archiveError Cleanup failed: $($_.Exception.Message)" }
+                    throw
+                }
+                Start-Sleep -Milliseconds 200
+            }
         }
     }
 }

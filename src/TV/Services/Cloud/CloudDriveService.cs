@@ -1,4 +1,5 @@
 using System.Collections.Concurrent;
+using System.Runtime.CompilerServices;
 using TV.Models;
 using TV.Services.Persistence;
 using TV.Services.Http;
@@ -11,10 +12,12 @@ public sealed class CloudDriveService : IDisposable
     private readonly Lazy<CloudMediaProxy> _mediaProxy;
     private sealed record CachedShare(Lazy<Task<CloudShare>> Request, DateTimeOffset ExpiresAt);
     private sealed record CachedFile(CloudFile File, IReadOnlyList<CloudSubtitleTrack> Subtitles, DateTimeOffset ExpiresAt);
+    private sealed record Choice(string Address, string Id, long Size);
     private sealed class ShareCache
     {
         public readonly ConcurrentDictionary<string, CachedShare> Shares = new(StringComparer.Ordinal);
         public readonly ConcurrentDictionary<(CloudProviderKind Provider, string ShareId, string FileId, string Passcode, string Folder), CachedFile> Files = new();
+        public readonly ConditionalWeakTable<Episode, Choice> Choices = new();
     }
 
     private static readonly TimeSpan ShareLifetime = TimeSpan.FromMinutes(8);
@@ -23,11 +26,16 @@ public sealed class CloudDriveService : IDisposable
     private readonly CloudHttpClient _loginHttp;
     private readonly CancellationTokenSource _lifetime = new();
     private readonly IReadOnlyDictionary<CloudProviderKind, ICloudProvider> _providers;
-    private ShareCache _cache = new();
+    private readonly ConcurrentDictionary<CloudProviderKind, ShareCache> _caches = new();
+    private readonly IReadOnlyDictionary<CloudProviderKind, CloudAccountScope> _accounts =
+        Enum.GetValues<CloudProviderKind>().ToDictionary(kind => kind, _ => new CloudAccountScope());
+    internal CloudShareActions ShareActions { get; } = new();
+    internal CloudPersonalFiles PersonalFiles { get; }
 
     public CloudDriveService(DatabaseService database, DnsResolverService? dns = null)
     {
         _database = database;
+        PersonalFiles = new CloudPersonalFiles(database);
         _mediaProxy = new Lazy<CloudMediaProxy>(() =>
         {
             var proxy = new CloudMediaProxy(dns, () => !string.Equals(database.TryGetCachedSetting(HlsPlaylistCleaner.SettingKey),
@@ -42,33 +50,45 @@ public sealed class CloudDriveService : IDisposable
         var quark = new QuarkCloudProvider(_apiHttp, CloudProviderKind.Quark, token => GetCredentialAsync(CloudProviderKind.Quark, token), database);
         var uc = new QuarkCloudProvider(_apiHttp, CloudProviderKind.UC, token => GetCredentialAsync(CloudProviderKind.UC, token), database);
         var baidu = new BaiduCloudProvider(_apiHttp, token => GetCredentialAsync(CloudProviderKind.Baidu, token), database);
+        ali.ShareActions = quark.ShareActions = uc.ShareActions = baidu.ShareActions = ShareActions;
         _providers = new ICloudProvider[] { ali, quark, uc, baidu }.ToDictionary(provider => provider.Kind);
         Login = new CloudLoginService(_apiHttp, this, _loginHttp);
     }
 
     public CloudLoginService Login { get; }
     public event EventHandler<CloudProviderKind>? AccountChanged;
-    private readonly ConcurrentDictionary<CloudProviderKind, int> _credentialRevisions = new();
-    internal int CredentialRevision(CloudProviderKind provider) => _credentialRevisions.GetValueOrDefault(provider);
+    internal int CredentialRevision(CloudProviderKind provider) => _accounts[provider].Revision;
+    internal CancellationToken AccountSession(CloudProviderKind provider) => _accounts[provider].Capture();
     public event EventHandler<CloudProviderKind>? AuthenticationRequired;
 
     public async Task<CloudShare> GetShareAsync(string url, CancellationToken cancellationToken = default)
     {
         cancellationToken.ThrowIfCancellationRequested();
-        var provider = _providers.Values.FirstOrDefault(provider => provider.CanHandle(url)) ?? throw new NotSupportedException("暂不支持该网盘链接。");
-        var key = $"{provider.Kind}:{url.Trim()}";
+        if (!CloudShareLink.TryParse(url, out var link) || link.ShareId == "drive")
+            throw new NotSupportedException("暂不支持该网盘链接。");
+        var provider = _providers[link.Provider];
+        url = link.ToShareUrl();
+        var account = _accounts[provider.Kind].Capture();
+        using var current = CancellationTokenSource.CreateLinkedTokenSource(account, cancellationToken);
+        var key = $"{provider.Kind}:{url}";
         var now = DateTimeOffset.UtcNow;
-        var cache = Volatile.Read(ref _cache);
+        var cache = _caches.GetOrAdd(provider.Kind, static _ => new());
+        current.Token.ThrowIfCancellationRequested();
         if (cache.Shares.Count >= 256)
             foreach (var pair in cache.Shares)
                 if (pair.Value.ExpiresAt <= now) cache.Shares.TryRemove(pair);
         var expiresAt = now.Add(ShareLifetime);
-        var replacement = new CachedShare(new Lazy<Task<CloudShare>>(() => ReadShareAsync(provider, url, expiresAt, cache)), expiresAt);
+        var replacement = new CachedShare(new Lazy<Task<CloudShare>>(() => ReadShareAsync(provider, url, expiresAt, cache, account)), expiresAt);
         var entry = cache.Shares.AddOrUpdate(key, replacement, (_, current) =>
             current.ExpiresAt > now && (!current.Request.IsValueCreated || !current.Request.Value.IsCompleted || current.Request.Value.IsCompletedSuccessfully)
                 ? current : replacement);
         var task = entry.Request.Value;
-        try { return await task.WaitAsync(cancellationToken).ConfigureAwait(false); }
+        try
+        {
+            var result = await task.WaitAsync(current.Token).ConfigureAwait(false);
+            current.Token.ThrowIfCancellationRequested();
+            return result;
+        }
         catch
         {
             if (task.IsFaulted || task.IsCanceled) cache.Shares.TryRemove(new(key, entry));
@@ -76,18 +96,49 @@ public sealed class CloudDriveService : IDisposable
         }
     }
 
-    private async Task<CloudShare> ReadShareAsync(ICloudProvider provider, string url, DateTimeOffset expiresAt, ShareCache cache)
+    private async Task<CloudShare> ReadShareAsync(ICloudProvider provider, string url, DateTimeOffset expiresAt, ShareCache cache, CancellationToken account)
     {
-        using var deadline = CancellationTokenSource.CreateLinkedTokenSource(_lifetime.Token);
+        using var deadline = CancellationTokenSource.CreateLinkedTokenSource(_lifetime.Token, account);
         deadline.CancelAfter(TimeSpan.FromSeconds(55));
         CloudShare share;
         try { share = await provider.GetShareAsync(url, deadline.Token).ConfigureAwait(false); }
-        catch (OperationCanceledException) when (deadline.IsCancellationRequested && !_lifetime.IsCancellationRequested)
+        catch (OperationCanceledException) when (deadline.IsCancellationRequested && !_lifetime.IsCancellationRequested && !account.IsCancellationRequested)
         {
             throw new TimeoutException("网盘分享读取超时。");
         }
+        deadline.Token.ThrowIfCancellationRequested();
+        if (!CloudShareLink.TryParse(url, out var link)) throw new InvalidDataException("分享链接无效。");
+        CloudShareActions.Validate(share, link);
         CacheFiles(cache, share, expiresAt);
         return share;
+    }
+
+    internal async Task<CloudFile> SelectShareFileAsync(string url, CancellationToken token, string? emptyMessage = null,
+        Episode? episode = null)
+    {
+        if (!CloudShareLink.TryParse(url, out var link)) throw new InvalidDataException("分享链接无效。");
+        var account = AccountSession(link.Provider);
+        using var current = CancellationTokenSource.CreateLinkedTokenSource(account, token);
+        try
+        {
+            var cache = _caches.GetOrAdd(link.Provider, static _ => new());
+            var share = await GetShareAsync(link.ToShareUrl(), current.Token).ConfigureAwait(false);
+            current.Token.ThrowIfCancellationRequested();
+            // Keep the user's choice for a quality change on this exact episode. An adjacent
+            // episode may point to the same share and must still get its own choice.
+            if (episode != null && cache.Choices.TryGetValue(episode, out var choice) && choice.Address == url &&
+                share.Files.SingleOrDefault(file => file.FileId == choice.Id && file.Size == choice.Size) is { } previous)
+                return previous;
+            var selected = await ShareActions.SelectAsync(share, url, current.Token, emptyMessage).ConfigureAwait(false);
+            current.Token.ThrowIfCancellationRequested();
+            if (episode != null && share.Files.Count > 1)
+                cache.Choices.AddOrUpdate(episode, new(url, selected.FileId, selected.Size));
+            return selected;
+        }
+        catch (OperationCanceledException) when (account.IsCancellationRequested && !token.IsCancellationRequested)
+        {
+            throw AccountChangedWhilePlaying();
+        }
     }
 
     public Task<CloudPlayResult> ResolveAsync(string id, string quality, CancellationToken cancellationToken = default) =>
@@ -96,22 +147,59 @@ public sealed class CloudDriveService : IDisposable
     internal Task<CloudPlayResult> ResolveAsync(string id, QualityOption quality, CancellationToken cancellationToken = default) =>
         ResolveAsync(id, (provider, file, token) => provider.PlayAsync(file, quality, token), cancellationToken);
 
+    internal Task<CloudPlayResult> ResolveForPlaybackAsync(PlaybackRequest request, SourceSite? site, QualityOption quality,
+        bool forDownload, CancellationToken cancellationToken) =>
+        ResolveAsync(request.Url, (provider, file, token) => forDownload
+            ? provider.PlayAsync(file, "原画", token) : provider.PlayAsync(file, quality, token), cancellationToken, request, site);
+
     private async Task<CloudPlayResult> ResolveAsync(string id, Func<ICloudProvider, CloudFile, CancellationToken, Task<CloudPlayResult>> play,
-        CancellationToken cancellationToken)
+        CancellationToken cancellationToken, PlaybackRequest? request = null, SourceSite? site = null)
     {
-        var entry = await FindFileAsync(id, cancellationToken).ConfigureAwait(false);
+        var account = AccountForAddress(id);
+        using var current = CancellationTokenSource.CreateLinkedTokenSource(account, cancellationToken);
+        try
+        {
+            return await ResolveCurrentAsync(id, play, request, site, account, current.Token).ConfigureAwait(false);
+        }
+        catch (OperationCanceledException) when (account.IsCancellationRequested && !cancellationToken.IsCancellationRequested)
+        {
+            throw AccountChangedWhilePlaying();
+        }
+    }
+
+    private static CloudShareDecisionException AccountChangedWhilePlaying() =>
+        new("网盘账号已变更，请重新打开文件。");
+
+    private async Task<CloudPlayResult> ResolveCurrentAsync(string id,
+        Func<ICloudProvider, CloudFile, CancellationToken, Task<CloudPlayResult>> play,
+        PlaybackRequest? request, SourceSite? site, CancellationToken account, CancellationToken cancellationToken)
+    {
+        cancellationToken.ThrowIfCancellationRequested();
+        var entry = await FindFileAsync(id, request, site, account, cancellationToken).ConfigureAwait(false);
         if (CloudSubtitleFiles.IsSubtitle(entry.File.Name)) throw new InvalidDataException("该文件是字幕。");
         var provider = entry.File.Provider;
-        var result = await play(_providers[provider], entry.File, cancellationToken).ConfigureAwait(false);
+        var result = CloudMediaCredentials.Bind(await play(_providers[provider], entry.File, cancellationToken).ConfigureAwait(false), provider, account);
         var accelerate = !string.Equals(await _database.GetSettingAsync("playback.cloudAcceleration", cancellationToken).ConfigureAwait(false), "false", StringComparison.OrdinalIgnoreCase);
-        var threads = accelerate ? await ReadIntAsync("playback.cloudThreads", 3, 1, 6, cancellationToken).ConfigureAwait(false) : 1;
-        var chunk = await ReadIntAsync("playback.cloudChunkMb", 2, 1, 8, cancellationToken).ConfigureAwait(false);
-        Task<CloudPlayResult> RefreshAsync(CancellationToken token) => provider switch
+        var threads = accelerate ? await ReadIntAsync("playback.cloudThreads", CloudReadAhead.DefaultConnections, 1, CloudReadAhead.MaxConnections, cancellationToken).ConfigureAwait(false) : 1;
+        var chunk = await ReadIntAsync("playback.cloudChunkMb", CloudReadAhead.DefaultChunkMiB, 1, CloudReadAhead.MaxChunkMiB, cancellationToken).ConfigureAwait(false);
+        async Task<CloudPlayResult> RefreshAsync(CancellationToken token)
         {
-            CloudProviderKind.UC when result.AvailableVideoHeights is null => _providers[provider].PlayAsync(entry.File, "原画", token),
-            CloudProviderKind.UC when result.ResolvedQuality is { } actual => _providers[provider].PlayAsync(entry.File, actual, token),
-            _ => play(_providers[provider], entry.File, token)
-        };
+            using var refresh = CancellationTokenSource.CreateLinkedTokenSource(account, token);
+            refresh.Token.ThrowIfCancellationRequested();
+            var next = await ShareActions.WithoutPromptAsync(() => provider switch
+            {
+                CloudProviderKind.Ali when result.ResolvedQuality is { IsOriginal: true } =>
+                    _providers[provider].PlayAsync(entry.File, "原画", refresh.Token),
+                CloudProviderKind.UC when result.AvailableVideoHeights is null => _providers[provider].PlayAsync(entry.File, "原画", refresh.Token),
+                CloudProviderKind.UC when result.ResolvedQuality is { } actual => _providers[provider].PlayAsync(entry.File, actual, refresh.Token),
+                _ => play(_providers[provider], entry.File, refresh.Token)
+            }).ConfigureAwait(false);
+            refresh.Token.ThrowIfCancellationRequested();
+            if (provider == CloudProviderKind.Ali && next.ResolvedQuality != result.ResolvedQuality)
+                throw new InvalidDataException("阿里云盘提供的播放版本已变更，请重新打开文件。");
+            return CloudMediaCredentials.Bind(next, provider, account);
+        }
+        cancellationToken.ThrowIfCancellationRequested();
         return new CloudPlayResult(_mediaProxy.Value.Register(result, provider, threads, chunk,
             refresh: RefreshAsync, preserveTimeline: entry.Subtitles.Count > 0), new Dictionary<string, string>(),
             result.ContentType, SubtitleTracks: entry.Subtitles)
@@ -126,14 +214,29 @@ public sealed class CloudDriveService : IDisposable
 
     public async Task<Uri> ResolveSubtitleAsync(CloudSubtitleTrack track, CancellationToken cancellationToken = default)
     {
-        var entry = await FindFileAsync(track.Source.AbsoluteUri, cancellationToken).ConfigureAwait(false);
+        var account = AccountForAddress(track.Source.AbsoluteUri);
+        using var current = CancellationTokenSource.CreateLinkedTokenSource(account, cancellationToken);
+        var entry = await FindFileAsync(track.Source.AbsoluteUri, null, null, account, current.Token).ConfigureAwait(false);
         var file = entry.File;
         var extension = CloudSubtitleFiles.Extension(file.Name) ?? throw new InvalidDataException("该文件不是受支持的字幕。");
-        var result = await _providers[file.Provider].PlayAsync(file, "原画", cancellationToken).ConfigureAwait(false);
-        return new Uri(ProxyMedia(result with { FileExtension = extension }));
+        var result = await _providers[file.Provider].PlayAsync(file, "原画", current.Token).ConfigureAwait(false);
+        current.Token.ThrowIfCancellationRequested();
+        return new Uri(_mediaProxy.Value.Register(CloudMediaCredentials.Bind(result with { FileExtension = extension }, file.Provider, account),
+            file.Provider, 1, 2));
     }
 
-    private async Task<CachedFile> FindFileAsync(string id, CancellationToken cancellationToken)
+    private CancellationToken AccountForAddress(string id)
+    {
+        if (!Uri.TryCreate(id, UriKind.Absolute, out var uri) || uri.Scheme != "cloud" ||
+            uri.UserInfo.Length != 0 || !uri.IsDefaultPort || uri.Fragment.Length != 0 ||
+            !Enum.TryParse<CloudProviderKind>(uri.Host, true, out var provider) ||
+            !Enum.IsDefined(provider) || !uri.Host.Equals(provider.ToString(), StringComparison.OrdinalIgnoreCase))
+            throw new ArgumentException("云播放地址无效。", nameof(id));
+        return _accounts[provider].Capture();
+    }
+
+    private async Task<CachedFile> FindFileAsync(string id, PlaybackRequest? request, SourceSite? site,
+        CancellationToken account, CancellationToken cancellationToken)
     {
         if (!Uri.TryCreate(id, UriKind.Absolute, out var uri) || uri.Scheme != "cloud") throw new ArgumentException("云播放地址无效。", nameof(id));
         if (!Enum.TryParse<CloudProviderKind>(uri.Host, true, out var provider) || !Enum.IsDefined(provider))
@@ -144,27 +247,36 @@ public sealed class CloudDriveService : IDisposable
         var folder = CloudShareLink.ReadQuery(uri, "folder");
         if (!CloudShareLink.IsIdentifier(folder)) folder = string.Empty;
         var key = (provider, segments[0], segments[1], passcode, folder);
-        if (Volatile.Read(ref _cache).Files.TryGetValue(key, out var entry) && entry.ExpiresAt > DateTimeOffset.UtcNow) return entry;
+        cancellationToken.ThrowIfCancellationRequested();
+        if (_caches.TryGetValue(provider, out var cache) && cache.Files.TryGetValue(key, out var entry) &&
+            entry.ExpiresAt > DateTimeOffset.UtcNow) return entry;
         if (segments[0] == "drive")
         {
-            var path = CloudShareLink.ReadQuery(uri, "path");
-            var name = CloudShareLink.ReadQuery(uri, "name");
-            var parent = CloudShareLink.ReadQuery(uri, "parent");
-            if (path.Length is 0 or > 2048 || name.Length is 0 or > 512) throw new ArgumentException("个人云盘文件信息不完整。", nameof(id));
-            _ = long.TryParse(CloudShareLink.ReadQuery(uri, "size"), out var size);
-            var driveFile = new CloudFile(provider, "drive", segments[1], CloudShareLink.ReadQuery(uri, "token"), name, size,
-                ParentDirectoryId: parent, DrivePath: path);
+            var driveFile = await PersonalFiles.ResolveAsync(request, site, id, provider, segments[1],
+                (name, page, token) => SearchFolderAsync(provider, name, page, token), account, cancellationToken).ConfigureAwait(false);
             return new CachedFile(driveFile, [], DateTimeOffset.UtcNow.Add(ShareLifetime));
         }
         var shareUrl = new CloudShareLink(provider, segments[0], folder, passcode).ToShareUrl();
         var share = await GetShareAsync(shareUrl, cancellationToken).ConfigureAwait(false);
-        var file = share.Files.Concat(share.SubtitleFiles).FirstOrDefault(item => item.FileId == segments[1])
+        var file = share.Files.Concat(share.SubtitleFiles).SingleOrDefault(item => item.FileId == segments[1])
             ?? throw new FileNotFoundException("分享中找不到该文件。");
         return new CachedFile(file, CloudSubtitleFiles.Match(file, share.SubtitleFiles), DateTimeOffset.UtcNow.Add(ShareLifetime));
     }
 
     public string ProxyMedia(CloudPlayResult media, string? manifest = null, bool isLive = false, bool preserveTimeline = false) =>
         ProxyMedia(media, manifest, null, isLive, preserveTimeline);
+
+    internal async Task<string> ProxyWebDavAsync(CloudPlayResult media, CancellationToken token)
+    {
+        var accelerate = media.Headers.ContainsKey("Authorization") &&
+            await PlaybackFeatures.IsEnabledAsync(_database, PlaybackFeatures.SmartPrefetchKey, token).ConfigureAwait(false) &&
+            !string.Equals(await _database.GetSettingAsync("playback.cloudAcceleration", token).ConfigureAwait(false),
+                "false", StringComparison.OrdinalIgnoreCase);
+        var threads = accelerate ? await ReadIntAsync("playback.cloudThreads", CloudReadAhead.DefaultConnections, 1, CloudReadAhead.MaxConnections, token).ConfigureAwait(false) : 1;
+        var chunk = threads > 1 ? await ReadIntAsync("playback.cloudChunkMb", CloudReadAhead.DefaultChunkMiB, 1, CloudReadAhead.MaxChunkMiB, token).ConfigureAwait(false) : 2;
+        token.ThrowIfCancellationRequested();
+        return _mediaProxy.Value.RegisterWebDav(media, threads, chunk);
+    }
 
     internal string ProxyMedia(CloudPlayResult media, string? manifest, Func<CancellationToken, Task<CloudPlayResult>>? refresh,
         bool isLive = false, bool preserveTimeline = false) =>
@@ -271,13 +383,18 @@ public sealed class CloudDriveService : IDisposable
                 try
                 {
                     var share = await GetShareAsync(episode.Url, cancellationToken).ConfigureAwait(false);
-                    var files = SelectFiles(share.Files, episode.Name);
-                    foreach (var file in files)
-                        episodes.Add(new Episode { Name = SafeEpisodeName(file.Name), Url = GetPlaybackId(file) });
+                    var hint = CloudShareActions.HintedFile(share, episode.Url);
+                    if (hint is not null)
+                        episodes.Add(new Episode { Name = episode.Name, Url = GetPlaybackId(hint) });
+                    else if (share.Files.Count == 0 || share.Files.Count > 1 && line.Episodes.Count > 1)
+                        episodes.Add(episode); // Keep the original queue. Resolve this ambiguous episode on selection.
+                    else
+                        foreach (var file in share.Files)
+                            episodes.Add(new Episode { Name = SafeEpisodeName(file.Name), Url = GetPlaybackId(file) });
                 }
                 catch (Exception ex) when (!cancellationToken.IsCancellationRequested)
                 {
-                    Diagnostics.Log("分享扩展失败: " + ex.Message);
+                    Diagnostics.Log("分享扩展失败: " + ex.GetType().Name);
                     episodes.Add(episode);
                 }
                 finally { limiter.Release(); }
@@ -290,21 +407,24 @@ public sealed class CloudDriveService : IDisposable
         return item;
     }
 
-    private static List<CloudFile> SelectFiles(List<CloudFile> files, string episodeName)
-    {
-        var keyword = PlaybackParsing.CleanTitle(episodeName).Replace("网盘", string.Empty).Replace("播放", string.Empty).Trim();
-        if (keyword.Length < 2 || files.Count == 1) return files;
-        var matches = files.Where(file => file.Name.Contains(keyword, StringComparison.CurrentCultureIgnoreCase) || keyword.Contains(Path.GetFileNameWithoutExtension(file.Name), StringComparison.CurrentCultureIgnoreCase)).ToList();
-        return matches.Count > 0 ? matches : files;
-    }
-
     public ICloudProvider Provider(CloudProviderKind kind) => _providers[kind];
     public ICloudDriveProvider DriveProvider(CloudProviderKind kind) => _providers[kind] as ICloudDriveProvider
         ?? throw new NotSupportedException($"{kind} 尚未提供个人云盘目录能力。");
     public Task<CloudDriveListing> ListFolderAsync(CloudProviderKind kind, string folderId, string path, int page, CancellationToken token = default) =>
-        DriveProvider(kind).ListFolderAsync(folderId, path, page, token);
+        ReadFolderAsync(kind, ct => DriveProvider(kind).ListFolderAsync(folderId, path, page, ct), token);
     public Task<CloudDriveListing> SearchFolderAsync(CloudProviderKind kind, string keyword, int page, CancellationToken token = default) =>
-        DriveProvider(kind).SearchFolderAsync(keyword, page, token);
+        ReadFolderAsync(kind, ct => DriveProvider(kind).SearchFolderAsync(keyword, page, ct), token);
+
+    private async Task<CloudDriveListing> ReadFolderAsync(CloudProviderKind kind,
+        Func<CancellationToken, Task<CloudDriveListing>> read, CancellationToken token)
+    {
+        var account = _accounts[kind].Capture();
+        using var current = CancellationTokenSource.CreateLinkedTokenSource(account, token);
+        var listing = await read(current.Token).ConfigureAwait(false);
+        current.Token.ThrowIfCancellationRequested();
+        PersonalFiles.Observe(kind, listing, account);
+        return listing;
+    }
 
     public async Task<string> GetCredentialAsync(CloudProviderKind provider, CancellationToken cancellationToken = default) =>
         SecretStore.Unprotect(await _database.GetSettingAsync(CredentialKey(provider), cancellationToken).ConfigureAwait(false));
@@ -318,6 +438,8 @@ public sealed class CloudDriveService : IDisposable
 
     public async Task<CloudAccountInfo> VerifyAccountAsync(CloudProviderKind provider, CancellationToken cancellationToken = default)
     {
+        using var current = CancellationTokenSource.CreateLinkedTokenSource(_accounts[provider].Capture(), cancellationToken);
+        cancellationToken = current.Token;
         var credential = await GetCredentialAsync(provider, cancellationToken).ConfigureAwait(false);
         if (credential.Length == 0) return new CloudAccountInfo(provider, CloudAccountState.NotLoggedIn, "未登录");
         try
@@ -329,12 +451,23 @@ public sealed class CloudDriveService : IDisposable
                 CloudProviderKind.Baidu => await Login.VerifyBaiduCookieAsync(credential, cancellationToken).ConfigureAwait(false),
                 _ => false
             };
+            cancellationToken.ThrowIfCancellationRequested();
             var result = new CloudAccountInfo(provider, valid ? CloudAccountState.LoggedIn : CloudAccountState.Expired,
                 valid ? "登录有效" : "登录已失效，请重新扫码");
             AccountChanged?.Invoke(this, provider);
             return result;
         }
         catch (OperationCanceledException) { throw; }
+        catch (CloudAuthenticationException)
+        {
+            cancellationToken.ThrowIfCancellationRequested();
+            return new CloudAccountInfo(provider, CloudAccountState.Expired, "登录已失效，请重新登录。");
+        }
+        catch (CloudShareDecisionException ex)
+        {
+            cancellationToken.ThrowIfCancellationRequested();
+            return new CloudAccountInfo(provider, CloudAccountState.Error, ex.Message);
+        }
         catch (Exception ex)
         {
             Diagnostics.Log($"网盘账号验证失败 ({provider}): {ex.GetType().Name}");
@@ -342,18 +475,33 @@ public sealed class CloudDriveService : IDisposable
         }
     }
 
-    public async Task SaveCredentialAsync(CloudProviderKind provider, string credential, CancellationToken cancellationToken = default)
+    public Task SaveCredentialAsync(CloudProviderKind provider, string credential, CancellationToken cancellationToken = default) =>
+        SaveCredentialCoreAsync(provider, credential, null, null, cancellationToken);
+
+    internal Task CompleteLoginAsync(CloudProviderKind provider, string credential, CancellationToken account, CancellationToken token) =>
+        SaveCredentialCoreAsync(provider, credential, account, null, token);
+
+    internal Task CompleteAliLoginAsync(AliOAuthToken grant, CancellationToken account, CancellationToken token) =>
+        SaveCredentialCoreAsync(CloudProviderKind.Ali, grant.RefreshToken, account, grant, token);
+
+    private async Task SaveCredentialCoreAsync(CloudProviderKind provider, string credential,
+        CancellationToken? expected, AliOAuthToken? grant, CancellationToken cancellationToken)
     {
-        if (_providers[provider] is QuarkCloudProvider quark)
-            await quark.SaveCredentialAsync(credential, cancellationToken).ConfigureAwait(false);
-        else
+        await _accounts[provider].ReplaceAsync(async () =>
         {
-            await _database.SetSettingAsync(CredentialKey(provider), SecretStore.Protect(credential), cancellationToken).ConfigureAwait(false);
-            if (_providers[provider] is AliCloudProvider ali) ali.InvalidateAccountCache();
-            else if (_providers[provider] is BaiduCloudProvider baidu) baidu.ClearShareCache();
-        }
-        _credentialRevisions.AddOrUpdate(provider, 1, static (_, old) => unchecked(old + 1));
-        ClearShareCache();
+            _caches.TryRemove(provider, out _);
+            PersonalFiles.Revoke(provider);
+            if (_mediaProxy.IsValueCreated) _mediaProxy.Value.ReleaseProvider(provider);
+            if (_providers[provider] is QuarkCloudProvider quark)
+                await quark.SaveCredentialAsync(credential, cancellationToken).ConfigureAwait(false);
+            else if (_providers[provider] is AliCloudProvider ali)
+                await ali.SaveCredentialAsync(credential, grant, cancellationToken).ConfigureAwait(false);
+            else
+            {
+                await _database.SetSettingAsync(CredentialKey(provider), SecretStore.Protect(credential), cancellationToken).ConfigureAwait(false);
+                ((BaiduCloudProvider)_providers[provider]).ClearShareCache();
+            }
+        }, cancellationToken, expected).ConfigureAwait(false);
         AccountChanged?.Invoke(this, provider);
     }
 
@@ -368,7 +516,7 @@ public sealed class CloudDriveService : IDisposable
 
     public void ClearShareCache()
     {
-        Interlocked.Exchange(ref _cache, new ShareCache());
+        _caches.Clear();
         foreach (var provider in _providers.Values)
         {
             if (provider is AliCloudProvider ali) ali.ClearSavedIds();
@@ -399,6 +547,7 @@ public sealed class CloudDriveService : IDisposable
     public void Dispose()
     {
         _lifetime.Cancel();
+        foreach (var account in _accounts.Values) account.Dispose();
         _lifetime.Dispose();
         if (_mediaProxy.IsValueCreated) _mediaProxy.Value.Dispose();
         foreach (var provider in _providers.Values) (provider as IDisposable)?.Dispose();

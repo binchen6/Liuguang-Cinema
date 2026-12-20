@@ -4,8 +4,8 @@ namespace TV.Services.Cloud;
 // full, clean ranges before probing a higher lane count. Never exceed the site's cap.
 internal sealed class VideoRangeBudget(int maximum, bool reserveProbe = false)
 {
-    private readonly int _max = Math.Clamp(maximum, 1, 6);
-    private int _active = Math.Clamp(maximum, 1, 6);
+    private readonly int _max = Math.Clamp(maximum, 1, CloudReadAhead.MaxConnections);
+    private int _active = Math.Clamp(maximum, 1, CloudReadAhead.MaxConnections);
     private int _healthy, _probeCount;
     private long _lastBackoff, _noProbeBefore;
     private double _singleRate, _beforeProbe, _probeRate;

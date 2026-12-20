@@ -129,11 +129,11 @@ namespace TV
                 write(new { androidCast = "remote-seek", vm.PositionMs });
                 vm.TogglePauseCommand.Execute(null);
                 await WaitForAsync(() => vm.IsCasting && vm.IsPlaying && vm.PositionMs > 19800, "android-resume",10000);
-                await vm.LoadAsync(new PlaybackRequest
-                {
-                    Kind = PlaybackKind.Vod, SiteKey = "local", Title = "换片测试", StartPositionMs = 43000,
-                    PreserveRequestedPosition = true, Url = new Uri(Environment.GetEnvironmentVariable("TV_QA_MEDIA")!).AbsoluteUri
-                });
+                var replacement = TV.Services.Library.LocalMediaService.OpenChosenFile(
+                    Environment.GetEnvironmentVariable("TV_QA_MEDIA")!, "换片测试", "");
+                replacement.StartPositionMs = 43000;
+                replacement.PreserveRequestedPosition = true;
+                await vm.LoadAsync(replacement);
                 await WaitForAsync(() => vm.IsCasting && !vm.IsPlaying && Math.Abs(vm.PositionMs-48000) < 600,
                     "android-change",18000);
                 write(new { androidCast = "changed", vm.PositionMs });

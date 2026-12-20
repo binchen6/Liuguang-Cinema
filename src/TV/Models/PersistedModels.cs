@@ -6,9 +6,13 @@ public sealed record DownloadEntry(string FilePath, string Title, string Episode
 
 public sealed partial class HistoryEntry
 {
+    internal int? AccountRevision { get; init; }
+    internal VodItem? AccountItem { get; init; }
     private string? _cachedRequestJson;
     private string? _cachedEpisodeLabel;
     private WeakReference<PlaybackRequest>? _preparedRequest;
+    private sealed record LocalArtworkSource(string Id, string Json, string? Path);
+    private LocalArtworkSource? _localArtworkSource;
 
     public string Id { get; set; } = string.Empty;
     public string Title { get; set; } = string.Empty;
@@ -27,6 +31,7 @@ public sealed partial class HistoryEntry
     internal PlaybackRequest? CreateResumeRequest()
     {
         if (ReadRequest() is not { } request) return null;
+        if (request.SiteKey == "local" && !Services.Library.LocalMediaService.RestoreLocal(Id, request)) return null;
         request.StartPositionMs = ResumePosition(PositionMs, DurationMs);
         request.KnownDurationMs = DurationMs;
         request.PreserveRequestedPosition = true;
@@ -125,15 +130,31 @@ public sealed partial class HistoryEntry
     {
         get
         {
-            if (!Id.StartsWith("vod:local:", StringComparison.Ordinal)) return null;
-            var path = Id[10..];
-            return TV.Services.Library.LocalMediaArtwork.IsDiskPath(path) ? path : null;
+            var id = Id;
+            var json = RequestJson;
+            if (!id.StartsWith("vod:local:", StringComparison.Ordinal)) return null;
+            if (_localArtworkSource is { } cached && cached.Id == id && ReferenceEquals(cached.Json, json)) return cached.Path;
+            var path = id[10..];
+            if (!Services.Library.LocalMediaArtwork.IsDiskPath(path) || string.IsNullOrWhiteSpace(json)) return null;
+            // The grid checks layout before binding the same row. Validate a
+            // long local playlist once without retaining the parsed graph.
+            string? verified = null;
+            try
+            {
+                if (ReadRequest() is { } request && Services.Library.LocalMediaService.CanRestoreLocal(id, request)) verified = path;
+            }
+            catch (System.Text.Json.JsonException) { }
+            if (Id != id || !ReferenceEquals(RequestJson, json)) return null;
+            _localArtworkSource = new(id, json, verified);
+            return verified;
         }
     }
 }
 
 public sealed class FavoriteEntry
 {
+    internal int? AccountRevision { get; init; }
+    internal VodItem? AccountItem { get; init; }
     public string Id { get; set; } = string.Empty;
     public string Title { get; set; } = string.Empty;
     public string Picture { get; set; } = string.Empty;

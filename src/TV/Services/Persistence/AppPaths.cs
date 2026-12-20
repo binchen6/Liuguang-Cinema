@@ -4,7 +4,7 @@ public static class AppPaths
 {
     public static string Root { get; } = Environment.GetEnvironmentVariable("TV_DATA_ROOT") is { Length: > 0 } profile
         ? Path.GetFullPath(profile)
-        : Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "TV");
+        : Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData,Environment.SpecialFolderOption.DoNotVerify), "TV");
     public static string Database { get; } = Path.Combine(Root, "tv.db");
     public static string Config { get; } = Path.Combine(Root, "config", "last-good.json");
     public static string Images { get; } = Path.Combine(Root, "cache", "images");
@@ -12,8 +12,12 @@ public static class AppPaths
     public static string UpdateCache { get; } = Path.Combine(Root, "cache", "updates");
     public static string RepoPacks { get; } = Path.Combine(Root, "packs");
     public static string LocalRepositories { get; } = Path.Combine(Root, "repositories");
-    public static string DefaultDownloads { get; } = UserContentDirectory(Environment.SpecialFolder.MyVideos, "Videos", "流光影院");
-    public static string DefaultScreenshots { get; } = UserContentDirectory(Environment.SpecialFolder.MyPictures, "Pictures", "流光影院");
+    // User libraries can be redirected to network shares. Startup only needs
+    // the profile path, so defer looking up content folders until first use.
+    private static readonly Lazy<string> Downloads = new(() => UserContentDirectory(Environment.SpecialFolder.MyVideos, "Videos", "流光影院"));
+    private static readonly Lazy<string> Screenshots = new(() => UserContentDirectory(Environment.SpecialFolder.MyPictures, "Pictures", "流光影院"));
+    public static string DefaultDownloads => Downloads.Value;
+    public static string DefaultScreenshots => Screenshots.Value;
 
     private static string UserContentDirectory(Environment.SpecialFolder folder, string fallbackFolder, string appFolder)
     {

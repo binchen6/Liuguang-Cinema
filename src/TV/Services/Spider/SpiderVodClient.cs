@@ -13,6 +13,8 @@ public sealed record SpiderPlayResult(string Url, IReadOnlyDictionary<string, st
     IReadOnlyList<Uri>? Subtitles = null, Uri? Danmaku = null, string? ContentType = null, IReadOnlyList<Uri>? AudioTracks = null,
     bool ReplaceHeaders = false)
 {
+    [System.Text.Json.Serialization.JsonIgnore]
+    internal TV.Services.Link.LinkRangeMedia? PhoneMedia { get; init; }
     public IReadOnlySet<int>? ProviderVideoHeights { get; init; }
     public IReadOnlyList<QualityOption>? ProviderQualities { get; init; }
     public QualityOption? ResolvedQuality { get; init; }

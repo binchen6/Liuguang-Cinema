@@ -27,7 +27,9 @@ try {
 
 在仓库根目录执行 `. ./scripts/Use-Workspace.ps1`，复用现有 .NET、NuGet、JDK、Gradle、Android SDK 和 FFmpeg。显式指定的可用环境优先。构建 Android 时用 `. ./scripts/Use-Workspace.ps1 -AndroidBuild`，会检查当前 JDK 是否达到 17。若 Windows 默认仍用 Java 8，会在当前进程内查找已有的 JDK 21 或 PATH 中兼容的 JDK，不修改系统配置。`./scripts/Measure-Workspace.ps1` 分开报告项目逻辑大小、磁盘可用空间和同盘可见的 Windows 分页文件大小。稀疏文件、硬链接和系统管理的分页占用都会影响对比。分页文件仅供观察，不参与清理。工具、依赖、模拟器镜像、合成素材与发版归档分别保存。版本变化时先检查输入和校验值，避免重复准备相同环境。
 
-- `./scripts/Invoke-AndroidTest.ps1 -Profile phone` 检查固定配置。可选 `small`、`tablet`、`tv`。加 `-Test { param($serial,$scratch) ... }` 时启动只读实例，结束后关闭本次实例并回收临时盘。用 `-Fixtures catalog,media` 启动本机样例，脚本会检查已运行样例的启动时间。若端口占用进程早于脚本更新时间，先确认归属并结束旧测试。需要联网测试时加 `-RequireNetwork`，使用 `-Fixtures` 会自动检查网络。只有确认 AVD 名、端口和模拟器标志一致时，脚本才会在临时覆盖层内重新关联停用的 AndroidWifi。电视布局仍需真机解码与遥控器验收。
+Windows 的 Java 目录桥也需要 JDK 17 或更高版本。本机曾因 `JAVA_HOME` 指向 Java 8，导致 `run-catvod-regressions.ps1` 的编译阶段失败。先核对进程里的 `javac -version`，必要时用上述 `-AndroidBuild` 选择现有现代 JDK，再传入 `-JavaHome $env:JAVA_HOME`。如果适配包验证返回 9009，用 `Get-Command python.exe -All` 核对商店占位入口，选用已安装的解释器，如 `py -3.11 -I ./scripts/validate-repo-packs.py --assets-dir ./src/TV/Assets/RepoPacks --verify-sha`。还要检查退出值，避免只看最后一行文字。
+
+- `./scripts/Invoke-AndroidTest.ps1 -Profile phone` 检查固定配置。可选 `small`、`tablet`、`tv`。加 `-Test { param($serial,$scratch) ... }` 时启动只读实例，结束后关闭本次实例并回收临时盘。用 `-Fixtures catalog,media` 启动本机样例，脚本会检查已运行样例的启动时间。若端口占用进程早于脚本更新时间，先确认归属并结束旧测试。需要联网测试时加 `-RequireNetwork`，使用 `-Fixtures` 会自动检查网络。若启动期间上轮释放了[共用的回环样例服务](项目经验/专题/多端设计/状态与验收.md#并行测试的样例服务)，先重新检查端口并在本轮启动缺失的服务。只有确认 AVD 名、端口和模拟器标志一致时，脚本才会在临时覆盖层内重新关联停用的 AndroidWifi。电视布局仍需真机解码与遥控器验收。
 - `./scripts/Test-AndroidRadio.ps1` 复用只读 `phone`、`small` 和同一次运行的虚拟蓝牙服务，检查真实 Windows 加密连接与两次虚拟 RFCOMM 会话。仅在独立游客包、匹配的虚拟地址和模拟器系统配对窗内确认。无需为每次验证重新创建系统镜像。传输大文件和测试邀请使用管道，校验接收端字节摘要，结束后清理。
 - `./scripts/Test-AndroidComponentReplay.ps1` 只用于用户授权的无账号 ARM 游客包。按仓库序号、组件位置、站点位置选择样本。在隔离模拟器获取已选组件，跨设备校验摘要，按原来源审核。不得借用主包或登录测试包。只在需要时指定 `-InstallGuest`。
 - Windows 回归程序在 `.tools/qa-build` 按工具复用。编译器、源码、依赖、参数或输出校验变化时才重编。Android 合成媒体在独立工程的 `qa-private/fixtures` 复用，按分片和参数校验。
@@ -58,6 +60,7 @@ Windows 可能把是否使用代理的决定推迟到 `GetProxy`。即使 `IsByp
 | 任务 | 先查 | 注意 |
 | --- | --- | --- |
 | 仓库刷新 | SourceConfigService、VodViewModel、SearchViewModel | 稳定的仓库身份用于匹配适配包。首页缓存按站点内容和实际来源隔离。新配置替换实例后取消旧请求，保留仍有效的选择，重算搜索范围 |
+| 订阅和频道表 | SubscriptionManifest、SubscriptionText、UzVideoCatalog、LiveService | 先核对编码和展开大小，再按数据角色分类。以最终清单地址解析资源，原始订阅地址参与联动身份。[UZ 视频入口](项目经验/专题/站点适配/UZ视频联动.md)只可使用当前手机会话 |
 | 搜索与联想 | SearchViewModel、SearchScoring、VodClientRouter | 优先指定站点，保留并发上限。命中按规范片名索引，复核年份、地区、导演和当前站点版本。同站候选歧义时不自动合并。聚合完成后打开详情沿用已有来源，只有手动「重新查找」才再次发起全站片名搜索 |
 | 站点解析深度联动 | Services/Link、SiteLinkDialog、DatabaseService.Link | 先验证已配对身份，再委托当前站点。启用与同步范围分开控制，撤销绑定后不得接受旧连接。参见[连接与边界](项目经验/专题/多端设计/安卓手机辅助读取.md) |
 | 双向投屏 | CastPickerPanel、BrowserCast、PairedMedia、CastNetwork、SsdpDiscovery | 就近展开面板。发现事件按 watcher 隔离，扫码只分享选中的媒体。配对过期、重连、切集与控制应答按会话检查。见[投屏与回看](项目经验/专题/casting.md) |
@@ -65,8 +68,8 @@ Windows 可能把是否使用代理的决定推迟到 `GetProxy`。即使 `IsByp
 | 续播 | HistoryEntry、DatabaseService.EpisodeHistory、PlayerViewModel | 首次读取可接管已解析的记录，后续独立读取。按节目和分集键查询，保留旧库迁移、已看完和片尾逻辑 |
 | 打开媒体 | PlaybackResolver、PlaybackInputPreparation、PlayerService | 文件探测离开 UI 线程。切集时取消旧操作，取消后不得继续改新页面 |
 | 账户、存储与网络 | DatabaseService、SecretStore、SourceHttpClient、PublicHttpRoute、CloudMediaProxy | 会话隔离，备份和诊断脱敏，跳转后重新检查目标与请求头 |
-| 桌面布局 | MainWindow.Placement、AppTypography、CoverLayout、ViewportPaging | 首次按工作区宽高的 75% 居中，之后恢复窗口。分数缩放用可用宽度下取整，重复页停止预取 |
-| 媒体库与哔哩哔哩 | LibraryPage、BilibiliLibraryPage、BilibiliLibraryViewModel、BilibiliAccountService | 媒体库入口导航到独立子页，顶栏保持选中媒体库，返回保留原分区。设置与子页共享登录状态、收藏排序和追番偏好。CloudDriveViewModel 只持有网盘目录。个人列表不自动触发跨站片名检索。切换收藏夹、筛选、失效与退出均检查迟到回包，缓存的设置页再次加载要刷新身份 |
+| 桌面布局 | MainWindow.Placement、AppTypography、CoverLayout、ViewportPaging、FeedTopButton | 首次按工作区宽高的 75% 居中，之后恢复窗口。分数缩放用可用宽度下取整，重复页停止预取，回顶按钮各自绑定当前滚动区 |
+| 媒体库与哔哩哔哩 | LibraryPage、BilibiliLibraryPage、BilibiliLibraryViewModel、BilibiliAccountService、BilibiliLibraryMerge | 媒体库入口导航到独立子页，顶栏保持选中媒体库，返回保留原分区。设置与子页共享登录状态、收藏排序和追番偏好。CloudDriveViewModel 只持有网盘目录。[账号收藏和历史](项目经验/专题/多端设计/Windows哔哩哔哩与信息流.md)只在内存合并，个人列表不自动触发跨站片名检索。写回只接收本机授权后新打开的原生普通视频。切换收藏夹、筛选、失效与退出均检查迟到回包，缓存的设置页再次加载要刷新身份 |
 | 组件 | WidgetsPage、WidgetBoardPage、WidgetBoards、CinemaCollection、WidgetStore、WidgetWorker、WidgetNetwork、WidgetProxy | 我的频道和组件是独立主导航项。先预览再确认安装。按[开发约定](项目经验/专题/组件开发.md)检查离线数据、分类到片单、联网列表、权限和更新。使用 `-WidgetPath` 预览单个脚本 |
 | 播放控制 | PlayerPage、PointerFeedback、PlayerSeekBar、SeekThumbnailService | 拖动、预览与正片时钟分离，验证换源后旧代理和旧缩略图不会继续生效 |
 
@@ -81,3 +84,7 @@ Android 跨站搜索并发在「我的 → 外观与偏好」顶部设置为 1�
 验证交互耗时时分别记录点击、首批可见内容、首帧和后续补全时间，区分冷缓存与命中。详见 [性能经验](项目经验/加载与续播.md)、[环境和模块清单](项目经验/专题/development.md)、[编码规范](项目经验/专题/coding-standards.md)。
 
 直播换源、云盘账户刷新和媒体服务器测连均需在异步返回时确认窗口、账户或请求仍然有效。防休眠优先使用电源请求句柄，降级时必须在同一个线程设置和清除线程状态。
+
+仓库站点键与本机文件、服务器标识分开处理。修改 [Windows 来源身份](项目经验/专题/站点适配/Windows本地媒体与自建影视库.md)时，分别检查导入、保存、重新打开、联动摘要、切集和回放。不要从站点名称、请求头、历史主键或过期的本机代理地址直接恢复权限。
+
+WebDAV 文件从 `MediaServerService` 经 `CloudDriveService.ProxyWebDavAsync` 注册本机代理。播放器接手前如遇切服、换账号或取消，由媒体库释放视频和字幕地址。接手之后随播放会话释放。修改范围请求时复验[分块、版本和重定向](项目经验/专题/多端设计/WindowsWebDAV分块预读.md)，避免跳转时填入旧文件的字节。

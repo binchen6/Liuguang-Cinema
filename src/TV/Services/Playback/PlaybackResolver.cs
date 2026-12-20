@@ -24,21 +24,60 @@ public sealed class PlaybackResolver(AppServices services)
     internal async Task<PlaybackRequest> ResolveAsync(PlaybackRequest source, QualityOption quality,
         Func<CancellationToken, Task<bool>>? getHdrOutput, CancellationToken token, bool forDownload = false)
     {
+        if (!BilibiliVodProvider.ValidLibraryPlayback(source))
+            throw new InvalidDataException("无法核对 B 站播放来源，请从哔哩哔哩页重新打开视频。");
         var request = source.Copy();
+        request.PhoneMedia = null;
+        request.OfficialBilibiliPage = false;
         var linked = request.Item?.FromLinkedDevice == true;
         if (linked)
         {
-            var localSite = services.Config.FindSite(request.SiteKey);
+            var digest = request.LinkedSiteDigest ?? request.Item?.LinkedSiteDigest;
+            SourceSite? FindLinkedSite() => digest == null ? services.Config.FindSite(request.SiteKey) :
+                LinkSync.BoundSite(services,request.SiteKey,digest);
+            var localSite = FindLinkedSite();
+            if (digest != null && localSite == null || request.Item?.LinkedAction == true)
+                throw LinkSession.Unavailable("原站点已更改，请重新打开本站。");
             var line = request.Lines.ElementAtOrDefault(request.LineIndex)?.Name ?? string.Empty;
-            var active = request.Url.StartsWith(LinkEpisode.Marker, StringComparison.Ordinal) ? services.SiteLink.CurrentSession : null;
-            var media = await LinkEpisode.ResolveCurrentAsync(active, localSite, line, request.Url, services.LinkedHttp, token);
+            var phonePlayback = request.Url.StartsWith(LinkEpisode.PhoneMarker, StringComparison.Ordinal);
+            var active = phonePlayback || request.Url.StartsWith(LinkEpisode.Marker, StringComparison.Ordinal) ? services.SiteLink.CurrentSession : null;
+            if ((phonePlayback || active != null) && request.Item?.LinkedCatalogSession is { } stamp &&
+                !ReferenceEquals(stamp, active?.CatalogStamp)) throw LinkSession.Unavailable("手机已重新连接，请刷新分集。");
+            SpiderPlayResult media;
+            try
+            {
+                media = phonePlayback
+                    ? await LinkEpisode.ResolvePhoneAsync(active, localSite, request.Url, token)
+                    : await LinkEpisode.ResolveCurrentAsync(active, localSite, line, request.Url, services.LinkedHttp, token);
+            }
+            catch (SiteUnavailableException ex) when (ex.Reason == "link-episode-expired" && phonePlayback && active != null)
+            {
+                // Only the phone's pre-resolution expiry signal is retryable.
+                // Never replay an action, a timed-out provider call or a revoked grant.
+                await LinkSync.ResolveResumeAsync(services, request, token, active.CatalogStamp);
+                media = await LinkEpisode.ResolvePhoneAsync(active, localSite, request.Url, token);
+            }
             if (active != null && services.SiteLink.CurrentSession != active) throw LinkSession.Unavailable();
             token.ThrowIfCancellationRequested();
-            if (!ReferenceEquals(localSite, services.Config.FindSite(request.SiteKey)))
+            if (!ReferenceEquals(localSite, FindLinkedSite()))
                 throw new SiteUnavailableException("仓库已更改，请刷新详情后再试。", "link-media");
             request.Url = media.Url;
             request.Headers = new(media.Headers, StringComparer.OrdinalIgnoreCase);
+            if (phonePlayback) request.AudioTracks = media.AudioTracks?.ToList() ?? [];
             request.IsDiscImage = false;
+            if (media.PhoneMedia is { } range)
+            {
+                if (forDownload || request.Kind != PlaybackKind.Vod)
+                    throw LinkSession.Unavailable("手机转发的媒体仅限当前联动会话播放。");
+                request.PhoneMedia = range;
+                request.PreviewHeaders = null;
+                request.PreviewUrl = null;
+                request.Danmaku = null;
+                request.Subtitles = [];
+                request.HasFixedVideoTrack = !request.IsMusic;
+                request.Notice = "正在通过手机读取本站媒体，请保持连接。";
+                return request;
+            }
         }
         request.Has48KhzSbr = false;
         var episodeName = request.Lines.ElementAtOrDefault(request.LineIndex)?.Episodes.ElementAtOrDefault(request.EpisodeIndex)?.Name ?? "";
@@ -59,11 +98,10 @@ public sealed class PlaybackResolver(AppServices services)
         }
         if (Uri.TryCreate(request.Url, UriKind.Absolute, out var input) && input.IsFile)
         {
-            var allowedLocal = request.Kind == PlaybackKind.Vod && request.SiteKey == "local";
-            var allowedNas = !allowedLocal && request.Kind == PlaybackKind.Vod &&
-                request.SiteKey.StartsWith("mediaserver:", StringComparison.Ordinal) &&
+            var allowedLocal = request.HasLocalAccess;
+            var allowedNas = !allowedLocal && RepositorySiteKeyConverter.ServerKey(request.SiteKey) &&
                 !services.PlayerOnly && services.MediaServers is not null &&
-                await services.MediaServers.IsAllowedNasPathAsync(input.LocalPath, token);
+                await services.MediaServers.IsAllowedNasPathAsync(request, token);
             if (!allowedLocal && !allowedNas)
                 throw new InvalidDataException("远程站点不能打开本地文件。");
             request.HasFixedVideoTrack = !request.IsMusic;
@@ -77,10 +115,21 @@ public sealed class PlaybackResolver(AppServices services)
             }
             return request;
         }
+        if (request.RecoverMissingSource && RepositorySiteKeyConverter.ServerKey(request.SiteKey))
+        {
+            if (services.PlayerOnly || services.MediaServers is null)
+                throw new InvalidOperationException("自建影视库服务未初始化。");
+            return await services.MediaServers.ResolveSavedFileAsync(request, token);
+        }
         if (!linked && request.IsIncomingCast && input?.Scheme is "http" or "https") return request;
         var config = services.Config.Current;
-        var site = linked ? null : services.Config.FindSite(request.SiteKey);
-        var parses = services.Config.FindParsesForSite(request.SiteKey);
+        var sourceDigest = request.LinkedSiteDigest ?? request.Item?.LinkedSiteDigest ?? request.Item?.LibrarySiteDigest;
+        var site = linked ? null : sourceDigest != null ? LinkSync.BoundSite(services,request.SiteKey,sourceDigest)
+            : services.Config.FindSite(request.SiteKey);
+        IReadOnlyList<ParseSource> parses = linked ? [] : sourceDigest == null ? services.Config.FindParsesForSite(request.SiteKey) :
+            services.Config.Repositories.FirstOrDefault(repo => site != null &&
+                repo.Document.Sites.Any(candidate => ReferenceEquals(candidate,site)))?.Document.Parses
+            ?? throw LinkSession.Unavailable("原仓库已变化，请重新选择播放来源。");
         var flag = request.Lines.ElementAtOrDefault(request.LineIndex)?.Name ?? string.Empty;
         string? contentType = null;
         string? closedHls = null;
@@ -89,10 +138,15 @@ public sealed class PlaybackResolver(AppServices services)
         var usesDeclaredAudioVariant = false;
         var probePrefetchedAudio = false;
         var probePrefetchedColor = false;
+        // A declared C# player, a T4 endpoint or the linked phone owns its protocol.
+        // Only translate structured file locators when there is no such playback route.
+        if (!linked && !request.IsIncomingCast && request.Kind == PlaybackKind.Vod && site is { Type: 3 } &&
+            CloudEpisodeReference.Parse(request.Url, flag) is { } reference && services.Vod.CanUseCloudLocator(site))
+            request.Url = reference.SelectionUrl;
         if (!linked && CloudShareLink.TryParse(request.Url, out _))
         {
-            var share = await services.Cloud.GetShareAsync(request.Url, token);
-            var file = share.Files.FirstOrDefault() ?? throw new InvalidDataException("分享中没有可播放的媒体文件。");
+            var file = await services.Cloud.SelectShareFileAsync(request.Url, token,
+                episode: request.Lines.ElementAtOrDefault(request.LineIndex)?.Episodes.ElementAtOrDefault(request.EpisodeIndex));
             request.IsMusic |= AudioMedia.IsAudio(file.Name);
             request.IsDiscImage |= IsoMediaReader.IsIsoPath(file.Name);
             request.Url = CloudDriveService.GetPlaybackId(file);
@@ -107,14 +161,13 @@ public sealed class PlaybackResolver(AppServices services)
             CloudPlayResult cloud;
             try
             {
-                cloud = forDownload ? await services.Cloud.ResolveAsync(request.Url, "原画", token)
-                    : await services.Cloud.ResolveAsync(request.Url, cloudQuality, token);
+                cloud = await services.Cloud.ResolveForPlaybackAsync(request, site, cloudQuality, forDownload, token);
             }
             catch (InvalidOperationException ex) when (!forDownload && input?.Host == "quark" && quality.Name == "自动" && cloudQuality.RequestsOriginal &&
                 ex.Message.StartsWith("原画地址获取失败", StringComparison.Ordinal))
             {
                 cloudQuality = quality;
-                cloud = await services.Cloud.ResolveAsync(request.Url, cloudQuality, token);
+                cloud = await services.Cloud.ResolveForPlaybackAsync(request, site, cloudQuality, false, token);
             }
             request.Url = cloud.Url;
             request.IsMusic |= AudioMedia.IsAudio(cloud.Url) || AudioMedia.IsAudioType(cloud.ContentType);
@@ -144,16 +197,33 @@ public sealed class PlaybackResolver(AppServices services)
             return request;
         }
 
-        if (!linked && site?.Type is 3 or 4)
+        var allowPage = !linked && !request.IsIncomingCast && !services.PlayerOnly && request.Kind == PlaybackKind.Vod &&
+            site != null && services.Vod.CanOpenBilibiliPage(site);
+        var official = allowPage ? BilibiliPage.Parse(request.Url) : null;
+        if (!linked && site != null && (site.Type is 3 or 4 || official != null))
         {
             if (forDownload && (NetEaseMusicProvider.Supports(site) || DjMusicProvider.Supports(site)))
                 throw new NotSupportedException("站点仅提供在线试听。");
-            var isBilibili = BilibiliVodProvider.Supports(site);
+            var isBilibili = official != null || BilibiliVodProvider.Supports(site) || services.Vod.UsesBilibiliAccount(site);
             var nativeAdvanced = isBilibili && await PlaybackFeatures.IsEnabledAsync(services.Database, PlaybackFeatures.NativeAdvancedColorKey, token);
             var colorRestoration = isBilibili && await PlaybackFeatures.IsEnabledAsync(services.Database, PlaybackFeatures.ColorRestorationKey, token);
             bool? nativeHdr = getHdrOutput is not null && nativeAdvanced && !forDownload && !request.IsMusic && isBilibili
                 ? await getHdrOutput(token) : null;
-            var result = await services.Vod.ResolvePlayAsync(site, flag, request.Url, quality, request.Item?.CloudProvider, forDownload, nativeHdr, colorRestoration, token);
+            var result = official == null
+                ? await services.Vod.ResolvePlayAsync(site, flag, request.Url, quality, request.Item?.CloudProvider, forDownload, nativeHdr, colorRestoration, token)
+                : null;
+            if (official == null && allowPage && result != null) official = BilibiliPage.Parse(result.Url);
+            if (official != null)
+            {
+                token.ThrowIfCancellationRequested();
+                bool CurrentPage() => services.Vod.CanOpenBilibiliPage(site) && (sourceDigest == null
+                    ? !LinkSync.AmbiguousLibraryKey(services, request.SiteKey) && ReferenceEquals(site, services.Config.FindSite(request.SiteKey))
+                    : ReferenceEquals(site, LinkSync.BoundSite(services, request.SiteKey, sourceDigest)));
+                request.OfficialBilibiliPage = true;
+                request.Headers.Clear();
+                result = await services.Bilibili.ResolveOfficialPageAsync(site, official, quality, forDownload, nativeHdr, colorRestoration, token, CurrentPage);
+            }
+            if (result == null) throw new InvalidDataException("没有得到播放结果。");
             if (Uri.TryCreate(result.Url, UriKind.Absolute, out var localProxy) && localProxy.IsLoopback &&
                 !services.Cloud.OwnsMediaAddress(localProxy) && !AndroidHostMedia.TryGetHlsTarget(result.Url, out _))
                 throw new SiteUnavailableException("此播放地址需要外部适配器的媒体代理。", "external-media-proxy");

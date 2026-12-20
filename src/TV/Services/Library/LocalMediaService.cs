@@ -332,20 +332,69 @@ public sealed class LocalMediaService : IDisposable
         var file = Path.GetFullPath(path);
         if (!File.Exists(file) || !IsLocalLaunchMedia(file)) throw new FileNotFoundException("本地媒体不存在或格式不受支持。", file);
 
-        var isAudio = AudioMedia.IsAudio(file);
-        var request = new PlaybackRequest
-        {
-            Kind = PlaybackKind.Vod,
-            Url = new Uri(file).AbsoluteUri,
-            Title = Path.GetFileNameWithoutExtension(file),
-            SiteKey = "local",
-            VodId = file,
-            IsMusic = isAudio,
-            Subtitle = Path.GetFileName(Path.GetDirectoryName(file) ?? string.Empty)
-        };
+        var request = OpenChosenFile(file, Path.GetFileNameWithoutExtension(file), Path.GetFileName(Path.GetDirectoryName(file) ?? string.Empty));
         AttachSidecars(request, file);
-        AttachLocalPlaylist(request, file, isAudio, extraPaths);
+        AttachLocalPlaylist(request, file, request.IsMusic, extraPaths);
+        if (request.Lines.Count > 0)
+            request.SelectedLocalFiles = new HashSet<string>(request.Lines[0].Episodes.Select(e => e.Url), StringComparer.Ordinal) { request.Url };
         return request;
+    }
+
+    // Called only from a local file selection or a completed download. A site
+    // key, a file URI and JSON fields are not evidence of a user selection.
+    internal static PlaybackRequest OpenChosenFile(string path, string title, string subtitle)
+    {
+        var file = Path.GetFullPath(path);
+        var address = new Uri(file).AbsoluteUri;
+        return new PlaybackRequest
+        {
+            Kind = PlaybackKind.Vod, Url = address, Title = title, SiteKey = "local", VodId = file,
+            IsMusic = AudioMedia.IsAudio(file), Subtitle = subtitle,
+            SelectedLocalFiles = new HashSet<string>(StringComparer.Ordinal) { address }
+        };
+    }
+
+    internal static string DetailPlayUrl(string address) =>
+        "播放$" + address.Replace("#", "%23", StringComparison.Ordinal).Replace("$", "%24", StringComparison.Ordinal);
+
+    internal static bool IsSavedLocalItem(VodItem item) =>
+        item is { SiteKey: "local", SiteName: "本地媒体", PlayFrom: "本地文件", FromLinkedDevice: false,
+            LinkedSiteDigest: null, LibrarySiteDigest: null, Id.Length: > 0 } &&
+        Path.IsPathFullyQualified(item.Id) && IsSupportedMedia(item.Id) &&
+        Uri.TryCreate(item.Id, UriKind.Absolute, out var file) && file.IsFile && item.PlayUrl == DetailPlayUrl(file.AbsoluteUri);
+
+    // Older library records have no in-memory selection. Check the stored
+    // primary key, path, playback URI and origin together before touching disk.
+    internal static bool CanRestoreLocal(string id, PlaybackRequest request) =>
+        request is { Kind: PlaybackKind.Vod, SiteKey: "local", LinkedSiteDigest: null, Headers.Count: 0, VodId.Length: > 0 } &&
+        id == DatabaseService.GetRequestId(request) && Path.IsPathFullyQualified(request.VodId) &&
+        Uri.TryCreate(request.VodId, UriKind.Absolute, out var file) && file.IsFile && request.Url == file.AbsoluteUri &&
+        (request.Item == null || IsSavedLocalItem(request.Item));
+
+    internal static bool RestoreLocal(string id, PlaybackRequest request)
+    {
+        if (!CanRestoreLocal(id, request)) return false;
+        var allowed = new HashSet<string>(StringComparer.Ordinal) { request.Url };
+        if (request.Lines is [{ Name: "同目录文件" or "已选文件", Episodes: { } episodes } line] && request.LineIndex == 0 &&
+            episodes.ElementAtOrDefault(request.EpisodeIndex)?.Url == request.Url)
+        {
+            var folder = Path.GetDirectoryName(request.VodId);
+            foreach (var episode in episodes)
+            {
+                if (episode == null || !Uri.TryCreate(episode.Url, UriKind.Absolute, out var file) || !file.IsFile ||
+                    !IsLocalLaunchMedia(file.LocalPath) || file.AbsoluteUri != episode.Url ||
+                    !Path.IsPathFullyQualified(file.LocalPath) || episode.Name != Path.GetFileNameWithoutExtension(file.LocalPath)) continue;
+                if (line.Name == "同目录文件" && !string.Equals(Path.GetDirectoryName(file.LocalPath), folder, StringComparison.OrdinalIgnoreCase)) continue;
+                allowed.Add(episode.Url);
+            }
+        }
+        if (request.Item is { } item)
+        {
+            if (!allowed.Contains(new Uri(item.Id).AbsoluteUri)) return false;
+            item.SelectedLocalPath = item.Id;
+        }
+        request.SelectedLocalFiles = allowed;
+        return true;
     }
 
     private static void AttachLocalPlaylist(

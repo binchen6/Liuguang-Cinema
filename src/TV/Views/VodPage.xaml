@@ -197,31 +197,34 @@
                             <TextBlock x:Name="FilterLabel" Text="{Binding FilterBadge}" VerticalAlignment="Center" />
                         </StackPanel>
                         <Button.Flyout>
-                            <Flyout Placement="BottomEdgeAlignedRight">
-                                <StackPanel Width="284" Spacing="14">
-                                    <StackPanel Spacing="{StaticResource SpaceSmall}"
-                                                Visibility="{Binding HasCategoryFilters, Converter={StaticResource BoolToVisibility}, ConverterParameter=Inverse}">
-                                        <controls:AnchoredChoice Header="类型" ItemsSource="{Binding TypeFilters}"
-                                                                 SelectedItem="{Binding TypeFilter, Mode=TwoWay}" HorizontalAlignment="Stretch" />
-                                        <controls:AnchoredChoice Header="年份" ItemsSource="{Binding YearFilters}"
-                                                                 SelectedItem="{Binding YearFilter, Mode=TwoWay}" HorizontalAlignment="Stretch" />
-                                        <controls:AnchoredChoice Header="排序" SelectedIndex="{Binding SortIndex, Mode=TwoWay}"
-                                                                 Options="默认|年份|评分" HorizontalAlignment="Stretch" />
+                            <Flyout Placement="BottomEdgeAlignedRight" Opening="OnFiltersOpening">
+                                <ScrollViewer Width="296" MaxHeight="560" HorizontalScrollMode="Disabled"
+                                              VerticalScrollBarVisibility="Auto">
+                                    <StackPanel Spacing="14" Margin="0,0,12,0">
+                                        <StackPanel Spacing="{StaticResource SpaceSmall}"
+                                                    Visibility="{Binding HasCategoryFilters, Converter={StaticResource BoolToVisibility}, ConverterParameter=Inverse}">
+                                            <controls:AnchoredChoice Header="类型" ItemsSource="{Binding TypeFilters}"
+                                                                     SelectedItem="{Binding TypeFilter, Mode=TwoWay}" HorizontalAlignment="Stretch" />
+                                            <controls:AnchoredChoice Header="年份" ItemsSource="{Binding YearFilters}"
+                                                                     SelectedItem="{Binding YearFilter, Mode=TwoWay}" HorizontalAlignment="Stretch" />
+                                            <controls:AnchoredChoice Header="排序" SelectedIndex="{Binding SortIndex, Mode=TwoWay}"
+                                                                     Options="默认|年份|评分" HorizontalAlignment="Stretch" />
+                                        </StackPanel>
+                                        <ItemsControl ItemsSource="{Binding CategoryFilters}"
+                                                      Visibility="{Binding HasCategoryFilters, Converter={StaticResource BoolToVisibility}}">
+                                            <ItemsControl.ItemTemplate>
+                                                <DataTemplate>
+                                                    <controls:AnchoredChoice Header="{Binding Name}" ItemsSource="{Binding Values}" DisplayMemberPath="Name"
+                                                                             SelectedItem="{Binding Selected, Mode=TwoWay}" HorizontalAlignment="Stretch" Margin="0,0,0,8" />
+                                                </DataTemplate>
+                                            </ItemsControl.ItemTemplate>
+                                        </ItemsControl>
+                                        <Button Content="重置筛选" Command="{Binding ResetFiltersCommand}"
+                                                Style="{StaticResource GhostButtonStyle}" HorizontalAlignment="Left"
+                                                AutomationProperties.Name="重置筛选"
+                                                Visibility="{Binding HasActiveFilters, Converter={StaticResource BoolToVisibility}}" />
                                     </StackPanel>
-                                    <ItemsControl ItemsSource="{Binding CategoryFilters}"
-                                                  Visibility="{Binding HasCategoryFilters, Converter={StaticResource BoolToVisibility}}">
-                                        <ItemsControl.ItemTemplate>
-                                            <DataTemplate>
-                                                <controls:AnchoredChoice Header="{Binding Name}" ItemsSource="{Binding Values}" DisplayMemberPath="Name"
-                                                                         SelectedItem="{Binding Selected, Mode=TwoWay}" HorizontalAlignment="Stretch" Margin="0,0,0,8" />
-                                            </DataTemplate>
-                                        </ItemsControl.ItemTemplate>
-                                    </ItemsControl>
-                                    <Button Content="重置筛选" Command="{Binding ResetFiltersCommand}"
-                                            Style="{StaticResource GhostButtonStyle}" HorizontalAlignment="Left"
-                                            AutomationProperties.Name="重置筛选"
-                                            Visibility="{Binding HasActiveFilters, Converter={StaticResource BoolToVisibility}}" />
-                                </StackPanel>
+                                </ScrollViewer>
                             </Flyout>
                         </Button.Flyout>
                     </Button>
@@ -373,6 +376,7 @@
                             BorderBrush="{ThemeResource GlassEdgeBrush}" BorderThickness="1"
                             CornerRadius="{StaticResource RadiusPanel}" Padding="32,28"
                             MaxWidth="560" HorizontalAlignment="Center" VerticalAlignment="Center">
+                        <ScrollViewer VerticalScrollBarVisibility="Auto" MaxHeight="420">
                         <StackPanel Spacing="14">
                             <StackPanel Orientation="Horizontal" Spacing="8" VerticalAlignment="Center">
                                 <Ellipse Width="6" Height="6" Fill="#63E8B0" VerticalAlignment="Center" />
@@ -392,7 +396,10 @@
                                         Visibility="{Binding HasSpecialSiteSecondaryAction, Converter={StaticResource BoolToVisibility}}"
                                         Click="OnSiteToolSecondaryClick" AutomationProperties.Name="打开关联功能页面" />
                             </StackPanel>
+                            <Button Content="如何在手机继续" Click="OnPhoneGuideClick" Style="{StaticResource SecondaryButtonStyle}"
+                                    Visibility="{Binding ShowPhoneSettingsGuide, Converter={StaticResource BoolToVisibility}}" />
                         </StackPanel>
+                        </ScrollViewer>
                     </Border>
                 </Grid>
 
@@ -415,6 +422,8 @@
                                                TextWrapping="Wrap" Style="{StaticResource BodyText}" />
                                     <Button Content="用手机辅助读取" Click="OnSiteLinkClick" Style="{StaticResource SecondaryButtonStyle}" />
                                 </StackPanel>
+                                <Button Content="如何在手机继续" Click="OnPhoneGuideClick" Style="{StaticResource SecondaryButtonStyle}"
+                                        Visibility="{Binding ShowPhoneSettingsGuide, Converter={StaticResource BoolToVisibility}}" />
                                 <StackPanel Orientation="Horizontal" Spacing="10" Margin="0,6,0,0">
                                     <Button Content="重新检查" Command="{Binding ReloadCommand}" Style="{StaticResource PrimaryButtonStyle}"
                                             AutomationProperties.Name="重新检查站点适配" />
@@ -434,13 +443,15 @@
                 </Button>
             </Grid>
         <StackPanel x:Name="BrowseFooter" Grid.Row="1" Orientation="Horizontal" HorizontalAlignment="Center" Spacing="16" Margin="0,12,0,0">
+            <Button Content="如何在手机继续" Click="OnPhoneGuideClick" Style="{StaticResource SecondaryButtonStyle}"
+                    Visibility="{Binding ShowPhoneSettingsGuide, Converter={StaticResource BoolToVisibility}}" />
             <Button Content="{Binding SiteToolAction}" Style="{StaticResource SecondaryButtonStyle}"
                     Visibility="{Binding HasSiteTool, Converter={StaticResource BoolToVisibility}}" Click="OnSiteToolClick" />
             <Button Content="打开投屏接收" Style="{StaticResource SecondaryButtonStyle}"
                     Visibility="{Binding IsPushSite, Converter={StaticResource BoolToVisibility}}" Click="OnSiteCastClick" />
             <TextBlock Text="{Binding StatusMessage}" Style="{StaticResource BodyText}" VerticalAlignment="Center"
                        MaxWidth="460" ToolTipService.ToolTip="{Binding StatusMessage}" TextTrimming="CharacterEllipsis" />
-            <Button Content="完成验证" Style="{StaticResource PrimaryButtonStyle}"
+            <Button Content="{Binding PendingVerification.ActionText, FallbackValue=完成验证}" Style="{StaticResource PrimaryButtonStyle}"
                     Click="OnVerifySiteClick"
                     AutomationProperties.Name="完成站点验证"
                     Visibility="{Binding HasPendingVerification, Converter={StaticResource BoolToVisibility}}" />
@@ -528,5 +539,6 @@
                 <TextBlock x:Name="WelcomeStatus" Style="{StaticResource SecondaryText}" />
             </StackPanel>
         </ScrollViewer>
+        <controls:FeedTopButton Grid.RowSpan="2" Target="{Binding ElementName=WelcomeScroll}" />
     </Grid>
 </Page>

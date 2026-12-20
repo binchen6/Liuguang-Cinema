@@ -22,6 +22,7 @@ public sealed partial class LibraryPage : Page
     public LibraryPage()
     {
         InitializeComponent();
+        Unloaded += (_, _) => { if (DataContext is LibraryViewModel model) model.SetLibraryVisible(false); };
         _segmentNav = NavigationMotion.AttachHorizontalList(
             SegmentList,
             SegmentTrackHost,
@@ -35,10 +36,29 @@ public sealed partial class LibraryPage : Page
 
     private LibraryViewModel ViewModel => (LibraryViewModel)DataContext;
 
+    private async void OnAccountVerification(object sender, RoutedEventArgs args)
+    {
+        var vm = ViewModel;
+        if (XamlRoot is not { } root || vm.AccountVerification is not { } challenge) return;
+        var account = App.Services.BilibiliAccount;
+        var revision = account.AccountRevision;
+        var tab = vm.SelectedTab;
+        bool Current() => ReferenceEquals(vm, DataContext) && vm.SelectedTab == tab &&
+            ReferenceEquals(challenge, vm.AccountVerification) && !account.PrivateMode && account.AccountRevision == revision;
+        try
+        {
+            var dialog = new SiteVerificationDialog(App.Services, challenge, root);
+            if (await dialog.ShowAsync(this, Current) && IsLoaded && Current())
+                await vm.RetryVerifiedAccountAsync(challenge, revision);
+        }
+        catch (Exception) { if (IsLoaded && Current()) vm.ReportError("暂时无法打开 B 站验证页，请重试。"); }
+    }
+
     private async void OnLoaded(object sender, RoutedEventArgs e)
     {
         try
         {
+            ViewModel.SetLibraryVisible(true);
             if (SegmentList.SelectedIndex != ViewModel.SelectedTab)
                 SegmentList.SelectedIndex = Math.Clamp(ViewModel.SelectedTab, 0, 4);
             _segmentNav.Sync(animate: false);
@@ -115,7 +135,7 @@ public sealed partial class LibraryPage : Page
 
     private void UpdateHistorySelection()
     {
-        var count = HistoryGrid?.SelectedItems.Count ?? 0;
+        var count = HistoryGrid?.SelectedItems.OfType<HistoryEntry>().Count(item => item.AccountRevision == null) ?? 0;
         if (DeleteSelectedHistoryButton is null) return;
         DeleteSelectedHistoryButton.IsEnabled = count > 0;
         DeleteSelectedHistoryButton.Content = count == 0 ? "删除所选" : $"删除所选（{count}）";
@@ -136,13 +156,14 @@ public sealed partial class LibraryPage : Page
     {
         if (item.ContentTemplateRoot is not FrameworkElement content) return;
         if (content.FindName("HistoryCardMenu") is Button menu) menu.Visibility = editing ? Visibility.Collapsed : Visibility.Visible;
-        if (content.FindName("HistoryCardSelected") is Border badge) badge.Visibility = editing && selected ? Visibility.Visible : Visibility.Collapsed;
+        if (content.FindName("HistoryCardSelected") is Border badge)
+            badge.Visibility = editing && selected && item.Content is HistoryEntry { AccountRevision: null } ? Visibility.Visible : Visibility.Collapsed;
     }
 
     private async void OnDeleteSelectedHistoryClick(object sender, RoutedEventArgs e)
     {
         if (_dialogOpen) return;
-        var selected = HistoryGrid.SelectedItems.OfType<HistoryEntry>().ToArray();
+        var selected = HistoryGrid.SelectedItems.OfType<HistoryEntry>().Where(item => item.AccountRevision == null).ToArray();
         if (selected.Length == 0 || XamlRoot is null) return;
         _dialogOpen = true;
         try
@@ -182,7 +203,10 @@ public sealed partial class LibraryPage : Page
     private void OnHistoryMenuClick(object sender, RoutedEventArgs e)
     {
         if (sender is not Button { Tag: HistoryEntry entry } button || HistoryGrid.SelectionMode != ListViewSelectionMode.None) return;
-        if (entry.Kind == "Vod")
+        if (entry.AccountRevision != null)
+            ShowMenu(button, ("打开节目详情", () => ViewModel.OpenHistoryDetail(entry)),
+                ("查看 B 站历史", () => App.Window.OpenBilibiliLibrary(4)));
+        else if (entry.Kind == "Vod")
             ShowMenu(button, ("打开节目详情", () => ViewModel.OpenHistoryDetail(entry)),
                 ("已观看剧集", () => _ = ShowWatchedEpisodesAsync(entry)),
                 ("删除记录", () => ViewModel.DeleteHistoryCommand.Execute(entry)));
@@ -226,8 +250,10 @@ public sealed partial class LibraryPage : Page
 
     private void OnFavoriteMenuClick(object sender, RoutedEventArgs e)
     {
-        if (sender is Button { Tag: FavoriteEntry entry } button)
-            ShowMenu(button, ("移除收藏", () => ViewModel.RemoveFavoriteCommand.Execute(entry)));
+        if (sender is not Button { Tag: FavoriteEntry entry } button) return;
+        if (entry.AccountRevision != null)
+            ShowMenu(button, ("查看 B 站收藏", () => App.Window.OpenBilibiliLibrary(0)));
+        else ShowMenu(button, ("移除收藏", () => ViewModel.RemoveFavoriteCommand.Execute(entry)));
     }
 
     private void OnDownloadMenuClick(object sender, RoutedEventArgs e)

@@ -13,6 +13,8 @@ internal sealed class LinkSession(Stream stream, CancellationToken lifetime, Lin
     internal bool Bluetooth => Medium==LinkMedium.Bluetooth;
     internal bool Usb => Medium==LinkMedium.Usb;
     internal object CatalogStamp { get; } = new();
+    // In-process identity only. The pairing secret never leaves SiteLink.
+    internal object PairingStamp { get; set; } = new();
     internal CancellationToken Lifetime => _stop.Token;
     private readonly CancellationTokenSource _stop = CancellationTokenSource.CreateLinkedTokenSource(lifetime);
     private readonly SemaphoreSlim _writer = new(1, 1);
@@ -20,69 +22,122 @@ internal sealed class LinkSession(Stream stream, CancellationToken lifetime, Lin
     private readonly ConcurrentDictionary<long, TaskCompletionSource<JsonElement>> _pending = new();
     private long _sequence;
     private volatile Dictionary<string, bool> _sites = new(StringComparer.Ordinal);
+    private volatile HashSet<string> _playback = new(StringComparer.Ordinal);
+    private volatile HashSet<string> _interaction = new(StringComparer.Ordinal);
+    private volatile HashSet<string> _browseCards = new(StringComparer.Ordinal);
+    private volatile HashSet<string> _mediaRange = new(StringComparer.Ordinal);
     private int _closed;
     internal volatile bool Ready;
     private readonly SemaphoreSlim _syncSignal = new(0, 1);
-    private volatile TaskCompletionSource<JsonElement>? _syncReply;
+    private const int LibraryRequest = 1, ProgressRequest = 2;
+    private int _syncDemand;
+    private sealed record SyncWaiter(long Id, TaskCompletionSource<JsonElement> Reply);
+    private volatile SyncWaiter? _syncReply;
     private long _syncId;
-    internal LinkScope RemoteScopes { get; set; }
+    internal LinkSyncGrant SyncGrant { get; private set; }
     internal volatile string SyncStatus = "";
 
-    internal void RequestSync()
+    internal void NegotiateSync(LinkScope scopes, SyncDirection direction, JsonElement auth)
     {
-        if (_syncSignal.CurrentCount == 0)
-            try { _syncSignal.Release(); } catch (SemaphoreFullException) { }
+        SyncGrant = LinkSyncGrant.Negotiate(scopes, direction, auth);
+        SyncStatus = (scopes, direction, SyncGrant) switch
+        {
+            (LinkScope.None, _, _) => "在电脑上选择同步内容",
+            (_, SyncDirection.None, _) => "请选择同步方向",
+            (_, _, { Legacy: true, Direction: SyncDirection.None }) => "手机版本不支持单向同步，请更新手机应用。目录仍可使用。",
+            (_, _, { Direction: SyncDirection.None }) => "两端没有共同允许的方向，已暂停同步。请核对两端设置。",
+            (_, _, { Scopes: LinkScope.None }) => "请在手机上也开启对应类别",
+            _ => LinkSyncGrant.Label(SyncGrant.Direction) + " · 准备同步"
+        };
     }
 
-    internal async Task SynchronizeAsync(LinkSync sync, LinkScope scopes, string binding)
+    internal void RequestSync() => SignalSync(LibraryRequest);
+
+    internal void RequestProgress()
+    {
+        if (SyncGrant is not { History: true }) return;
+        if (SyncGrant.Progress) SignalSync(ProgressRequest);
+        else if (SyncGrant.Scopes == LinkScope.History) RequestSync();
+    }
+
+    private void SignalSync(int demand)
+    {
+        // Preserve manual requests arriving during a seek burst. Exactly one
+        // worker consumes the signal and all flags accumulated until then.
+        if (Interlocked.Or(ref _syncDemand, demand) == 0) _syncSignal.Release();
+    }
+
+    internal async Task SynchronizeAsync(LinkSync sync, string binding)
     {
         var token = _stop.Token;
-        if (scopes == 0) { SyncStatus = "在电脑上选择同步内容"; return; }
-        scopes &= RemoteScopes;
-        if (scopes == 0) { SyncStatus = "请在安卓端也开启对应类别"; return; }
-        var sendRows = true;
-        var requestRows = true;
+        var grant = SyncGrant;
+        if (!grant.Enabled) return;
+        var label = LinkSyncGrant.Label(grant.Direction);
+        var sendRows = grant.Send;
+        var requestRows = grant.Receive;
         var previousPending = int.MaxValue;
         var burst = 0;
+        var progress = false;
+        var resumePages = false;
+        var nextSweep = Environment.TickCount64 + 30_000;
         int updatedDesktop = 0, updatedPhone = 0, waiting = 0;
         while (!token.IsCancellationRequested)
         {
             var advance = false;
             try
             {
-                SyncStatus = "正在核对两台设备的记录…";
-                var rows = sendRows ? await sync.SnapshotAsync(scopes, token).ConfigureAwait(false) : new List<SyncItem>();
+                var scopes = progress ? LinkScope.History : grant.Scopes;
+                var send = progress ? grant.Send : sendRows;
+                var receive = progress ? grant.Receive : requestRows;
+                if (!progress) SyncStatus = label + " · 正在核对…";
+                var rows = !send ? new List<SyncItem>() : progress
+                    ? await sync.ProgressSnapshotAsync(binding, token).ConfigureAwait(false)
+                    : await sync.SnapshotAsync(scopes, token).ConfigureAwait(false);
                 using var timeout = CancellationTokenSource.CreateLinkedTokenSource(token);
-                timeout.CancelAfter(TimeSpan.FromSeconds(Bluetooth ? 45 : 25));
+                timeout.CancelAfter(TimeSpan.FromSeconds(progress ? (Bluetooth ? 20 : 9) : (Bluetooth ? 45 : 25)));
                 var id = Interlocked.Increment(ref _syncId);
                 var reply = new TaskCompletionSource<JsonElement>(TaskCreationOptions.RunContinuationsAsynchronously);
-                _syncReply = reply;
-                await SendAsync(new { kind = "sync", id, scopes = (int)scopes, clock = DateTimeOffset.UtcNow.ToUnixTimeMilliseconds(), skipReplyRows = !requestRows, rows }, timeout.Token).ConfigureAwait(false);
+                _syncReply = new(id, reply);
+                var clock = DateTimeOffset.UtcNow.ToUnixTimeMilliseconds();
+                object message = progress
+                    ? new { kind = "sync", id, scopes = (int)scopes, syncDirection = (int)grant.Direction, clock, skipReplyRows = !receive, rows, progress = true }
+                    : grant.Legacy
+                        ? new { kind = "sync", id, scopes = (int)scopes, clock, skipReplyRows = !receive, rows }
+                        : new { kind = "sync", id, scopes = (int)scopes, syncDirection = (int)grant.Direction, clock, skipReplyRows = !receive, rows };
+                await SendAsync(message, timeout.Token).ConfigureAwait(false);
                 var frame = await reply.Task.WaitAsync(timeout.Token).ConfigureAwait(false);
+                timeout.Token.ThrowIfCancellationRequested();
                 if (frame.String("error") != "") throw new InvalidDataException("手机同步处理失败，将重新核对。");
-                if (frame.GetProperty("scopes").GetInt32() != (int)scopes) throw new InvalidDataException("同步范围已变化。");
+                grant.CheckReply(frame, receive, progress);
                 var phone = Math.Clamp(frame.GetProperty("applied").GetInt32(), 0, LinkSyncPolicy.Limit);
                 var phoneDeferred = Math.Clamp(frame.GetProperty("deferred").GetInt32(), 0, LinkSyncPolicy.Limit);
                 var phonePending = frame.TryGetProperty("remaining", out var remaining) && remaining.TryGetInt32(out var n) ? Math.Clamp(n,0,100_000) : 0;
                 var phoneExcluded = frame.TryGetProperty("excluded", out var excluded) && excluded.TryGetInt32(out var e) ? Math.Clamp(e,0,100_000) : 0;
                 var paged = frame.TryGetProperty("paged", out var flag) && flag.ValueKind == JsonValueKind.True;
-                var (count, deferred) = await sync.MergeAsync(scopes, rows, frame, token, binding).ConfigureAwait(false);
+                // An outbound-only round can remember delivered digests, never merge a reply.
+                var (count, deferred) = await sync.MergeAsync(receive ? scopes : LinkScope.None,
+                    rows, frame, token, binding, progress).ConfigureAwait(false);
                 token.ThrowIfCancellationRequested();
-                if (sendRows) sync.Delivered(rows);
-                updatedDesktop += count;
-                updatedPhone += phone;
-                waiting += deferred + phoneDeferred;
-                var pending = sync.PendingBatch + phonePending;
-                SyncStatus = $"{DateTime.Now:HH:mm:ss} 已同步 · 电脑更新 {updatedDesktop} 条 · 手机更新 {updatedPhone} 条" +
-                    (waiting == 0 ? "" : $" · {waiting} 条等待仓库匹配、网络或容量恢复") +
-                    (pending == 0 ? "" : $" · {pending} 条待后续分批核对") +
-                    (sync.Excluded + phoneExcluded == 0 ? "" : $" · {sync.Excluded + phoneExcluded} 条不符合安全同步范围");
-                // Older peers report a rotating queue. Only drain bounded, shrinking
-                // sweeps, and stop asking a finished side to repeat its first page.
-                advance = paged && pending > 0 && pending < previousPending && ++burst < 32;
-                previousPending = pending;
-                sendRows = sync.PendingBatch > 0;
-                requestRows = phonePending > 0;
+                if (!progress)
+                {
+                    if (send) sync.Delivered(rows);
+                    updatedDesktop += count;
+                    updatedPhone += phone;
+                    waiting += deferred + phoneDeferred;
+                    var pending = (grant.Send ? sync.PendingBatch : 0) + phonePending;
+                    SyncStatus = $"{label} · {DateTime.Now:HH:mm:ss} 已同步" +
+                        (grant.Receive ? $" · 电脑更新 {updatedDesktop} 条" : "") +
+                        (grant.Send ? $" · 手机更新 {updatedPhone} 条" : "") +
+                        (waiting == 0 ? "" : $" · {waiting} 条等待仓库匹配、网络或容量恢复") +
+                        (pending == 0 ? "" : $" · {pending} 条待后续分批核对") +
+                        (sync.Excluded + phoneExcluded == 0 ? "" : $" · {sync.Excluded + phoneExcluded} 条不符合安全同步范围");
+                    // Older peers report a rotating queue. Only drain bounded, shrinking
+                    // sweeps, and stop asking a finished side to repeat its first page.
+                    advance = paged && pending > 0 && pending < previousPending && ++burst < 32;
+                    previousPending = pending;
+                    sendRows = grant.Send && sync.PendingBatch > 0;
+                    requestRows = grant.Receive && phonePending > 0;
+                }
             }
             catch (OperationCanceledException) when (!token.IsCancellationRequested)
             {
@@ -110,16 +165,35 @@ internal sealed class LinkSession(Stream stream, CancellationToken lifetime, Lin
                 Diagnostics.Log($"联动同步失败: {ex.GetType().Name}");
             }
             finally { _syncReply = null; }
+            if (resumePages)
+            {
+                progress = resumePages = false;
+                continue;
+            }
             if (advance)
             {
                 await Task.Delay(Bluetooth ? 500 : 250, token).ConfigureAwait(false);
+                if ((Volatile.Read(ref _syncDemand) & ProgressRequest) != 0 && _syncSignal.Wait(0))
+                {
+                    var demand = Interlocked.Exchange(ref _syncDemand, 0);
+                    if ((demand & LibraryRequest) != 0) RequestSync();
+                    progress = resumePages = true;
+                }
                 continue;
             }
-            sendRows = requestRows = true;
+            sendRows = grant.Send;
+            requestRows = grant.Receive;
             previousPending = int.MaxValue;
             burst = updatedDesktop = updatedPhone = waiting = 0;
-            if (await _syncSignal.WaitAsync(TimeSpan.FromSeconds(30), token).ConfigureAwait(false))
-                await Task.Delay(250, token).ConfigureAwait(false);
+            if (!progress) nextSweep = Environment.TickCount64 + 30_000;
+            progress = false;
+            var wait = (int)Math.Clamp(nextSweep - Environment.TickCount64, 0, 30_000);
+            if (await _syncSignal.WaitAsync(wait, token).ConfigureAwait(false))
+            {
+                await Task.Delay(Bluetooth ? 350 : 180, token).ConfigureAwait(false);
+                progress = Interlocked.Exchange(ref _syncDemand, 0) == ProgressRequest &&
+                    Environment.TickCount64 < nextSweep;
+            }
         }
     }
 
@@ -128,17 +202,41 @@ internal sealed class LinkSession(Stream stream, CancellationToken lifetime, Lin
     internal bool Supports(string digest, bool search) => Ready && !_stop.IsCancellationRequested &&
         _sites.TryGetValue(digest, out var available) && (!search || available);
 
+    internal bool SupportsPlayback(string digest) => Supports(digest,false) && _playback.Contains(digest);
+    internal bool SupportsRange(string digest) => !Bluetooth && SupportsPlayback(digest) && _mediaRange.Contains(digest);
+    internal bool SupportsInteraction(string digest) => Supports(digest,false) && _interaction.Contains(digest);
+    private bool PhoneEntry { get; set; }
+    internal bool SupportsPhoneEntry(string digest) => PhoneEntry && SupportsInteraction(digest);
+    internal bool SupportsBrowseCards(string digest) => Supports(digest,false) && _browseCards.Contains(digest);
+
     internal void SetSites(JsonElement frame)
     {
         var list = frame.GetProperty("sites");
         if (list.GetArrayLength() > 4096) throw new InvalidDataException("站点数量超限。");
         var sites = new Dictionary<string, bool>(StringComparer.Ordinal);
+        var playback = new HashSet<string>(StringComparer.Ordinal);
+        var interaction = new HashSet<string>(StringComparer.Ordinal);
+        var browseCards = new HashSet<string>(StringComparer.Ordinal);
+        var mediaRange = new HashSet<string>(StringComparer.Ordinal);
         foreach (var item in list.EnumerateArray())
         {
             var digest = item.String("hash");
             if (!LinkWire.IsKey(digest) || !sites.TryAdd(digest, item.GetProperty("search").GetBoolean()))
                 throw new InvalidDataException("站点标识重复或无效。");
+            if (item.TryGetProperty("playback",out var capability) && capability.ValueKind == JsonValueKind.True)
+                playback.Add(digest);
+            if (item.TryGetProperty("interaction",out var action) && action.ValueKind == JsonValueKind.True)
+                interaction.Add(digest);
+            if (item.TryGetProperty("browseCards",out var browse) && browse.ValueKind == JsonValueKind.True)
+                browseCards.Add(digest);
+            if (!Bluetooth && playback.Contains(digest) && item.TryGetProperty("mediaRange",out var range) &&
+                range.ValueKind == JsonValueKind.True) mediaRange.Add(digest);
         }
+        PhoneEntry = frame.TryGetProperty("phoneEntry",out var local) && local.ValueKind == JsonValueKind.True;
+        _interaction = interaction;
+        _browseCards = browseCards;
+        _mediaRange = mediaRange;
+        _playback = playback;
         _sites = sites;
     }
 
@@ -168,10 +266,17 @@ internal sealed class LinkSession(Stream stream, CancellationToken lifetime, Lin
             switch (frame.String("kind"))
             {
                 case "syncNow":
-                    RequestSync();
+                    if (frame.TryGetProperty("progress", out var progress))
+                    {
+                        if (!SyncGrant.Progress || progress.ValueKind != JsonValueKind.True)
+                            throw new InvalidDataException("播放进度同步未获授权。");
+                        RequestProgress();
+                    }
+                    else RequestSync();
                     break;
                 case "synced":
-                    if (frame.GetProperty("id").GetInt64() == Interlocked.Read(ref _syncId)) _syncReply?.TrySetResult(frame);
+                    if (_syncReply is { } waiter && frame.GetProperty("id").GetInt64() == waiter.Id)
+                        waiter.Reply.TrySetResult(frame);
                     break;
                 case "ping":
                     await SendAsync(new { kind = "pong" }, token).ConfigureAwait(false);
@@ -186,13 +291,33 @@ internal sealed class LinkSession(Stream stream, CancellationToken lifetime, Lin
     }
 
     internal async Task<JsonElement> QueryAsync(string hash, string op, string value, int page,
-        IReadOnlyDictionary<string, string>? filters, CancellationToken token)
+        IReadOnlyDictionary<string, string>? filters, CancellationToken token, string? card = null, bool phoneEntry = false)
     {
-        if (!Supports(hash, op == "search")) throw Unavailable();
-        if (value.Length > 8192 || page is <= 0 or > 100000 || filters?.Count > 32)
+        bool Available() => Supports(hash, op == "search") &&
+            (op != "range" || SupportsRange(hash)) &&
+            (op != "play" || SupportsPlayback(hash)) && (op != "action" || SupportsInteraction(hash)) &&
+            (op != "folder" && card == null || SupportsBrowseCards(hash)) &&
+            (!phoneEntry || op == "action" && SupportsPhoneEntry(hash));
+        if (!Available()) throw Unavailable();
+        if (op is not ("home" or "category" or "detail" or "search" or "play" or "action" or "folder" or "range") ||
+            value.Length > 8192 || value.Any(char.IsControl) || page is <= 0 or > 100000 || filters?.Count > 32 ||
+            filters?.Any(pair => pair.Key.Length is 0 or > 128 || pair.Key.Any(char.IsControl) ||
+                pair.Value.Length > 2048 || pair.Value.Any(char.IsControl)) == true ||
+            card != null && (op != "detail" || page != 1 || filters != null || !LinkEpisode.ValidHandle(card)) ||
+            op == "folder" && filters != null ||
+            op == "range" && (page != 1 || !LinkRangeMedia.ValidWindow(filters)) ||
+            op is "action" or "play" or "folder" or "range" && !LinkEpisode.ValidHandle(value))
             throw new InvalidDataException("联动请求参数超限。");
+        if (op == "action" && filters is { Count: > 0 })
+        {
+            filters = new Dictionary<string,string>(filters,StringComparer.Ordinal);
+            if (!LinkForm.CanSend(filters))
+                throw Unavailable("表单字段、确认状态或输入内容不适合转发，请在手机核对。内容未发送。");
+        }
+        if (phoneEntry && (page != 1 || filters is not { Count: 1 } || !LinkForm.CanSend(filters)))
+            throw Unavailable("接力只允许发送本次确认，请重新打开本站。");
         using var timeout = CancellationTokenSource.CreateLinkedTokenSource(token, _stop.Token);
-        timeout.CancelAfter(TimeSpan.FromSeconds(Bluetooth ? 40 : 24));
+        timeout.CancelAfter(TimeSpan.FromSeconds(phoneEntry ? 130 : Bluetooth ? 40 : 24));
         var id = Interlocked.Increment(ref _sequence);
         var reply = new TaskCompletionSource<JsonElement>(TaskCreationOptions.RunContinuationsAsynchronously);
         var held = false;
@@ -201,15 +326,33 @@ internal sealed class LinkSession(Stream stream, CancellationToken lifetime, Lin
             await _capacity.WaitAsync(timeout.Token).ConfigureAwait(false);
             held = true;
             _pending[id] = reply;
-            await SendAsync(new { kind = "query", id, hash, op, value, page, filters }, timeout.Token).ConfigureAwait(false);
+            object query = phoneEntry ? new { kind = "query", id, hash, op, value, page, filters, phoneEntry = true }
+                : card == null ? new { kind = "query", id, hash, op, value, page, filters }
+                : new { kind = "query", id, hash, op, value, page, filters, card };
+            await SendAsync(query, timeout.Token).ConfigureAwait(false);
             var response = await reply.Task.WaitAsync(timeout.Token).ConfigureAwait(false);
             timeout.Token.ThrowIfCancellationRequested();
-            if (response.String("hash") != hash || !Supports(hash, op == "search")) throw Unavailable();
+            if (response.String("hash") != hash || !Available()) throw Unavailable();
+            if (op == "play" && response.String("error") == "episode-expired")
+                throw new SiteUnavailableException("手机上的分集已过期，请重新打开详情。","link-episode-expired");
             if (response.String("error").Length != 0)
                 throw Unavailable(response.String("error") switch
                 {
+                    "bili-verification" => "请在手机的「站点解析深度联动」中完成 B 站验证，再回来重试。若提示已过期，请重新发起原操作。",
+                    "bili-local" => "请在手机上打开原站点，核对本站的 B 站授权并完成人工验证后重试。",
+                    "bili-expired" => "手机上的 B 站登录已失效，请在手机重新登录并核对本站授权后重试。",
+                    "bili-denied" => "手机当前的 B 站账号没有这项权限，请在手机核对账号和内容权限，或更换可用的线路。",
                     "unsupported" => "手机暂时无法读取这个站点，请在手机上检查仓库和目录权限。",
                     "timeout" => "手机读取超时，请检查站点网络后重试。",
+                    "network" => "手机访问站点时网络异常，请检查手机网络或稍后重试。",
+                    "expired" => op == "action" ? "菜单或授权已过期，请重新打开本站。" : "站点或分集已过期，请刷新当前页面。",
+                    "media" when Bluetooth => "这条线路依赖手机取流。请改用数据线或局域网，并在手机为本站允许媒体转发。",
+                    "media" when !SupportsRange(hash) => "请在手机仓库管理中为本站允许媒体转发，或改选公开线路。",
+                    "media" => "当前媒体无法按分段文件转发，请在手机播放或更换线路。",
+                    "interaction" => "请在手机首页点顶部站点名，选同一仓库和站点，完成扫码或确认后回电脑刷新本站。",
+                    "interaction-permission" => "请在手机「片源管理」展开仓库，核对本站的「允许电脑交互」。没有该选项时请在手机本站操作。",
+                    "confirmation" => "此操作需要先勾选确认，不能自动执行。",
+                    "phone" => "请在手机首页点顶部站点名，选同一仓库和站点，完成账号输入或原生窗口操作。核对结果后回电脑刷新本站，避免重复提交。",
                     "large" => "站点单页数据过大，请换一个分类或缩小搜索范围。",
                     "permission" => "手机未授予读取权限，请在手机上允许后重试。",
                     "debug" => "手机数据线调试未授权或已断开，请核对 USB 调试授权。",
@@ -217,10 +360,14 @@ internal sealed class LinkSession(Stream stream, CancellationToken lifetime, Lin
                     "certificate" => "证书校验失败，请重新核对绑定关系。",
                     _ => "手机未能读取目录，请先在手机上检查该站点。"
                 });
-            return response.GetProperty("data");
+            if (!response.TryGetProperty("data",out var payload) || payload.ValueKind != JsonValueKind.Object)
+                throw Unavailable("手机未返回有效数据，请重新打开本站。");
+            return payload;
         }
         catch (OperationCanceledException) when (!token.IsCancellationRequested)
         {
+            if (phoneEntry) throw Unavailable("未收到手机接力回执。请在手机核对，本次请求不会自动重发。");
+            if (op == "action" && held) throw Unavailable("未收到操作回执，请在手机查看是否已生效，避免重复提交。");
             throw Unavailable(_stop.IsCancellationRequested ? "手机已断开，请恢复连接后重试。" : "手机读取超时，请重试。");
         }
         catch (Exception ex) when (ex is IOException or ObjectDisposedException) { throw Unavailable(); }

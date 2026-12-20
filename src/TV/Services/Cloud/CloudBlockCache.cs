@@ -27,6 +27,7 @@ internal sealed class CloudBlockCache : IDisposable
         private readonly List<TaskCompletionSource<bool>> _waiters = [];
         public byte[] Buffer { get; }
         public int ExpectedLength { get; }
+        public int FirstOffset { get; }
         public long BlockIndex { get; }
         public bool IsPrefetch { get; }
         public long LastAccessTick;
@@ -37,14 +38,17 @@ internal sealed class CloudBlockCache : IDisposable
         private bool _sharedWithClient;
         private Exception? _error;
 
-        public ProgressiveBlock(long blockIndex, int expectedLength, bool isPrefetch = false, byte[]? recycledBuffer = null)
+        public ProgressiveBlock(long blockIndex, int expectedLength, bool isPrefetch = false, byte[]? recycledBuffer = null,
+            int firstOffset = 0)
         {
             BlockIndex = blockIndex;
             ExpectedLength = expectedLength;
+            if (firstOffset < 0 || firstOffset > expectedLength) throw new ArgumentOutOfRangeException(nameof(firstOffset));
+            _written = FirstOffset = firstOffset;
             IsPrefetch = isPrefetch;
-            Buffer = recycledBuffer is not null && recycledBuffer.Length == expectedLength
+            Buffer = recycledBuffer is not null && recycledBuffer.Length == expectedLength - firstOffset
                 ? recycledBuffer
-                : GC.AllocateUninitializedArray<byte>(expectedLength);
+                : GC.AllocateUninitializedArray<byte>(expectedLength - firstOffset);
             LastAccessTick = Environment.TickCount64;
         }
 
@@ -68,10 +72,10 @@ internal sealed class CloudBlockCache : IDisposable
             lock (_sync)
             {
                 bytes = default;
-                if (_recycled || _error is not null || length > _written - offset) return false;
+                if (_recycled || _error is not null || offset < FirstOffset || length < 0 || length > _written - offset) return false;
                 // Appends only touch unwritten bytes. A response can outlive cache eviction.
                 _sharedWithClient = true;
-                bytes = Buffer.AsMemory(offset, length);
+                bytes = Buffer.AsMemory(offset - FirstOffset, length);
                 return true;
             }
         }
@@ -81,11 +85,11 @@ internal sealed class CloudBlockCache : IDisposable
             lock (_sync)
             {
                 bytes = default;
-                if (_recycled || _error is not null || offset < 0 || maxLength <= 0) return false;
+                if (_recycled || _error is not null || offset < FirstOffset || maxLength <= 0) return false;
                 var available = Math.Min(maxLength, _written - offset);
                 if (available <= 0) return false;
                 _sharedWithClient = true;
-                bytes = Buffer.AsMemory(offset, available);
+                bytes = Buffer.AsMemory(offset - FirstOffset, available);
                 return true;
             }
         }
@@ -98,7 +102,7 @@ internal sealed class CloudBlockCache : IDisposable
                 var copy = Math.Min(data.Length, ExpectedLength - _written);
                 if (copy > 0)
                 {
-                    data[..copy].CopyTo(Buffer.AsSpan(_written, copy));
+                    data[..copy].CopyTo(Buffer.AsSpan(_written - FirstOffset, copy));
                     _written += copy;
                 }
                 if (_waiters.Count > 0)
@@ -146,6 +150,7 @@ internal sealed class CloudBlockCache : IDisposable
 
         public async ValueTask<int> ReadAsync(int offsetInBlock, Memory<byte> destination, CancellationToken token)
         {
+            ArgumentOutOfRangeException.ThrowIfLessThan(offsetInBlock, FirstOffset);
             if (destination.Length == 0) return 0;
             Volatile.Write(ref LastAccessTick, Environment.TickCount64);
             while (true)
@@ -159,7 +164,7 @@ internal sealed class CloudBlockCache : IDisposable
                     {
                         var count = Math.Min(available, destination.Length);
                         _activeReaders++;
-                        try { Buffer.AsMemory(offsetInBlock, count).CopyTo(destination); }
+                        try { Buffer.AsMemory(offsetInBlock - FirstOffset, count).CopyTo(destination); }
                         finally { _activeReaders--; }
                         return count;
                     }
@@ -180,6 +185,9 @@ internal sealed class CloudBlockCache : IDisposable
 
     private readonly HttpClient _http;
     private readonly SemaphoreSlim _providerGate;
+    private readonly WebDavRanges.Version? _webDavVersion;
+    private readonly Uri? _webDavValidatorOrigin;
+    private readonly SemaphoreSlim? _webDavGate;
     private readonly Func<CancellationToken, Task<CloudPlayResult>>? _refresh;
     private readonly Action<Uri, IReadOnlyDictionary<string, string>, CloudPlayResult?>? _onUpstreamUpdated;
     private readonly CancellationTokenSource _lifetime;
@@ -191,6 +199,7 @@ internal sealed class CloudBlockCache : IDisposable
 
     private CancellationTokenSource _prefetchCts;
     private long _lastDemandBlock = -1;
+    private long _webDavDemandEnd = -1;
     private int _lastDemandOffsetInBlock;
     private int _prefetchCancellations;
     private int _inflightPrefetches;
@@ -246,15 +255,22 @@ internal sealed class CloudBlockCache : IDisposable
         CancellationToken parentToken,
         NetworkThroughputMeter? throughput = null,
         int maxCacheBytes = DefaultMaxCacheBytes,
-        bool boundedVideo = false, bool reserveProbe = false)
+        bool boundedVideo = false, bool reserveProbe = false, WebDavRanges.Version? webDavVersion = null)
     {
         _http = http;
         _upstream = new UpstreamState(originUri, resolvedUri, headers, entityTag);
         _totalLength = totalLength;
         _contentType = contentType;
-        _blockSize = Math.Clamp(blockSize, 512 * 1024, 4 * 1024 * 1024);
+        // The initial upstream Range and all subsequent offsets share this size.
+        _blockSize = Math.Clamp(blockSize, 512 * 1024, CloudReadAhead.MaxChunkMiB * CloudReadAhead.MiB);
         _maxBlocks = Math.Clamp(maxCacheBytes / _blockSize, 4, 128);
-        _maxThreads = Math.Clamp(maxThreads, 1, 6);
+        _maxThreads = Math.Clamp(maxThreads, 1, CloudReadAhead.MaxConnections);
+        _webDavVersion = webDavVersion;
+        if (webDavVersion != null)
+        {
+            _webDavValidatorOrigin = resolvedUri;
+            _webDavGate = new(_maxThreads, _maxThreads);
+        }
         _throughput = throughput;
         _activeThreads = _maxThreads;
         if (boundedVideo)
@@ -281,7 +297,7 @@ internal sealed class CloudBlockCache : IDisposable
     internal long GetCachedBytes()
     {
         long bytes = 0;
-        foreach (var block in _blocks.Values) bytes += block.Written;
+        foreach (var block in _blocks.Values) bytes += block.Written - block.FirstOffset;
         return bytes;
     }
 
@@ -303,7 +319,7 @@ internal sealed class CloudBlockCache : IDisposable
         {
             if (_blocks.TryRemove(key, out var block))
             {
-                freed += block.Written;
+                freed += block.Written - block.FirstOffset;
                 removed++;
             }
         }
@@ -355,6 +371,7 @@ internal sealed class CloudBlockCache : IDisposable
         for (var idx = demandBlock; idx <= maxBlock && idx <= demandBlock + 32; idx++)
         {
             if (!_blocks.TryGetValue(idx, out var block) || block.Error is not null) break;
+            if (block.FirstOffset > (idx == demandBlock ? offsetInBlock : 0)) break;
             var written = block.Written;
             if (idx == demandBlock)
             {
@@ -417,30 +434,37 @@ internal sealed class CloudBlockCache : IDisposable
             _ = GetOrStartBlock(blockIndex + 1, isDemand: false);
     }
 
-    public void SeedFromStream(long blockIndex, Stream initialStream, int expectedLength, IDisposable responseOwner)
+    public void SeedFromStream(long blockIndex, Stream initialStream, int expectedLength, IDisposable responseOwner,
+        int firstOffset = 0, int? seedEnd = null)
     {
         if (Volatile.Read(ref _disposed) != 0 || expectedLength <= 0)
         {
             responseOwner.Dispose();
             return;
         }
-        var block = new ProgressiveBlock(blockIndex, expectedLength, isPrefetch: false);
+        var block = new ProgressiveBlock(blockIndex, expectedLength, firstOffset: firstOffset);
         if (!_blocks.TryAdd(blockIndex, block))
         {
             responseOwner.Dispose();
             return;
         }
-        _ = PumpInitialBlockAsync(block, initialStream, responseOwner);
+        _ = PumpInitialBlockAsync(block, initialStream, responseOwner, seedEnd);
     }
 
-    private async Task PumpInitialBlockAsync(ProgressiveBlock block, Stream source, IDisposable owner)
+    private async Task PumpInitialBlockAsync(ProgressiveBlock block, Stream source, IDisposable owner, int? seedEnd)
     {
         try
         {
             using (owner)
             await using (source.ConfigureAwait(false))
-                await PumpStreamIntoBlockAsync(source, block, _throughput, _lifetimeToken).ConfigureAwait(false);
-            block.Complete();
+            {
+                if (_webDavGate != null) await _webDavGate.WaitAsync(_lifetimeToken).ConfigureAwait(false);
+                try { await PumpStreamIntoBlockAsync(source, block, _throughput, _lifetimeToken, seedEnd).ConfigureAwait(false); }
+                finally { _webDavGate?.Release(); }
+            }
+            if (block.Written < block.ExpectedLength)
+                await FetchBlockAsync(block.BlockIndex, block, isDemand: true, _lifetimeToken).ConfigureAwait(false);
+            else block.Complete();
         }
         catch (Exception ex) when (!_lifetimeToken.IsCancellationRequested &&
             ex is IOException or HttpRequestException or OperationCanceledException)
@@ -459,7 +483,8 @@ internal sealed class CloudBlockCache : IDisposable
     {
         if (IsDisposed || _totalLength <= 0 || byteOffset < 0 || byteOffset >= _totalLength) return false;
         var blockIndex = byteOffset / _blockSize;
-        return _blocks.TryGetValue(blockIndex, out var block) && block.Error is null;
+        return _blocks.TryGetValue(blockIndex, out var block) && block.Error is null &&
+            block.FirstOffset <= byteOffset % _blockSize && (_webDavVersion == null || byteOffset % _blockSize < block.Written);
     }
 
     internal List<ReadOnlyMemory<byte>>? TryGetCachedRange(long start, long endInclusive)
@@ -513,11 +538,15 @@ internal sealed class CloudBlockCache : IDisposable
     {
         Volatile.Write(ref _lastDemandOffsetInBlock, Math.Max(0, offsetInBlock));
         var previous = Interlocked.Exchange(ref _lastDemandBlock, blockIndex);
+        if (_webDavVersion != null && previous != blockIndex) Volatile.Write(ref _webDavDemandEnd, -1);
         if (previous < 0) return;
         var lastBlockIndex = _totalLength > 0 ? (_totalLength - 1) / _blockSize : 0;
         // Do NOT wipe startup block 1 prefetch when an MP4 demuxer probes the tail moov atom at file open.
         var isInitialMoovProbe = previous <= 1 && blockIndex >= lastBlockIndex - 1 && lastBlockIndex > 4;
-        if (Math.Abs(blockIndex - previous) > 3 && !isInitialMoovProbe)
+        var movedWindow = _webDavVersion != null && (blockIndex < previous || blockIndex > previous + 1) &&
+            (!_blocks.TryGetValue(blockIndex, out var available) || available.FirstOffset > offsetInBlock ||
+                available.Written <= offsetInBlock);
+        if ((Math.Abs(blockIndex - previous) > 3 || movedWindow) && !isInitialMoovProbe)
             CancelStalePrefetches();
     }
 
@@ -590,33 +619,41 @@ internal sealed class CloudBlockCache : IDisposable
     {
         if (isDemand && !probe) NotifyDemandBlock(blockIndex, offsetInBlock);
 
-        if (_blocks.TryGetValue(blockIndex, out var existing))
+        while (true)
         {
-            if (existing.Error is null)
+            if (_blocks.TryGetValue(blockIndex, out var existing))
             {
-                Volatile.Write(ref existing.LastAccessTick, Environment.TickCount64);
-                return existing;
+                // A WebDAV seek starts at the actual byte requested. A later
+                // backward seek cannot read the omitted prefix. Keep readers
+                // of the original slice alive while publishing a replacement.
+                var distant = _webDavVersion != null && isDemand && !probe && existing.IsPrefetch &&
+                    offsetInBlock > existing.Written + WebDavRanges.ProbeSize;
+                if (existing.Error is null && !distant && (!isDemand || existing.FirstOffset <= offsetInBlock))
+                {
+                    Volatile.Write(ref existing.LastAccessTick, Environment.TickCount64);
+                    return existing;
+                }
+                if (!_blocks.TryRemove(new KeyValuePair<long, ProgressiveBlock>(blockIndex, existing))) continue;
+                if (distant) CancelStalePrefetches();
             }
-            _blocks.TryRemove(new KeyValuePair<long, ProgressiveBlock>(blockIndex, existing));
-        }
 
-        var blockStart = blockIndex * _blockSize;
-        var expected = (int)Math.Min(_blockSize, _totalLength - blockStart);
-        var created = new ProgressiveBlock(blockIndex, expected, isPrefetch: !isDemand, TryRentRecycledBuffer(expected));
-        var actual = _blocks.GetOrAdd(blockIndex, created);
-        if (ReferenceEquals(actual, created))
-        {
+            var expected = (int)Math.Min(_blockSize, _totalLength - blockIndex * _blockSize);
+            var firstOffset = _webDavVersion != null && isDemand ? offsetInBlock : 0;
+            var created = new ProgressiveBlock(blockIndex, expected, !isDemand,
+                firstOffset == 0 ? TryRentRecycledBuffer(expected) : null, firstOffset);
+            if (!_blocks.TryAdd(blockIndex, created))
+            {
+                ReturnUnusedBuffer(created.Buffer);
+                continue;
+            }
+
             // An ahead-of-playback fill must not evict the reader's active interval.
             var cursor = Volatile.Read(ref _lastDemandBlock);
             EvictIfNeeded(isDemand && !probe || cursor < 0 ? blockIndex : cursor);
             var fetchToken = isDemand ? _lifetimeToken : CurrentPrefetchToken();
             _ = FetchBlockAsync(blockIndex, created, isDemand, fetchToken);
+            return created;
         }
-        else
-        {
-            ReturnUnusedBuffer(created.Buffer);
-        }
-        return actual;
     }
 
     internal static int ForwardBlocks(double targetSeconds, double rate, int size, int capacity, bool measuredVideo)
@@ -650,6 +687,7 @@ internal sealed class CloudBlockCache : IDisposable
                         Math.Min(targetSec * 0.7,lookahead * (double)_blockSize / effectiveBitrate * 0.85));
         }
         var inflight = Volatile.Read(ref _inflightPrefetches);
+        if (_webDavVersion != null) prefetchLimit = Math.Min(prefetchLimit, _maxThreads - 1);
         // VLC may first inspect the MP4 trailer on *reopen*. Piggyback on
         // one spare prefetch slot only after contiguous video is buffered.
         // Never compete with a cold start, an interactive seek or a single reader.
@@ -705,9 +743,15 @@ internal sealed class CloudBlockCache : IDisposable
         var blockEnd = blockStart + block.ExpectedLength - 1;
 
         var acquired = false;
+        var davAcquired = false;
         if (!isDemand) Interlocked.Increment(ref _inflightPrefetches);
         try
         {
+            if (_webDavGate != null)
+            {
+                await _webDavGate.WaitAsync(token).ConfigureAwait(false);
+                davAcquired = true;
+            }
             var maxAttempts = isDemand ? 4 : 3;
             var redirectCount = 0;
             for (var attempt = 0; attempt < maxAttempts; attempt++)
@@ -731,7 +775,7 @@ internal sealed class CloudBlockCache : IDisposable
                         return;
                     }
 
-                    using var headerDeadline = CancellationTokenSource.CreateLinkedTokenSource(token);
+                    using var headerDeadline = CancellationTokenSource.CreateLinkedTokenSource(token, CloudMediaCredentials.Lifetime(currentHeaders));
                     headerDeadline.CancelAfter(HeaderTimeout);
 
                     using var request = new HttpRequestMessage(HttpMethod.Get, currentUri);
@@ -739,7 +783,14 @@ internal sealed class CloudBlockCache : IDisposable
                         if (!name.Equals("Host", StringComparison.OrdinalIgnoreCase) && !name.Equals("Range", StringComparison.OrdinalIgnoreCase))
                             request.Headers.TryAddWithoutValidation(name, value);
                     request.Headers.Range = new RangeHeaderValue(blockStart + offset, blockEnd);
-                    if (upstream.EntityTag is { IsWeak: false })
+                if (_webDavVersion != null)
+                {
+                    // Rotating CDN targets may return a matching entity. Compare
+                    // it locally without forwarding another authority's validator.
+                    if (MediaRequestHeaders.SameOrigin(_webDavValidatorOrigin!, currentUri))
+                        request.Headers.IfRange = _webDavVersion.Condition;
+                }
+                else if (upstream.EntityTag is { IsWeak: false })
                         request.Headers.IfRange = new RangeConditionHeaderValue(upstream.EntityTag);
 
                     using var response = await _http.SendAsync(request, HttpCompletionOption.ResponseHeadersRead, headerDeadline.Token).ConfigureAwait(false);
@@ -751,7 +802,7 @@ internal sealed class CloudBlockCache : IDisposable
                             !(currentUri.Scheme == Uri.UriSchemeHttps && nextUri.Scheme != Uri.UriSchemeHttps) && redirectCount < 7)
                         {
                             redirectCount++;
-                            var scoped = MediaRequestHeaders.ForTarget(currentHeaders, upstream.Origin, nextUri);
+                            var scoped = CloudMediaCredentials.ForTarget(currentHeaders, upstream.Origin, nextUri, indirect: true);
                             _upstream = new UpstreamState(upstream.Origin, nextUri, scoped, upstream.EntityTag);
                             _onUpstreamUpdated?.Invoke(nextUri, scoped, null);
                             attempt--;
@@ -778,13 +829,18 @@ internal sealed class CloudBlockCache : IDisposable
                         continue;
                     }
 
-                    response.EnsureSuccessStatusCode();
+                if (_webDavVersion != null && !response.IsSuccessStatusCode)
+                    throw new InvalidDataException($"WebDAV 文件读取失败（HTTP {(int)response.StatusCode}）。");
+                response.EnsureSuccessStatusCode();
+                if (_webDavVersion != null && WebDavRanges.Version.Read(response) != _webDavVersion)
+                    throw new InvalidDataException("WebDAV 文件版本已变化或无法确认。");
                     if (upstream.EntityTag is { IsWeak: false } tag && response.Headers.ETag is { } actual && !tag.Equals(actual))
                         throw new InvalidDataException("网盘媒体版本已变化，无法继续拼接分块。");
                     var cr = response.Content.Headers.ContentRange;
                     var expectedSlice = block.ExpectedLength - offset;
                     if (response.StatusCode != HttpStatusCode.PartialContent || cr is not { Unit: "bytes" } ||
                         cr.From != blockStart + offset || cr.To != blockEnd || cr.Length != _totalLength ||
+                    _webDavVersion != null && response.Content.Headers.ContentLength == null ||
                         response.Content.Headers.ContentLength is { } cl && cl != expectedSlice)
                         throw new InvalidDataException("网盘服务器返回了不一致的分块范围。");
 
@@ -814,6 +870,7 @@ internal sealed class CloudBlockCache : IDisposable
         }
         finally
         {
+            if (davAcquired) _webDavGate!.Release();
             if (acquired)
             {
                 try { _providerGate.Release(); } catch (ObjectDisposedException) { }
@@ -825,13 +882,15 @@ internal sealed class CloudBlockCache : IDisposable
                 if (!token.IsCancellationRequested && !IsDisposed && block.Error is null && _totalLength > 0)
                 {
                     var demand = Volatile.Read(ref _lastDemandBlock);
-                    if (demand >= 0) ScheduleLookahead(demand, (_totalLength - 1) / _blockSize);
+                    if (demand >= 0) ScheduleLookahead(demand, _webDavVersion == null
+                        ? (_totalLength - 1) / _blockSize : Volatile.Read(ref _webDavDemandEnd));
                 }
             }
         }
     }
 
-    private async Task PumpStreamIntoBlockAsync(Stream source, ProgressiveBlock block, NetworkThroughputMeter? throughput, CancellationToken token)
+    private async Task PumpStreamIntoBlockAsync(Stream source, ProgressiveBlock block, NetworkThroughputMeter? throughput,
+        CancellationToken token, int? seedEnd = null)
     {
         var temp = System.Buffers.ArrayPool<byte>.Shared.Rent(64 * 1024);
         long windowBytes = 0;
@@ -840,14 +899,15 @@ internal sealed class CloudBlockCache : IDisposable
         try
         {
             using var idle = CancellationTokenSource.CreateLinkedTokenSource(token);
-            while (block.Written < block.ExpectedLength)
+            var stop = seedEnd ?? block.ExpectedLength;
+            while (block.Written < stop)
             {
                 idle.CancelAfter(ReadIdleTimeout);
-                var toRead = Math.Min(temp.Length, block.ExpectedLength - block.Written);
+                var toRead = Math.Min(temp.Length, stop - block.Written);
                 var read = await source.ReadAsync(temp.AsMemory(0, toRead), idle.Token).ConfigureAwait(false);
                 if (read == 0)
                 {
-                    if (block.Written < block.ExpectedLength)
+                    if (block.Written < stop)
                         throw new IOException("网盘分块连接提前中断。");
                     break;
                 }
@@ -984,7 +1044,7 @@ internal sealed class CloudBlockCache : IDisposable
                 ObjectDisposedException.ThrowIf(cache.IsDisposed, cache);
                 var probe = cache.IsMetadataProbe(blockIndex);
                 var block = cache.GetOrStartBlock(blockIndex, isDemand: true, offsetInBlock: offsetInBlock, probe: probe);
-                if (!probe && blockIndex != _lastLookaheadBlock)
+                if (cache._webDavVersion == null && !probe && blockIndex != _lastLookaheadBlock)
                 {
                     _lastLookaheadBlock = blockIndex;
                     cache.ScheduleLookahead(blockIndex, _maxBlockIndex);
@@ -994,6 +1054,14 @@ internal sealed class CloudBlockCache : IDisposable
                     var read = await block.ReadAsync(offsetInBlock, slice, cancellationToken).ConfigureAwait(false);
                     _position += read;
                     if (!probe) cache.RecordConsumption(read);
+                    if (read > 0 && cache._webDavVersion != null && !probe && blockIndex != _lastLookaheadBlock &&
+                        blockIndex == Volatile.Read(ref cache._lastDemandBlock))
+                    {
+                        // The first useful bytes outrank speculative requests.
+                        _lastLookaheadBlock = blockIndex;
+                        Volatile.Write(ref cache._webDavDemandEnd, _maxBlockIndex);
+                        cache.ScheduleLookahead(blockIndex, _maxBlockIndex);
+                    }
                     return read;
                 }
                 catch (OperationCanceledException) when (block.IsPrefetch && !cancellationToken.IsCancellationRequested && !cache.IsDisposed) { }

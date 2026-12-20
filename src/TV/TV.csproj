@@ -4,6 +4,7 @@
   </PropertyGroup>
   <ItemGroup Condition="'$(WinUIPlaybackQA)' == 'true'">
     <Compile Include="..\..\scripts\winui-playback-regressions.cs" Link="QA\WinUIPlayback.cs" />
+    <Compile Include="..\..\scripts\winui-linked-interaction-regressions.cs" Link="QA\WinUILinkedInteraction.cs" />
     <Compile Include="..\..\scripts\winui-search-regressions.cs" Link="QA\WinUISearch.cs" />
     <Compile Include="..\..\scripts\winui-bilibili-regressions.cs" Link="QA\WinUIBilibili.cs" />
     <Compile Include="..\..\scripts\winui-optics-regressions.cs" Link="QA\WinUIOptics.cs" />

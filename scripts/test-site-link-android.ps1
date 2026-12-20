@@ -8,7 +8,8 @@ param(
     [switch]$Cable,
     [switch]$CaptureLink,
     [switch]$BulkSync,
-    [switch]$VerifyMedia
+    [switch]$VerifyMedia,
+    [switch]$VerifyPhoneProxy
 )
 $ErrorActionPreference = 'Stop'
 $root = Split-Path -Parent $PSScriptRoot
@@ -33,6 +34,8 @@ $proc = $null
 $oldRoot = $env:TV_DATA_ROOT
 $oldChoices = $env:CINEMA_LINK_TEST_PREFERENCES
 $oldMedia = $env:CINEMA_LINK_TEST_MEDIA
+$oldPhoneProxy = $env:CINEMA_LINK_TEST_PROXY
+$sentProxySample = $false
 $oldBulk = $env:CINEMA_LINK_TEST_PAGES
 $oldCable = $env:CINEMA_LINK_CABLE
 $oldDevice = $env:CINEMA_LINK_DEVICE
@@ -117,6 +120,17 @@ try {
     }
     $env:CINEMA_LINK_TEST_PAGES = if ($BulkSync) { '1' } else { $null }
     if ($CaptureLink) { $extra += @('-e','captureLink','1') }
+    $env:CINEMA_LINK_TEST_PROXY = $null
+    if ($VerifyPhoneProxy) {
+        if ($RadioRelaySerial -or $package -ne 'cn.liuguang.cinema.qa.debug') { throw 'Use a disposable QA guest with a non-radio route.' }
+        Invoke-LinkTestDevice shell "run-as $package sh -c 'mkdir -p files && test ! -e files/relay.mp4'"
+        & "$AndroidDirectory/qa/make-link-media.ps1" -FFmpeg $env:TV_FFMPEG | Out-Null
+        $sample=(Get-Item -LiteralPath "$AndroidDirectory/qa-private/fixtures/link/relay.mp4").FullName
+        $sentProxySample = $true
+        & "$PSScriptRoot/Write-AndroidGuestFile.ps1" -Serial $Serial -Package $package -Name relay.mp4 -Bytes ([IO.File]::ReadAllBytes($sample))
+        $extra += @('-e','verifyPhoneProxy','1')
+        $env:CINEMA_LINK_TEST_PROXY = '1'
+    }
     $env:CINEMA_LINK_TEST_MEDIA = if ($VerifyMedia) { '1' } else { $null }
     $env:CINEMA_LINK_TEST_DIR = $dir
     $env:CINEMA_LINK_DEVICE = '1'
@@ -150,8 +164,23 @@ try {
     & "$PSScriptRoot/Write-AndroidGuestFile.ps1" -Serial $Serial -Package $package -Name invite.tmp -Bytes ([Text.Encoding]::UTF8.GetBytes($qr))
     & "$PSScriptRoot/Write-AndroidGuestFile.ps1" -Serial $Serial -Package $package -Name preferences-v2.txt -Bytes ([IO.File]::ReadAllBytes($sample))
     Invoke-LinkTestDevice shell am instrument -w -r -e windows 1 @extra -e class 'cn.liuguang.cinema.LinkedDeviceTest#windowsService' "$package.test/androidx.test.runner.AndroidJUnitRunner" |
-        Tee-Object -FilePath "$dir/android.log"
-    if (-not (Select-String -LiteralPath "$dir/android.log" -Pattern '^OK \(1 test\)' -Quiet)) {
+        Tee-Object -FilePath "$dir/android.log" | ForEach-Object {
+            # An aborted desktop cannot reconnect. End this foreground AVD
+            # instrumentation instead of burning the entire recovery deadline.
+            if ($proc.HasExited -and $proc.ExitCode -ne 0 -and $_ -match '^QA transport phase=(opening|waiting)$') {
+                Invoke-LinkTestDevice shell am force-stop $package
+                throw 'Desktop regression failed before the reconnect.'
+            }
+            if ($_ -ceq 'QA transport checkpoints=verified') {
+                [IO.File]::WriteAllText((Join-Path $dir 'phone-verified.tmp'),'1')
+            }
+            if ($_ -match '^QA transport [a-zA-Z0-9= ]+$|^OK \(1 test\)|^Tests run:|^INSTRUMENTATION_CODE:') { $_ }
+            elseif ($_ -match '\b(?:LinkedDeviceTest|LinkService|LinkProtocol|DirectoryHost)\.kt:\d+') { Write-Warning $Matches[0] }
+            elseif ($_ -match '^INSTRUMENTATION_STATUS: stack=([\w.]+)') { Write-Warning $Matches[1] }
+        }
+    $log = Get-Content -LiteralPath "$dir/android.log"
+    if ($log -notcontains 'OK (1 test)' -or $log -notcontains 'INSTRUMENTATION_CODE: -1' -or
+        $log -match '^INSTRUMENTATION_STATUS_CODE: -[1234]' -or $log -cnotcontains 'QA transport checkpoints=verified') {
         throw 'Android linked-device instrumentation failed before the desktop finished.'
     }
     if ($relay) {
@@ -187,7 +216,12 @@ finally {
         $env:CINEMA_LINK_CABLE = $oldCable
         $env:CINEMA_LINK_DEVICE = $oldDevice
         $env:CINEMA_LINK_TEST_MEDIA = $oldMedia
+        $env:CINEMA_LINK_TEST_PROXY = $oldPhoneProxy
         $env:CINEMA_LINK_TEST_PAGES = $oldBulk
+        if ($proc -and !$proc.HasExited) {
+            [IO.File]::WriteAllText((Join-Path $dir 'phone-aborted.tmp'),'1')
+            [void]$proc.WaitForExit(15000)
+        }
         foreach ($child in @($proc,$relay)) {
             if (!$child) { continue }
             try {
@@ -200,6 +234,7 @@ finally {
         if (Test-Path -LiteralPath "$dir/desktop.log") {
             Get-Content "$dir/desktop.log" -Tail 3 | Where-Object { $_ -match '^(PASS |\d+ .*checks passed)' }
         }
+        if ($sentProxySample) { Invoke-LinkTestDevice shell "run-as $package rm -f files/relay.mp4" }
         Invoke-LinkTestDevice shell "run-as $package rm -f files/invite.tmp files/preferences-v2.txt"
         if (Test-Path -LiteralPath "$dir/desktop.err") { Get-Content "$dir/desktop.err" -Tail 12 }
     } finally {

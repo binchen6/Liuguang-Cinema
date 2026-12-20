@@ -161,6 +161,7 @@ public sealed class CloudHttpClient : IDisposable
             {
                 foreach (var (name, value) in MediaRequestHeaders.ForTarget(headers, origin, uri))
                 {
+                    if (range is not null && count > 0 && CloudMediaCredentials.IsPrivateHeader(name)) continue;
                     if (name.Equals("Host", StringComparison.OrdinalIgnoreCase) || name.Equals("Range", StringComparison.OrdinalIgnoreCase)) continue;
                     request.Headers.Remove(name);
                     request.Headers.TryAddWithoutValidation(name, value);
@@ -177,6 +178,13 @@ public sealed class CloudHttpClient : IDisposable
                 return (response, uri);
             using (response)
             {
+                if (method == HttpMethod.Post && origin.AbsolutePath is
+                    "/v2/drive/list_my_drives" or "/v2/user/get" or "/adrive/v1.0/user/getDriveInfo")
+                    throw new HttpRequestException("网盘账号或空间接口返回重定向，未转发账号信息。");
+                if (method == HttpMethod.Post && origin.AbsolutePath == "/1/clouddrive/file/download")
+                    throw new HttpRequestException("网盘下载接口返回重定向，未转发账号信息。");
+                if (method == HttpMethod.Post && IsDriveMutation(origin.AbsolutePath))
+                    throw new CloudShareDecisionException("网盘写入返回跳转，请在网盘中核对操作结果。");
                 if (count >= 7) throw new HttpRequestException("网盘重定向次数过多。");
                 var target = MediaRequestHeaders.RedirectTarget(uri, location);
                 var nextMethod = MediaRequestHeaders.RedirectMethod(method, response.StatusCode);
@@ -188,4 +196,10 @@ public sealed class CloudHttpClient : IDisposable
             }
         }
     }
+
+    private static bool IsDriveMutation(string path) =>
+        path is "/share/transfer" or "/api/create" or "/1/clouddrive/share/sharepage/save" or "/1/clouddrive/file" ||
+        path.EndsWith("/batch", StringComparison.Ordinal) || path.EndsWith("/file/copy", StringComparison.Ordinal) ||
+        path.EndsWith("/file/createWithFolders", StringComparison.Ordinal) || path.EndsWith("/file/create_with_proof", StringComparison.Ordinal) ||
+        path.EndsWith("/openFile/create", StringComparison.Ordinal);
 }

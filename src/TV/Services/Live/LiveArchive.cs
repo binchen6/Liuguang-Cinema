@@ -52,7 +52,8 @@ internal sealed partial record LiveArchive(string Mode, string Template, int Day
             builder.Query = string.Join("&", new[] { live.Query.TrimStart('?'), formatted.TrimStart('?', '&') }.Where(part => part.Length > 0));
             result = builder.Uri;
         }
-        return result is { Scheme: "http" or "https", UserInfo.Length: 0 } ? result : null;
+        return result is { Scheme: "http" or "https", UserInfo.Length: 0 } &&
+            (!channel.PublicOnly || LiveService.PublicWeb(result)) ? result : null;
     }
 
     [GeneratedRegex(@"\$?\{([^{}]+)\}")]

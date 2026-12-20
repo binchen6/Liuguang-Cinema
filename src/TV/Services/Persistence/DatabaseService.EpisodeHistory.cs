@@ -1,6 +1,7 @@
 using System.Text.Json;
 using Microsoft.Data.Sqlite;
 using TV.Models;
+using TV.Services.Link;
 
 namespace TV.Services.Persistence;
 
@@ -8,14 +9,49 @@ public sealed partial class DatabaseService
 {
     internal async Task<WatchedEpisode?> GetEpisodeProgressAsync(PlaybackRequest request, CancellationToken token)
     {
-        if (WatchedEpisode.GetKey(request) is not { } key) return null;
+        var key = WatchedEpisode.GetKey(request);
+        var digest = request.LinkedSiteDigest ?? request.Item?.LinkedSiteDigest ?? request.Item?.LibrarySiteDigest;
+        if (key == null && (digest == null || request.Kind != PlaybackKind.Vod || request.SiteKey == "local")) return null;
         await InitializeAsync(token).ConfigureAwait(false);
         await using var connection = await OpenAsync(token).ConfigureAwait(false);
-        var id = GetRequestId(request);
+        await using var transaction = connection.BeginTransaction(deferred:true);
+        var id = await ResolveRecordIdAsync(connection,transaction,VodOwner.Of(request),true,false,token).ConfigureAwait(false);
+        if (id == null) return null;
+        // A phone-only entry has just the selected episode, not a trustworthy
+        // array index. Match it against the current catalog by name and source
+        // before accepting a position, including single-episode works.
+        if (digest != null)
+        {
+            await using var linked = connection.CreateCommand();
+            linked.Transaction = transaction;
+            linked.CommandText = """
+                SELECT position,duration,updated,request FROM history WHERE id=$id AND kind='Vod'
+                AND updated > COALESCE((SELECT updated FROM episode_history WHERE history_id=$id AND episode_key=$key),0)
+                """;
+            linked.Parameters.AddWithValue("$id",id);
+            linked.Parameters.AddWithValue("$key",key ?? "");
+            await using var reader = await linked.ExecuteReaderAsync(token).ConfigureAwait(false);
+            if (await reader.ReadAsync(token).ConfigureAwait(false))
+            {
+                var saved = JsonSerializer.Deserialize<PlaybackRequest>(reader.GetString(3),JsonUtil.Options);
+                if (saved is { Url.Length: 0 } && saved.LinkedSiteDigest == digest &&
+                    saved.VodId == request.VodId && saved.SiteKey == request.SiteKey &&
+                    LinkSync.ResumeEpisode(saved,request.Lines) is { } selected &&
+                    selected == (request.LineIndex,request.EpisodeIndex))
+                {
+                    var line = request.Lines[selected.Line];
+                    return new WatchedEpisode(key ?? WatchedEpisode.KeyFor(line,selected.Episode),
+                        line.Episodes[selected.Episode].Name,selected.Line,selected.Episode,
+                        reader.GetInt64(0),reader.GetInt64(1),DateTimeOffset.FromUnixTimeMilliseconds(reader.GetInt64(2)));
+                }
+            }
+        }
+        if (key == null) return null;
         // The composite primary key serves a single resume without sorting
         // and materializing the full watched-episode list.
         await using (var command = connection.CreateCommand())
         {
+            command.Transaction = transaction;
             command.CommandText = """
                 SELECT name,line_index,episode_index,position,duration,updated
                 FROM episode_history WHERE history_id=$id AND episode_key=$key
@@ -27,7 +63,7 @@ public sealed partial class DatabaseService
                 return new WatchedEpisode(key, reader.GetString(0), reader.GetInt32(1), reader.GetInt32(2),
                     reader.GetInt64(3), reader.GetInt64(4), DateTimeOffset.FromUnixTimeMilliseconds(reader.GetInt64(5)));
         }
-        var legacy = await ReadLegacyEpisodeAsync(connection, id, transaction: null, token).ConfigureAwait(false);
+        var legacy = await ReadLegacyEpisodeAsync(connection,id,transaction,token).ConfigureAwait(false);
         return legacy?.Key == key ? legacy : null;
     }
 

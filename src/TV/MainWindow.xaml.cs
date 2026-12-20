@@ -373,8 +373,8 @@ public sealed partial class MainWindow : Window, IDisposable
                     await LoadPreferencesAsync();
                     ViewModel.TryGetSettings()?.ApplyPalette();
                 }
-                if (!_closing && ViewModel.LoadedLibrary is { } library && !library.LoadCommand.IsRunning)
-                    await library.LoadCommand.ExecuteAsync(null);
+                if (!_closing && ViewModel.LoadedLibrary is { } library)
+                    await library.RefreshLinkedLibraryAsync();
             }
             catch (Exception ex) { Diagnostics.Log($"联动后刷新失败: {ex.GetType().Name}"); }
         });
@@ -817,7 +817,7 @@ public sealed partial class MainWindow : Window, IDisposable
     internal void OpenBilibiliLibrary(int? section = null)
     {
         if (IsPlaybackOnly) return;
-        var target = section is >= 0 and <= 2 ? section.Value : ViewModel.Bilibili.RequestedSection;
+        var target = section is >= 0 and <= 4 ? section.Value : ViewModel.Bilibili.RequestedSection;
         if (ContentFrame.Content is BilibiliLibraryPage page)
         {
             page.SelectSection(target);

@@ -32,6 +32,9 @@ internal static class MagnetMetadataWorker
             RedirectStandardError = true
         };
         start.ArgumentList.Add(Argument);
+        // The worker runs in a temporary torrent directory. Resolve a relative
+        // profile in the parent so both processes read the same choice.
+        start.Environment["TV_DATA_ROOT"] = Persistence.AppPaths.Root;
         using var process = Process.Start(start) ?? throw new IOException("无法启动磁力元数据进程。");
         if (!WorkerJob.AssignProcessToJobObject(job, process.SafeHandle))
         {
@@ -75,6 +78,7 @@ internal static class MagnetMetadataWorker
         try
         {
             var address = await Console.In.ReadLineAsync().ConfigureAwait(false);
+            if (!Persistence.NoticeConsent.AllowsNetwork()) return 4;
             if (!MagnetPlayback.TryParse(address, out var magnet)) return 2;
             using var deadline = new CancellationTokenSource(TimeSpan.FromSeconds(40));
             magnet = await MagnetPlayback.ResolveUdpTrackersAsync(magnet, deadline.Token).ConfigureAwait(false);

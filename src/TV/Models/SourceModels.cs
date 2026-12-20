@@ -8,6 +8,8 @@ public sealed record ImportedRepository(string Url, string Name, ConfigDocument 
     public string AdapterIdentity { get; init; } = string.Empty;
     [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
     public string? ResolvedUrl { get; init; }
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingDefault)]
+    public bool IsLinked { get; init; }
     public string Summary => $"{Document.Sites.Count} 个点播站点 · {Document.Lives.Count} 个直播源" + Document.UzSummary;
     [JsonIgnore]
     public string Origin => Uri.TryCreate(Url, UriKind.Absolute, out var address) && address.Scheme is "https" or "http"
@@ -39,9 +41,14 @@ public sealed class ConfigDocument
 {
     [JsonPropertyName("uzExtensions"), JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
     public List<UzModule>? UzExtensions { get; set; }
-    [JsonIgnore] internal int EntryCount => Sites.Count + Lives.Count + (UzExtensions?.Count ?? 0);
+    [JsonIgnore] internal Services.Configuration.UzVideoCatalog? PendingVideos { get; set; }
+    // Aggregate admission diagnostics only. Unknown config fields cannot supply these values.
+    [JsonIgnore] public IReadOnlyDictionary<string,int>? UzVideoExclusions { get; internal set; }
+    [JsonIgnore] internal int EntryCount => Sites.Count(s => !s.RequiresPhoneVideo) + Lives.Count + (UzExtensions?.Count ?? 0);
     [JsonIgnore] internal string UzSummary => UzExtensions is { Count: > 0 }
-        ? $" · {UzExtensions.Count} 个扩展需 UZ 运行环境" : string.Empty;
+        ? Sites.Count(s => s.RequiresPhoneVideo) is > 0 and var count
+            ? $" · {UzExtensions.Count} 个 UZ 扩展，{count} 个视频入口需手机授权"
+            : $" · {UzExtensions.Count} 个扩展需 UZ 运行环境" : string.Empty;
     [JsonPropertyName("urls")] public List<ConfigDepot> Urls { get; set; } = [];
     [JsonPropertyName("storeHouse")] public List<StoreHouseEntry> StoreHouse { get; set; } = [];
     [JsonPropertyName("sites")] public List<SourceSite> Sites { get; set; } = [];
@@ -66,9 +73,51 @@ public sealed class StoreHouseEntry
     [JsonPropertyName("sourceUrl")] public string SourceUrl { get; set; } = string.Empty;
 }
 
-public sealed class SourceSite
+// Files and configured media libraries belong to the application. Keep
+// same-named sites usable. Escaping the whole prefix family makes
+// [local, ~repo~local, ~repo~~repo~local] distinct and reversible.
+internal sealed class RepositorySiteKeyConverter : JsonConverter<string>
 {
-    [JsonPropertyName("key")] public string Key { get; set; } = string.Empty;
+    internal const string Prefix = "~repo~";
+
+    internal const string ServerPrefix = "mediaserver:";
+    internal static bool ServerKey(string? key) => key?.StartsWith(ServerPrefix, StringComparison.OrdinalIgnoreCase) == true;
+    internal static bool HostKey(string? key) => HostKey(key.AsSpan().Trim());
+    private static bool HostKey(ReadOnlySpan<char> key) =>
+        key.Equals("local", StringComparison.OrdinalIgnoreCase) || key.StartsWith(ServerPrefix, StringComparison.OrdinalIgnoreCase);
+
+    private static bool InReservedFamily(string key)
+    {
+        var tail = key.AsSpan();
+        while (tail.StartsWith(Prefix, StringComparison.OrdinalIgnoreCase)) tail = tail[Prefix.Length..];
+        return HostKey(tail);
+    }
+
+    internal static bool IsEscaped(string key) => key.StartsWith(Prefix, StringComparison.Ordinal) && InReservedFamily(key);
+    internal static string Original(string key) => IsEscaped(key) ? key[Prefix.Length..] : key;
+
+    public override string Read(ref Utf8JsonReader reader, Type typeToConvert, JsonSerializerOptions options)
+    {
+        var raw = reader.GetString()?.Trim() ?? "";
+        return InReservedFamily(raw) ? Prefix + raw : raw;
+    }
+
+    public override void Write(Utf8JsonWriter writer, string value, JsonSerializerOptions options) =>
+        writer.WriteStringValue(Original(value));
+}
+
+public sealed class SourceSite : System.ComponentModel.INotifyPropertyChanged
+{
+    [JsonIgnore] internal bool IsPersonalBilibili { get; init; }
+    [JsonIgnore] internal bool RequiresPhoneVideo => Api == Services.Configuration.UzVideoCatalog.Api;
+    private string _key = "";
+    [JsonPropertyName("key"), JsonConverter(typeof(RepositorySiteKeyConverter))]
+    public string Key
+    {
+        get => _key;
+        set => _key = RepositorySiteKeyConverter.HostKey(value) ? RepositorySiteKeyConverter.Prefix + value.Trim() : value ?? "";
+    }
+    [JsonIgnore] internal string RepositoryKey => RepositorySiteKeyConverter.Original(Key);
     [JsonPropertyName("name")] public string Name { get; set; } = string.Empty;
     [JsonPropertyName("type")] public int Type { get; set; }
     [JsonPropertyName("api")] public string Api { get; set; } = string.Empty;
@@ -97,7 +146,7 @@ public sealed class SourceSite
 
     [JsonIgnore] public string EffectiveJar => !string.IsNullOrWhiteSpace(Jar) ? Jar.Trim() : RepositorySpider.Trim();
 
-    [JsonIgnore] public bool IsSupported => Type is 0 or 1 or 4 || Tool != SourceTool.None
+    [JsonIgnore] public bool IsSupported => !RequiresPhoneVideo && (Type is 0 or 1 or 4 || Tool != SourceTool.None
         || Services.Vod.Native.HttpSpiderProvider.Supports(this)
         || Services.Vod.Native.XbpqVodProvider.Supports(this)
         || Services.Vod.Native.HtmlVodProvider.Supports(this)
@@ -135,7 +184,7 @@ public sealed class SourceSite
         || Services.Vod.Native.PushVodProvider.Supports(this)
         || Services.Spider.JsSpiderClient.Supports(this)
         || Services.Spider.PySpiderClient.Supports(this)
-        || Type == 3 && Services.Spider.SpiderCatalog.IsAvailable(Api, Ext, EffectiveJar);
+        || Type == 3 && Services.Spider.SpiderCatalog.IsAvailable(Api, Ext, EffectiveJar));
 
     [JsonIgnore] internal SourceTool Tool => ClassifyTool(this);
 
@@ -170,7 +219,18 @@ public sealed class SourceSite
 
     // A declared JAR is not proof that the current desktop routing policy can open it.
     // The picker takes a fresh, non-persisted snapshot after each repository load.
-    [JsonIgnore] internal CatalogAccess PickerAccess { get; set; }
+    private CatalogAccess _pickerAccess;
+    public event System.ComponentModel.PropertyChangedEventHandler? PropertyChanged;
+    [JsonIgnore] internal CatalogAccess PickerAccess
+    {
+        get => _pickerAccess;
+        set
+        {
+            if (_pickerAccess == value) return;
+            _pickerAccess = value;
+            PropertyChanged?.Invoke(this, new(nameof(DisplayName)));
+        }
+    }
     [JsonIgnore] internal bool PickerAvailable => PickerAccess == CatalogAccess.Unknown ? IsSupported : PickerAccess == CatalogAccess.Ready;
     [JsonIgnore] public string DisplayName => Tool switch
     {
@@ -194,8 +254,24 @@ internal enum SourceTool { None, Settings, CloudDrive, Files, Market, Push }
 public sealed class LiveSource
 {
     [JsonPropertyName("channels"), JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingDefault)] public JsonElement Channels { get; set; }
+    [JsonPropertyName("inline"), JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] public string? Inline { get; set; }
+    [JsonPropertyName("group"), JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] public string? Group { get; set; }
+    [JsonIgnore] internal Uri? BaseUri { get; set; }
+    [JsonIgnore] internal bool PublicOnly { get; set; }
+    [JsonIgnore] internal bool HasChannels => Channels.ValueKind == JsonValueKind.Array && Channels.GetArrayLength() > 0 ||
+        Channels.ValueKind == JsonValueKind.Object || !string.IsNullOrWhiteSpace(Inline);
+    [JsonIgnore] internal string SelectionKey
+    {
+        get
+        {
+            if (!HasChannels) return Url;
+            var contents = !string.IsNullOrWhiteSpace(Inline) ? Inline : Channels.GetRawText();
+            var digest = System.Security.Cryptography.SHA256.HashData(System.Text.Encoding.UTF8.GetBytes(contents));
+            return $"{BaseUri}\n{Name}\n{Convert.ToHexString(digest)}";
+        }
+    }
     [JsonPropertyName("name")] public string Name { get; set; } = string.Empty;
-    [JsonPropertyName("type")] public int Type { get; set; }
+    [JsonPropertyName("type"), JsonConverter(typeof(FlexibleIntConverter))] public int Type { get; set; }
     [JsonPropertyName("url")] public string Url { get; set; } = string.Empty;
     [JsonPropertyName("ua")] public string UserAgent { get; set; } = string.Empty;
     [JsonPropertyName("epg")] public string Epg { get; set; } = string.Empty;
@@ -215,17 +291,38 @@ public sealed class LiveSourceListConverter : JsonConverter<List<LiveSource>>
         void Add(JsonElement value, int depth)
         {
             if (depth > 8) throw new JsonException("直播配置嵌套过深。");
+            if (result.Count >= 512) throw new JsonException("直播源过多，请分批导入。");
             if (value.ValueKind == JsonValueKind.Array) foreach (var item in value.EnumerateArray()) Add(item, depth + 1);
             else if (value.ValueKind == JsonValueKind.String)
             {
                 var link = value.GetString()?.Trim();
                 if (!string.IsNullOrEmpty(link)) result.Add(new LiveSource { Name = "直播", Url = link });
             }
-            else if (value.ValueKind == JsonValueKind.Object && value.Deserialize<LiveSource>(options) is { } source)
+            else if (value.ValueKind == JsonValueKind.Object)
             {
-                if (!string.IsNullOrWhiteSpace(source.Url) ||
-                    source.Channels.ValueKind == JsonValueKind.Array && source.Channels.GetArrayLength() != 0)
-                    result.Add(source);
+                static string Alias(JsonElement item, params string[] aliases)
+                {
+                    foreach (var alias in aliases)
+                        if (item.TryGetProperty(alias, out var node) && node.ValueKind == JsonValueKind.String &&
+                            node.GetString()?.Trim() is { Length: > 0 } text) return text;
+                    return "";
+                }
+                var source = value.TryGetProperty("url", out var routes) && routes.ValueKind is JsonValueKind.Array or JsonValueKind.Object
+                    ? new LiveSource { Channels = value.Clone(), Name = Alias(value, "name", "title", "channel") }
+                    : value.Deserialize<LiveSource>(options) ?? throw new JsonException("直播配置格式无效。");
+                if (!source.HasChannels && (value.TryGetProperty("groups", out _) || value.TryGetProperty("list", out _) ||
+                    value.TryGetProperty("children", out var children) && children.ValueKind is JsonValueKind.Array or JsonValueKind.Object ||
+                    value.TryGetProperty("data", out var data) && data.ValueKind is JsonValueKind.Array or JsonValueKind.Object ||
+                    value.TryGetProperty("urls", out _) || value.TryGetProperty("playurl", out _) || value.TryGetProperty("play_url", out _)))
+                    source.Channels = value.Clone();
+                if (string.IsNullOrWhiteSpace(source.Group) && Alias(value, "group-title", "category", "group_name") is { Length: > 0 } group)
+                    source.Group = group;
+                if (string.IsNullOrWhiteSpace(source.Epg)) source.Epg = Alias(value, "x-tvg-url", "url-tvg");
+                if (string.IsNullOrWhiteSpace(source.Logo)) source.Logo = Alias(value, "tvg-logo", "icon");
+                if (source.Header.ValueKind == JsonValueKind.Undefined && value.TryGetProperty("headers",out var headers))
+                    source.Header = headers.Clone();
+                if (string.IsNullOrWhiteSpace(source.Name)) source.Name = "直播";
+                if (!string.IsNullOrWhiteSpace(source.Url) || source.HasChannels) result.Add(source);
             }
             else if (value.ValueKind != JsonValueKind.Null) throw new JsonException("直播配置格式无效。");
         }

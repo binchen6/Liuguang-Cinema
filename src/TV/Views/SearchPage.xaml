@@ -132,6 +132,7 @@
                                 </DataTemplate>
                             </ListView.ItemTemplate>
                         </ListView>
+                        <controls:FeedTopButton Target="{Binding ElementName=ScopeList}" />
                         <Border x:Name="ScopeGlideIndicator" Width="3" Height="22" CornerRadius="1.5"
                                 Background="{ThemeResource SelectionIndicatorBrush}"
                                 HorizontalAlignment="Left" VerticalAlignment="Top"
@@ -199,7 +200,7 @@
 
             <!-- 右列：历史态（极简 Hairline 索引列表 / 空态） -->
         <Grid Grid.Row="2" Grid.Column="1" Visibility="{Binding ShowsHistory, Converter={StaticResource BoolToVisibility}}">
-            <ScrollViewer HorizontalScrollMode="Disabled" HorizontalScrollBarVisibility="Disabled"
+            <ScrollViewer x:Name="SearchHistoryScroll" HorizontalScrollMode="Disabled" HorizontalScrollBarVisibility="Disabled"
                           Visibility="{Binding HasHistory, Converter={StaticResource BoolToVisibility}}">
                 <ItemsRepeater ItemsSource="{Binding RecentSearches}" Margin="0,0,10,0">
                     <ItemsRepeater.Layout>
@@ -238,6 +239,7 @@
                     </ItemsRepeater.ItemTemplate>
                 </ItemsRepeater>
             </ScrollViewer>
+            <controls:FeedTopButton Target="{Binding ElementName=SearchHistoryScroll}" />
                 <StackPanel Spacing="{StaticResource SpaceSmall}"
                             HorizontalAlignment="Center" VerticalAlignment="Center"
                             MaxWidth="{StaticResource TextParagraphMaxWidth}"
@@ -261,6 +263,9 @@
                     <GridView x:Name="ResultsList"
                               AutomationProperties.Name="搜索结果"
                               ItemsSource="{Binding Rows}"
+                              controls:ViewportPaging.Command="{Binding MoreResultsCommand}"
+                              controls:ViewportPaging.More="{Binding MoreSearchResults}"
+                              controls:ViewportPaging.Busy="{Binding LoadingResultsPage}"
                               SelectionMode="None"
                               Background="Transparent"
                               BorderThickness="0"
@@ -371,6 +376,7 @@
                             </DataTemplate>
                         </GridView.ItemTemplate>
                     </GridView>
+                    <controls:FeedTopButton Target="{Binding ElementName=ResultsList}" />
 
                     <StackPanel x:Name="LoadingState"
                                 Visibility="Collapsed"

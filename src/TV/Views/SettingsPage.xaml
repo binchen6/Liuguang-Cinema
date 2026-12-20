@@ -111,6 +111,7 @@
                             </StackPanel>
                         </ListViewItem>
                     </ListView>
+                    <controls:FeedTopButton Target="{Binding ElementName=SettingsSections}" />
 
                     <!-- 物理弹性朱砂分区滑轨（内嵌 5px 避开圆角描边） -->
                     <Border x:Name="SettingsNavIndicator"
@@ -158,7 +159,7 @@
                                                     <Flyout Placement="BottomEdgeAlignedRight">
                                                         <StackPanel Width="340" Spacing="{StaticResource SpaceSmall}"
                                                                     AutomationProperties.Name="仓库链接">
-                                                            <TextBox Header="仓库链接"
+                                                            <TextBox Header="仓库或直播列表链接"
                                                                      Text="{Binding NewSourceUrl, Mode=TwoWay, UpdateSourceTrigger=PropertyChanged}"
                                                                      PlaceholderText="https://" InputScope="Url" />
                                                             <TextBox Header="自定义仓库名称（可选）"
@@ -176,6 +177,7 @@
                                                 </Button.Flyout>
                                             </Button>
                                             <Button Content="本地导入" Click="OnImportLocalRepositoryClick" Style="{StaticResource SecondaryButtonStyle}"
+                                                    ToolTipService.ToolTip="选择 ZIP、JSON、CONF 仓库、M3U、M3U8、TXT 频道列表或 GZip 压缩的清单"
                                                     MinWidth="100" VerticalAlignment="Center" />
                                             <Button Content="刷新" Command="{Binding ReloadCommand}" MinWidth="78"
                                                     Style="{StaticResource SecondaryButtonStyle}" VerticalAlignment="Center" />
@@ -486,7 +488,7 @@
                                     <Grid MinHeight="{StaticResource SettingsRowMinHeight}" ColumnSpacing="{StaticResource SpaceLarge}">
                                         <Grid.ColumnDefinitions><ColumnDefinition Width="*" /><ColumnDefinition Width="Auto" /></Grid.ColumnDefinitions>
                                         <StackPanel Spacing="2" VerticalAlignment="Center">
-                                            <TextBlock x:Name="FindCache" Text="智能缓冲预取" Style="{StaticResource LabelText}" ToolTipService.ToolTip="按真实吞吐和分片时长预读；有界内存，seek 时取消过期任务" />
+                                            <TextBlock x:Name="FindCache" Text="智能缓冲预取" Style="{StaticResource LabelText}" ToolTipService.ToolTip="播放时提前读取当前视频后续片段。拖动进度条时取消过期请求，内存占用有上限。" />
                                         </StackPanel>
                                         <ToggleSwitch Grid.Column="1" IsOn="{Binding SmartPrefetch, Mode=TwoWay}" AutomationProperties.Name="智能缓冲预取" OnContent="" OffContent="" MinWidth="0" HorizontalAlignment="Right" VerticalAlignment="Center" />
                                     </Grid>
@@ -901,7 +903,9 @@
                                     <Grid ColumnSpacing="{StaticResource SpaceSmall}" Margin="0,0,0,4">
                                         <Grid.ColumnDefinitions><ColumnDefinition Width="*" /><ColumnDefinition Width="Auto" /></Grid.ColumnDefinitions>
                                         <StackPanel Spacing="{StaticResource SpaceTiny}">
-                                            <TextBlock x:Name="FindDrive" Text="安全播放加速" Style="{StaticResource LabelText}" ToolTipService.ToolTip="渐进式流媒体分块缓存 + 多连接预读；限流时自动退避并保护流畅度。" />
+                                            <TextBlock x:Name="FindDrive" Text="安全播放加速" Style="{StaticResource LabelText}" ToolTipService.ToolTip="连接数和分块大小为上限。播放器会根据网络、内存和服务器响应减少预读。" />
+                                            <TextBlock Text="网盘和已登录的 WebDAV 共用这些设置，下次打开文件时生效。WebDAV 还需开启智能缓冲预取，连接数设为 1 时按需读取。"
+                                                       Style="{StaticResource MetaText}" TextWrapping="Wrap" />
                                         </StackPanel>
                                         <Button Grid.Column="1" Content="恢复默认" Command="{Binding ResetCloudAccelerationCommand}" Style="{StaticResource GhostButtonStyle}" />
                                     </Grid>
@@ -914,14 +918,22 @@
                                     <Border Height="1" Background="{ThemeResource DividerBrush}" />
                                     <Grid MinHeight="{StaticResource SettingsRowMinHeight}" ColumnSpacing="{StaticResource SpaceLarge}">
                                         <Grid.ColumnDefinitions><ColumnDefinition Width="Auto" /><ColumnDefinition Width="*" /></Grid.ColumnDefinitions>
+                                        <TextBlock Text="预读策略" Style="{StaticResource LabelText}" Width="{StaticResource SettingsFormLabelWidth}" VerticalAlignment="Center" />
+                                        <controls:AnchoredChoice Grid.Column="1" Header="预读策略" Options="保守|稳定|激进|自定义" SelectedIndex="{Binding ReadAheadIndex, Mode=TwoWay}" HorizontalAlignment="Left" />
+                                    </Grid>
+                                    <TextBlock Style="{StaticResource MetaText}" TextWrapping="Wrap"
+                                               Text="默认使用稳定策略。受限网络可选保守。激进策略适合高带宽，可能增加流量或触发服务器限速。下方可直接调整上限。" />
+                                    <Border Height="1" Background="{ThemeResource DividerBrush}" />
+                                    <Grid MinHeight="{StaticResource SettingsRowMinHeight}" ColumnSpacing="{StaticResource SpaceLarge}">
+                                        <Grid.ColumnDefinitions><ColumnDefinition Width="Auto" /><ColumnDefinition Width="*" /></Grid.ColumnDefinitions>
                                         <TextBlock Text="并发连接数" Style="{StaticResource LabelText}" Width="{StaticResource SettingsFormLabelWidth}" VerticalAlignment="Center" />
-                                        <NumberBox Grid.Column="1" MinWidth="160" Maximum="6" Minimum="1" SpinButtonPlacementMode="Inline" Value="{Binding CloudThreads, Mode=TwoWay}" HorizontalAlignment="Left" />
+                                        <NumberBox Grid.Column="1" MinWidth="160" Maximum="12" Minimum="1" AutomationProperties.Name="网盘并发连接数" SpinButtonPlacementMode="Inline" Value="{Binding CloudThreads, Mode=TwoWay}" HorizontalAlignment="Left" />
                                     </Grid>
                                     <Border Height="1" Background="{ThemeResource DividerBrush}" />
                                     <Grid MinHeight="{StaticResource SettingsRowMinHeight}" ColumnSpacing="{StaticResource SpaceLarge}">
                                         <Grid.ColumnDefinitions><ColumnDefinition Width="Auto" /><ColumnDefinition Width="*" /></Grid.ColumnDefinitions>
-                                        <TextBlock Text="预读分块 (MB)" Style="{StaticResource LabelText}" Width="{StaticResource SettingsFormLabelWidth}" VerticalAlignment="Center" />
-                                        <NumberBox Grid.Column="1" MinWidth="160" Maximum="8" Minimum="1" SpinButtonPlacementMode="Inline" Value="{Binding CloudChunkMb, Mode=TwoWay}" HorizontalAlignment="Left" />
+                                        <TextBlock Text="单块上限 (MiB)" Style="{StaticResource LabelText}" Width="{StaticResource SettingsFormLabelWidth}" VerticalAlignment="Center" />
+                                        <NumberBox Grid.Column="1" MinWidth="160" Maximum="16" Minimum="1" AutomationProperties.Name="网盘单块上限" SpinButtonPlacementMode="Inline" Value="{Binding CloudChunkMb, Mode=TwoWay}" HorizontalAlignment="Left" />
                                     </Grid>
                                 </StackPanel>
                             </Border>
@@ -1614,6 +1626,7 @@
                         </StackPanel>
                     </Grid>
                 </ScrollViewer>
+                <controls:FeedTopButton Target="{Binding ElementName=SettingsScroller}" />
 
                 <!-- 状态提示（导入、清理、登录结果） -->
                 <TextBlock Grid.Row="1" Text="{Binding StatusMessage}" Style="{StaticResource MetaText}"
