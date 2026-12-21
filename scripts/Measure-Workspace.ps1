@@ -1,4 +1,4 @@
-#requires -Version 7.2
+﻿#requires -Version 7.2
 [CmdletBinding(SupportsShouldProcess)]
 param(
     [ValidateRange(1,3650)][int]$OlderThanDays = 2,
@@ -23,7 +23,27 @@ $scan = [IO.EnumerationOptions]::new()
 $scan.RecurseSubdirectories = $true
 $scan.AttributesToSkip = [IO.FileAttributes]::ReparsePoint
 $scan.IgnoreInaccessible = $true
-# Count logical bytes from metadata only. VM images can be sparse and files can be hard-linked.
+if ($IsWindows -and -not ('CinemaDiskSize' -as [type])) {
+    Add-Type -TypeDefinition @"
+using System;
+using System.Runtime.InteropServices;
+public static class CinemaDiskSize {
+    [DllImport("kernel32.dll", SetLastError = true, CharSet = CharSet.Unicode)]
+    private static extern uint GetCompressedFileSizeW(string lpFileName, out uint lpFileSizeHigh);
+    public static long GetDiskBytes(string path, long fallback) {
+        uint high;
+        uint low = GetCompressedFileSizeW(path, out high);
+        if (low == 0xFFFFFFFF && Marshal.GetLastWin32Error() != 0) return fallback;
+        return ((long)high << 32) | low;
+    }
+}
+"@
+}
+function Get-FileDiskBytes([string]$Path,[long]$Fallback) {
+    if ($IsWindows) { return [CinemaDiskSize]::GetDiskBytes($Path,$Fallback) }
+    return $Fallback
+}
+# Count logical bytes from metadata and actual NTFS allocated bytes (handles sparse/compressed files).
 $categories = [ordered]@{
     '工具与环境' = @('.dotnet','.tools/android','.tools/ffmpeg-qa','.tools/.store')
     '包与编译缓存' = @('.tools/nuget-packages','.tools/nuget-http','.tools/gradle-home','.tools/qa-build',
@@ -47,11 +67,25 @@ function Get-StorageRow([IO.FileSystemInfo]$Item) {
         return
     }
     [long]$bytes = 0
+    [long]$diskBytes = 0
     [long]$count = 0
     if ($Item -is [IO.DirectoryInfo]) {
-        foreach ($file in $Item.EnumerateFiles('*',$scan)) { $bytes += $file.Length; $count++ }
-    } else { $bytes = $Item.Length; $count++ }
-    [pscustomobject]@{ Category=$group; RelativePath=$relative; Files=$count; Bytes=$bytes; MiB=[math]::Round($bytes/1MB,1) }
+        foreach ($file in $Item.EnumerateFiles('*',$scan)) {
+            $len = $file.Length
+            $bytes += $len
+            $diskBytes += Get-FileDiskBytes $file.FullName $len
+            $count++
+        }
+    } else {
+        $bytes = $Item.Length
+        $diskBytes = Get-FileDiskBytes $Item.FullName $bytes
+        $count++
+    }
+    [pscustomobject]@{
+        Category=$group; RelativePath=$relative; Files=$count
+        Bytes=$bytes; MiB=[math]::Round($bytes/1MB,1)
+        DiskBytes=$diskBytes; DiskMiB=[math]::Round($diskBytes/1MB,1)
+    }
 }
 $stale = @(Get-CinemaStaleRun -Days $OlderThanDays)
 Write-Host "超过 $OlderThanDays 天且未占用的已标记测试目录数 $($stale.Count)"
@@ -61,5 +95,18 @@ if ($Clean) {
     }
 }
 $stats = @(foreach ($item in (Get-ChildItem -LiteralPath $root -Force)) { Get-StorageRow $item })
-Write-Host ('逻辑大小 {0:N2} GiB，含稀疏文件和硬链接。' -f (($stats | Measure-Object Bytes -Sum).Sum/1GB))
-$stats | Sort-Object Bytes -Descending
+$totalLogical = ($stats | Measure-Object Bytes -Sum).Sum
+$totalDisk = ($stats | Measure-Object DiskBytes -Sum).Sum
+Write-Host ('逻辑大小 {0:N2} GiB（含稀疏文件和硬链接），实际磁盘占用 {1:N2} GiB（GetCompressedFileSizeW）。' -f ($totalLogical/1GB),($totalDisk/1GB))
+$summary = $stats | Group-Object Category | ForEach-Object {
+    [pscustomobject]@{
+        Category = $_.Name
+        Files = ($_.Group | Measure-Object Files -Sum).Sum
+        MiB = [math]::Round((($_.Group | Measure-Object Bytes -Sum).Sum)/1MB,1)
+        DiskMiB = [math]::Round((($_.Group | Measure-Object DiskBytes -Sum).Sum)/1MB,1)
+    }
+} | Sort-Object DiskMiB -Descending
+Write-Host '--- 分类汇总 ---'
+$summary | Format-Table -AutoSize | Out-String | Write-Host
+Write-Host '--- 明细（按实际占用降序） ---'
+$stats | Sort-Object DiskBytes -Descending

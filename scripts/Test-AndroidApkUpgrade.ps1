@@ -1,4 +1,4 @@
-#requires -Version 7.4
+﻿#requires -Version 7.4
 # Rehearse a signed upgrade entirely inside a temporary, empty emulator overlay.
 [CmdletBinding()]
 param(
@@ -90,6 +90,16 @@ $code = 10000*$expected.Major + 100*$expected.Minor + $expected.Build
         }
       }
       throw "Expected $Pattern"
+    }
+    function Wait-UpgradeControl([string]$Pattern,[int]$Seconds=12) {
+      $watch = [Diagnostics.Stopwatch]::StartNew()
+      while ($watch.Elapsed.TotalSeconds -lt $Seconds) {
+        $nodes = @(Get-UpgradeNodes)
+        $chosen = $nodes | Where-Object { ($_.text -match $Pattern -or $_.'content-desc' -match $Pattern) -and $_.bounds -match '^\[\d+,\d+\]\[\d+,\d+\]$' } | Select-Object -First 1
+        if ($chosen) { return $chosen }
+        Start-Sleep -Milliseconds 400
+      }
+      throw "Expected $Pattern (after ${Seconds}s)"
     }
     function Invoke-UpgradeTap($Target,[string]$Pattern,[switch]$Immediate){
       if ($target.package -ne $package -or $target.enabled -ne 'true') { throw "Inactive target $Pattern" }
@@ -191,8 +201,20 @@ $code = 10000*$expected.Major + 100*$expected.Minor + $expected.Build
         $mark=$Matches[1]
         if ($mark -eq '00:00') { throw 'Playback did not advance' }
         $episode=Find-UpgradeControl '^第2集$' 3
-        if (!$episode.SelectSingleNode("ancestor-or-self::node[@package='$package' and @selected='true']")) {
+        # Compose maps SemanticsProperties.Selected to @selected='true' only for Role.Tab,
+        # and to @checked='true' for Role.Button (used by phone and TV episode chips).
+        if (!$episode.SelectSingleNode("ancestor-or-self::node[@package='$package' and (@selected='true' or @checked='true')]") -and
+            !$episode.SelectSingleNode("descendant::node[@package='$package' and (@selected='true' or @checked='true')]")) {
             throw 'The selected episode is not the second episode'
+        }
+        $first = $episode.OwnerDocument.SelectNodes("//node[@package='$package']") |
+            Where-Object { ($_.text -match '^第1集$' -or $_.'content-desc' -match '^第1集$') -and $_.bounds -match '^\[\d+,\d+\]\[\d+,\d+\]$' } |
+            Select-Object -First 1
+        if ($first -and (
+            $first.SelectSingleNode("ancestor-or-self::node[@package='$package' and (@selected='true' or @checked='true')]") -or
+            $first.SelectSingleNode("descendant::node[@package='$package' and (@selected='true' or @checked='true')]")
+        )) {
+            throw 'The first episode should not be selected'
         }
         $mark
     }
@@ -222,16 +244,23 @@ $code = 10000*$expected.Major + 100*$expected.Minor + $expected.Build
 
         Select-UpgradeControl '^布局与动效$'
         Select-UpgradeControl '^大屏电视$' 5
-        $null=Find-UpgradeControl '遥控器焦点'
+        $null=Find-UpgradeControl '^遥控器焦点、横向片单和全屏播控'
+        Start-Sleep -Milliseconds 500
 
         $null=Invoke-UpgradeDevice shell am force-stop $package
         Start-UpgradeApp
 
-        $null=Find-UpgradeControl '^精选推荐$'
+        $null=Wait-UpgradeControl '^精选推荐$' 12
         Select-UpgradeControl '^详情$'
         Select-UpgradeControl '^收藏$'
         $null=Find-UpgradeControl '^已收藏$'
         Start-UpgradeEpisode
+        Start-Sleep -Milliseconds 1200
+        $null=Invoke-UpgradeDevice shell am force-stop $package
+        Start-UpgradeApp
+        $null=Wait-UpgradeControl '^精选推荐$' 12
+        Select-UpgradeControl '^详情$'
+        $null=Find-UpgradeControl '^已收藏$'
         $resumeBefore=Get-UpgradeResume
         "PASS baseline episode 2 at $resumeBefore"
     } else {
@@ -239,10 +268,15 @@ $code = 10000*$expected.Major + 100*$expected.Minor + $expected.Build
         $null=Find-UpgradeControl '^取消收藏$'
         Select-UpgradeControl '^海的尽头是灯塔$'
         Start-UpgradeEpisode
+        Start-Sleep -Milliseconds 1200
+        $null=Invoke-UpgradeDevice shell am force-stop $package
+        Start-UpgradeApp
+        Invoke-UpgradeTap (Wait-UpgradeControl '^海的尽头是灯塔$' 12) '^海的尽头是灯塔$'
         $resumeBefore=Get-UpgradeResume
         "PASS baseline episode 2 at $resumeBefore"
         $null=Find-UpgradeControl '^继续观看|^续看'
         Open-UpgradeSettings
+        Select-UpgradeControl '^跟随系统$' 2
         Select-UpgradeControl '^经典深色$' 3
     }
 
@@ -260,12 +294,12 @@ $code = 10000*$expected.Major + 100*$expected.Minor + $expected.Build
     Start-Sleep -Milliseconds 1400
 
     if ($Profile -eq 'tv') {
-        $null=Find-UpgradeControl '^精选推荐$'
+        $null=Wait-UpgradeControl '^精选推荐$' 12
         Select-UpgradeControl '^详情$'
 
         $null=Find-UpgradeControl '^已收藏$'
         $resumeAfter=Get-UpgradeResume
-        if ($resumeBefore -cne $resumeAfter) { throw 'TV resume time changed during upgrade' }
+        if ($resumeBefore -cne $resumeAfter) { throw "TV resume time changed during upgrade ($resumeBefore => $resumeAfter)" }
         "PASS TV episode 2 at $resumeAfter"
         "PASS TV repository, layout, favorite, resume"
         $null=Invoke-UpgradeDevice shell input keyevent BACK

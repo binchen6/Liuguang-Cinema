@@ -25,7 +25,7 @@ try {
 
 ## 工具与测试目录
 
-在仓库根目录执行 `. ./scripts/Use-Workspace.ps1`，复用现有 .NET、NuGet、JDK、Gradle、Android SDK 和 FFmpeg。显式指定的可用环境优先。构建 Android 时用 `. ./scripts/Use-Workspace.ps1 -AndroidBuild`，会检查当前 JDK 是否达到 17。若 Windows 默认仍用 Java 8，会在当前进程内查找已有的 JDK 21 或 PATH 中兼容的 JDK，不修改系统配置。`./scripts/Measure-Workspace.ps1` 分开报告项目逻辑大小、磁盘可用空间和同盘可见的 Windows 分页文件大小。稀疏文件、硬链接和系统管理的分页占用都会影响对比。分页文件仅供观察，不参与清理。工具、依赖、模拟器镜像、合成素材与发版归档分别保存。版本变化时先检查输入和校验值，避免重复准备相同环境。
+在仓库根目录执行 `. ./scripts/Use-Workspace.ps1`，复用现有 .NET、NuGet、JDK、Gradle、Android SDK 和 FFmpeg。显式指定的可用环境优先。构建 Android 时用 `. ./scripts/Use-Workspace.ps1 -AndroidBuild`，会检查当前 JDK 是否达到 17。若 Windows 默认仍用 Java 8，会在当前进程内查找已有的 JDK 21 或 PATH 中兼容的 JDK，不修改系统配置。`./scripts/Measure-Workspace.ps1` 分开报告项目逻辑大小、实际 NTFS 磁盘占用（Windows 下通过 `GetCompressedFileSizeW` 计算稀疏文件与压缩占用）、分类汇总、磁盘可用空间和同盘可见的 Windows 分页文件大小。稀疏文件、硬链接和系统管理的分页占用都会影响对比。分页文件仅供观察，不参与清理。自定义 `OutDir` 构建 WinUI QA 产物时使用 `./scripts/Build-WinUIQa.ps1`（自动补齐 `OutDir` 尾斜杠，避免 XBF 文件名拼接到父目录）。Android 本地 Gradle 构建缓存与 daemon 日志在 `.tools/gradle-home/init.d/cache-cleanup.gradle` 中按 Gradle 9.5.1 规范配置为 7 天自动回收未用条目。工具、依赖、模拟器镜像、合成素材与发版归档分别保存。版本变化时先检查输入和校验值，避免重复准备相同环境。
 
 Windows 的 Java 目录桥也需要 JDK 17 或更高版本。本机曾因 `JAVA_HOME` 指向 Java 8，导致 `run-catvod-regressions.ps1` 的编译阶段失败。先核对进程里的 `javac -version`，必要时用上述 `-AndroidBuild` 选择现有现代 JDK，再传入 `-JavaHome $env:JAVA_HOME`。如果适配包验证返回 9009，用 `Get-Command python.exe -All` 核对商店占位入口，选用已安装的解释器，如 `py -3.11 -I ./scripts/validate-repo-packs.py --assets-dir ./src/TV/Assets/RepoPacks --verify-sha`。还要检查退出值，避免只看最后一行文字。
 
