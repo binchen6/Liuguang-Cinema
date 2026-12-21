@@ -22,6 +22,7 @@
     <RuntimeIdentifiers>win-x64</RuntimeIdentifiers>
     <Platforms>x64</Platforms>
     <PlatformTarget>x64</PlatformTarget>
+    <OutDir Condition="'$(OutDir)' != '' AND !HasTrailingSlash('$(OutDir)')">$(OutDir)\</OutDir>
     <UseWinUI>true</UseWinUI>
     <DefineConstants>$(DefineConstants);DISABLE_XAML_GENERATED_MAIN</DefineConstants>
     <WindowsPackageType>None</WindowsPackageType>

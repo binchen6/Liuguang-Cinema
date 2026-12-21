@@ -67,7 +67,8 @@ Name: "chinesesimp"; MessagesFile: "Languages\ChineseSimplified.isl"
 ; patches may omit unchanged files, so the explicit entries are optional.
 Source: "{#PublishRoot}\runtime\catvod-engine.jar"; DestDir: "{app}\runtime"; Flags: ignoreversion nocompression skipifsourcedoesntexist
 Source: "{#PublishRoot}\runtime\java\lib\modules"; DestDir: "{app}\runtime\java\lib"; Flags: ignoreversion nocompression skipifsourcedoesntexist
-Source: "{#PublishRoot}\*"; DestDir: "{app}"; Excludes: "runtime\catvod-engine.jar,runtime\java\lib\modules"; Flags: ignoreversion recursesubdirs createallsubdirs
+Source: "{#PublishRoot}\runtime\python\python314.zip"; DestDir: "{app}\runtime\python"; Flags: ignoreversion nocompression skipifsourcedoesntexist
+Source: "{#PublishRoot}\*"; DestDir: "{app}"; Excludes: "runtime\catvod-engine.jar,runtime\java\lib\modules,runtime\python\python314.zip"; Flags: ignoreversion recursesubdirs createallsubdirs
 
 #ifdef DeleteInclude
 #include DeleteInclude

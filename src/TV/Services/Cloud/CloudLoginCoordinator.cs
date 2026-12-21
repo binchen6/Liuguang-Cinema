@@ -76,6 +76,12 @@ public sealed partial class CloudLoginCoordinator : ObservableObject, IDisposabl
                 Status = session.Status;
                 _ = PollAsync(session, token);
             }
+            else
+            {
+                IsWebLogin = true;
+                WebLoginUrl = session.Content;
+                Status = session.Status;
+            }
             IsBusy = false;
         }
         catch (OperationCanceledException) when (token.IsCancellationRequested) { }

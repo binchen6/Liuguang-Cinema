@@ -436,6 +436,7 @@ internal static class LinkedSiteDialog
         {
             if (link.CurrentSession != session) dispatcher.TryEnqueue(Expire);
         }
+        void ConfigChanged(object? sender, EventArgs args) => Changed();
         void TimedOut(Microsoft.UI.Dispatching.DispatcherQueueTimer sender, object args)
         {
             if (closed || cancel.IsCancellationRequested) return;
@@ -444,6 +445,7 @@ internal static class LinkedSiteDialog
         }
         expiry.Tick += TimedOut;
         link.Changed += Changed;
+        App.Services.Config.Changed += ConfigChanged;
         dialog.Opened += async (_,_) => await SendAsync(item.Id);
         dialog.Closing += (_,_) => { closed = true; lifetime.Cancel(); };
         try { await DialogKit.ShowAsync(dialog); }
@@ -453,6 +455,7 @@ internal static class LinkedSiteDialog
             expiry.Stop();
             expiry.Tick -= TimedOut;
             link.Changed -= Changed;
+            App.Services.Config.Changed -= ConfigChanged;
             lifetime.Cancel();
             history.Clear();
             inputs.Clear();

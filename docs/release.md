@@ -87,7 +87,7 @@ pwsh -NoProfile -File scripts/Test-AndroidApkUpgrade.ps1 -Apk $apk -Profile tv
 
 核对 UID 与首次安装时间保持不变。3.2.0 首次启动时，每份正文应在前台阅读满 5 秒后才能确认。脚本核对页面、页码、按钮禁用和启用状态，并从发起页面切换计时。采样未看到倒计时应单独报告，不能据等待时长判定通过。协议页首次先在倒计时内点「不同意」，检查离线首页、本地文件与已下载媒体入口、重启仍离线。再点「重新阅读用户协议」，等待「同意」可用后进入完整应用。应用控件限定正式包，系统全屏引导仅识别系统所属的中英文提示，不能代点权限弹窗。
 
-手机核对原主题、仓库和站点数、观看与收藏数，以及历史中的片名、集名和来源。电视核对大屏布局、旧收藏、续播和九键搜索。前后台切换时计时暂停及离线网络隔离另用 Android 仓的 `ReadingDeviceTest` 验证。宽屏 AOSP 布局测试不能证明实体电视自动识别或真实蓝牙配对保留。
+两种布局都从「蓝光原画」选第 2 集，返回详情核对实际选中状态和非零进度。手机核对原主题、仓库和站点数、观看与收藏数，以及历史中的片名、第 2 集、来源和相同秒级进度。电视核对大屏布局、旧收藏、原选集、相同秒级续播点和九键搜索。前后台切换时计时暂停及离线网络隔离另用 Android 仓的 `ReadingDeviceTest` 验证。宽屏 AOSP 布局测试不能证明实体电视自动识别或真实蓝牙配对保留。
 
 - [Android 项目](https://github.com/binchen6/Liuguang-Cinema-Android)独立维护，放在本地 `Android` 子目录或通过参数 `-AndroidDirectory` 指向其他检出目录。电脑端不能依赖该目录才能构建。参照[构建与验证说明](https://github.com/binchen6/Liuguang-Cinema-Android/blob/main/CONTRIBUTING.md)准备公开资源和 SDK。
 - 先运行 `scripts/test-site-link-jvm.ps1`。再用专用模拟器的调试包分别运行局域网与媒体 `scripts/test-site-link-android.ps1 -Serial <模拟器序列号> -VerifyMedia`、USB 数据线 ADB 反向隧道 `-Cable` 与蓝牙中继 `-RadioRelaySerial <第二台模拟器>`。访客包用 `-PisolatedQa=true`，大批量偏好与收藏同步加 `-BulkSync`。传入 `-RadioRelaySerial` 时，第二台模拟器只转发蓝牙连接中的加密流量（Android 17 模拟器需同时授予 `ACCESS_LOCAL_NETWORK`）。模拟器不能覆盖物理蓝牙适配器、网卡切换和厂商后台策略。

@@ -70,6 +70,13 @@ $code = 10000*$expected.Major + 100*$expected.Minor + $expected.Build
     function Find-UpgradeControl([string]$Pattern,[int]$Scrolls=0) {
       for($i=0;$i -le $Scrolls;$i++){
         $nodes=@(Get-UpgradeNodes)
+        if ($VerbosePreference -eq 'Continue') {
+            # Only report navigation controls on the disposable, empty fixture.
+            $labels=@($nodes | ForEach-Object { $_.text; $_.'content-desc' } | Where-Object {
+                $_ -cmatch '^(?:[\p{IsCJKUnifiedIdeographs}0-9 ·：/]{1,16}|[0-9: ]{4,10})$'
+            } | Select-Object -Unique -First 38)
+            Write-Verbose "Upgrade screen $Profile $i : $($labels -join ',')"
+        }
         $chosen=$nodes|Where-Object {($_.text -match $Pattern -or $_.'content-desc' -match $Pattern) -and $_.bounds -match '^\[\d+,\d+\]\[\d+,\d+\]$'} |Select-Object -First 1
         if ($chosen) { return $chosen }
         if ($i -lt $Scrolls) {
@@ -169,6 +176,26 @@ $code = 10000*$expected.Major + 100*$expected.Minor + $expected.Build
       Select-UpgradeControl '^外观与偏好$' 4
     }
 
+    function Start-UpgradeEpisode {
+        # A default first episode after a lost selection is not a successful migration.
+        $null=Find-UpgradeControl '^蓝光原画$' 3
+        Select-UpgradeControl '^第2集$' 3
+        Start-Sleep -Seconds 14
+        $null=Invoke-UpgradeDevice shell input keyevent BACK
+        Start-Sleep -Milliseconds 900
+    }
+    function Get-UpgradeResume {
+        $caption = if ($Profile -eq 'tv') { '^续看\s+(\d{2}:\d{2})$' } else { '^看到\s+(\d{2}:\d{2})$' }
+        $time=Find-UpgradeControl $caption 2
+        if ($time.text -notmatch $caption -and $time.'content-desc' -notmatch $caption) { throw 'Missing resume time' }
+        $mark=$Matches[1]
+        if ($mark -eq '00:00') { throw 'Playback did not advance' }
+        $episode=Find-UpgradeControl '^第2集$' 3
+        if (!$episode.SelectSingleNode("ancestor-or-self::node[@package='$package' and @selected='true']")) {
+            throw 'The selected episode is not the second episode'
+        }
+        $mark
+    }
     function Get-UpgradeIdentity {
       $details = (Invoke-UpgradeDevice shell dumpsys package $package) -join "`n"
       if($details -notmatch '(?m)^\s*(?:userId|appId)=(\d+)'){throw 'Missing uid'}
@@ -193,6 +220,7 @@ $code = 10000*$expected.Major + 100*$expected.Minor + $expected.Build
     if ($Profile -eq 'tv') {
         Open-UpgradeSettings
 
+        Select-UpgradeControl '^布局与动效$'
         Select-UpgradeControl '^大屏电视$' 5
         $null=Find-UpgradeControl '遥控器焦点'
 
@@ -203,20 +231,19 @@ $code = 10000*$expected.Major + 100*$expected.Minor + $expected.Build
         Select-UpgradeControl '^详情$'
         Select-UpgradeControl '^收藏$'
         $null=Find-UpgradeControl '^已收藏$'
-        Select-UpgradeControl '^立即播放'
-        Start-Sleep -Seconds 14
-        $null=Invoke-UpgradeDevice shell input keyevent BACK
-        Start-Sleep -Milliseconds 900
+        Start-UpgradeEpisode
+        $resumeBefore=Get-UpgradeResume
+        "PASS baseline episode 2 at $resumeBefore"
     } else {
         Select-UpgradeControl '^收藏$'
         $null=Find-UpgradeControl '^取消收藏$'
-        Select-UpgradeControl '^立即播放$'
-        Start-Sleep -Seconds 14
-        $null=Invoke-UpgradeDevice shell input keyevent BACK
-        Start-Sleep -Milliseconds 900
+        Select-UpgradeControl '^海的尽头是灯塔$'
+        Start-UpgradeEpisode
+        $resumeBefore=Get-UpgradeResume
+        "PASS baseline episode 2 at $resumeBefore"
         $null=Find-UpgradeControl '^继续观看|^续看'
         Open-UpgradeSettings
-        Select-UpgradeControl '^经典深色$'
+        Select-UpgradeControl '^经典深色$' 3
     }
 
     $before=Get-UpgradeIdentity
@@ -237,7 +264,9 @@ $code = 10000*$expected.Major + 100*$expected.Minor + $expected.Build
         Select-UpgradeControl '^详情$'
 
         $null=Find-UpgradeControl '^已收藏$'
-        $null=Find-UpgradeControl '^续看'
+        $resumeAfter=Get-UpgradeResume
+        if ($resumeBefore -cne $resumeAfter) { throw 'TV resume time changed during upgrade' }
+        "PASS TV episode 2 at $resumeAfter"
         "PASS TV repository, layout, favorite, resume"
         $null=Invoke-UpgradeDevice shell input keyevent BACK
         Start-Sleep -Milliseconds 800
@@ -256,7 +285,8 @@ $code = 10000*$expected.Major + 100*$expected.Minor + $expected.Build
         Select-UpgradeControl '^观看记录$'
 
         $null=Find-UpgradeControl '^海的尽头是灯塔$'
-        $null=Find-UpgradeControl '第1集.*星海片库'
-        "PASS Phone history card after upgrade"
+        $null=Find-UpgradeControl '第2集.*星海片库'
+        $null=Find-UpgradeControl ('^(?:看到\s+)?'+[regex]::Escape($resumeBefore)+'(?:\s+/\s+\d{2}:\d{2})?$')
+        "PASS Phone history card after upgrade, episode 2 at $resumeBefore"
     }
 }

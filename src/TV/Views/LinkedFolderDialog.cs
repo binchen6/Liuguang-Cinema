@@ -58,6 +58,7 @@ internal static class LinkedFolderDialog
         ScrollViewer? scroll = null;
         VodItem? selected = null;
         bool busy = false, failed = false;
+        CancellationTokenSource? folderRequest = null;
 
         bool Current() => !token.IsCancellationRequested && session != null &&
             ReferenceEquals(session,link.CurrentSession) && session.SupportsBrowseCards(initial.LinkedSiteDigest ?? "") &&
@@ -107,6 +108,11 @@ internal static class LinkedFolderDialog
             if (!Current()) { Expire(); return; }
             var owner = current;
             var page = owner.Next;
+            folderRequest?.Cancel();
+            folderRequest?.Dispose();
+            var activeRequest = CancellationTokenSource.CreateLinkedTokenSource(token);
+            folderRequest = activeRequest;
+            var requestToken = activeRequest.Token;
             busy = true;
             failed = false;
             retry.Visibility = Visibility.Collapsed;
@@ -114,13 +120,13 @@ internal static class LinkedFolderDialog
             try
             {
                 var key = owner.Folder.Id[LinkCatalog.Folder.Length..];
-                var response = await link.ReadAsync(site,"folder",key,page,null,token,owner.Folder);
+                var response = await link.ReadAsync(site,"folder",key,page,null,requestToken,owner.Folder);
                 if (!Current()) { Expire(); return; }
                 if (!ReferenceEquals(owner,current)) return;
                 foreach (var row in owner.Append(response,page)) Add(row);
                 status.Text = owner.Rows.Count == 0 ? "此目录暂无可用条目。" : $"已显示 {owner.Rows.Count} 项";
             }
-            catch (OperationCanceledException) when (token.IsCancellationRequested) { }
+            catch (OperationCanceledException) when (requestToken.IsCancellationRequested) { }
             catch (Exception ex)
             {
                 if (!Current()) { Expire(); return; }
@@ -131,7 +137,12 @@ internal static class LinkedFolderDialog
             }
             finally
             {
-                busy = false;
+                if (ReferenceEquals(folderRequest,activeRequest))
+                {
+                    folderRequest = null;
+                    busy = false;
+                }
+                activeRequest.Dispose();
                 if (!token.IsCancellationRequested)
                 {
                     if (!ReferenceEquals(owner,current) && current.Next == 1) _ = ReadAsync();
@@ -141,6 +152,10 @@ internal static class LinkedFolderDialog
         }
         void Display(LinkedFolderPages next)
         {
+            folderRequest?.Cancel();
+            folderRequest?.Dispose();
+            folderRequest = null;
+            busy = false;
             current = next;
             failed = false;
             list.Items.Clear();
@@ -148,7 +163,8 @@ internal static class LinkedFolderDialog
             back.Visibility = history.Count == 0 ? Visibility.Collapsed : Visibility.Visible;
             retry.Visibility = Visibility.Collapsed;
             dialog.Title = DialogKit.BuildHeader(next.Folder.Name,"手机目录 · " + initial.SiteName);
-            status.Text = next.Rows.Count == 0 ? "此目录暂无可用条目。" : $"已显示 {next.Rows.Count} 项";
+            status.Text = next.Next == 1 ? "正在读取手机目录…" :
+                next.Rows.Count == 0 ? "此目录暂无可用条目。" : $"已显示 {next.Rows.Count} 项";
             if (next.Next == 1) _ = ReadAsync();
             dispatcher.TryEnqueue(DispatcherQueuePriority.Low,() =>
             {
@@ -181,6 +197,8 @@ internal static class LinkedFolderDialog
         finally
         {
             lifetime.Cancel();
+            folderRequest?.Dispose();
+            folderRequest = null;
             link.Changed -= Changed;
             services.Config.Changed -= ConfigChanged;
             if (scroll != null) scroll.ViewChanged -= Scrolled;

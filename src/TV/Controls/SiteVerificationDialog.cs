@@ -403,7 +403,11 @@ public sealed class SiteVerificationDialog
     internal static async Task<CoreWebView2> InitializeBrowserAsync(WebView2 view, CoreWebView2Environment environment,
         bool seed, CancellationToken lifetime)
     {
-        lifetime.ThrowIfCancellationRequested();
+        if (lifetime.IsCancellationRequested)
+        {
+            try { view.Close(); } catch { }
+            lifetime.ThrowIfCancellationRequested();
+        }
         // Seed reads the actual catalogue later inside this profile. For other
         // sites, never inherit the media WebView's local storage or login state.
         if (seed) await view.EnsureCoreWebView2Async(environment);
@@ -414,7 +418,11 @@ public sealed class SiteVerificationDialog
             options.IsInPrivateModeEnabled = true;
             await view.EnsureCoreWebView2Async(environment, options);
         }
-        lifetime.ThrowIfCancellationRequested();
+        if (lifetime.IsCancellationRequested)
+        {
+            try { view.Close(); } catch { }
+            lifetime.ThrowIfCancellationRequested();
+        }
         var core = view.CoreWebView2;
         core.IsMuted = true;
         core.Settings.AreHostObjectsAllowed = false;

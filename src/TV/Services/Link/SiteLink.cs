@@ -35,6 +35,7 @@ internal sealed partial class SiteLink : IDisposable
     private readonly SemaphoreSlim _syncWorker = new(1, 1);
     private State _state = new();
     private X509Certificate2? _certificate;
+    private readonly List<X509Certificate2> _retiredCertificates = [];
     private CastInterface? _network;
     private TcpListener? _listener;
     private CancellationTokenSource? _lifetime;
@@ -414,7 +415,7 @@ internal sealed partial class SiteLink : IDisposable
             _pairingStamp = new object();
             Save(_state with { Key = "", Peer = "", Certificate = "", Scopes = LinkScope.None,
                 Direction = SyncDirection.Both, OneWayScopes = LinkScope.None });
-            _certificate?.Dispose();
+            if (_certificate != null) _retiredCertificates.Add(_certificate);
             _certificate = null;
             if (_state.Enabled && _state.Bluetooth) StartBluetooth();
             if (_state.Enabled && _state.Usb) StartUsb();
@@ -515,6 +516,7 @@ internal sealed partial class SiteLink : IDisposable
             using var stream = new LinkTlsStream(transport);
             using var deadline = CancellationTokenSource.CreateLinkedTokenSource(token);
             deadline.CancelAfter(TimeSpan.FromSeconds(medium==LinkMedium.Bluetooth ? 35 : 12));
+            var certHash = certificate.GetCertHashString(HashAlgorithmName.SHA256);
             await stream.AuthenticateAsync(certificate, deadline.Token).ConfigureAwait(false);
             var challenge = LinkWire.RandomKey();
             await LinkWire.WriteAsync(stream, new { kind = "hello", version = 1, nonce = challenge,
@@ -555,7 +557,7 @@ internal sealed partial class SiteLink : IDisposable
             _handshakes.Release();
             held = false;
             Changed?.Invoke();
-            var worker = SynchronizeAsync(session, certificate.GetCertHashString(HashAlgorithmName.SHA256));
+            var worker = SynchronizeAsync(session, certHash);
             try { await session.RunAsync().ConfigureAwait(false); }
             finally
             {
@@ -578,7 +580,7 @@ internal sealed partial class SiteLink : IDisposable
             {
                 if (session != null && _session == session) { _session = null; current = true; }
             }
-            session?.Dispose();
+            session?.ReleaseResources();
             if (current) Changed?.Invoke();
         }
     }
@@ -679,6 +681,8 @@ internal sealed partial class SiteLink : IDisposable
             _database.ProgressChanged -= LocalHistoryChange;
             Stop();
             _certificate?.Dispose();
+            foreach (var retired in _retiredCertificates) retired.Dispose();
+            _retiredCertificates.Clear();
         }
         // Let a pending, bounded reverse removal finish before process exit. No waits inside _gate.
         if (!_cableWorker.IsCompleted) _cableWorker.Wait(TimeSpan.FromMilliseconds(1500));

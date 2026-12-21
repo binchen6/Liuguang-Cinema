@@ -60,19 +60,24 @@ internal static class NoticeDialog
         var opened = false;
         var closed = false;
         var remaining = 5;
+        var pausedHint = false;
         bool Foreground() => !closed && opened && handle != 0 && GetForegroundWindow() == handle &&
             owner.AppWindow.IsVisible && owner.AppWindow.Presenter is not Microsoft.UI.Windowing.OverlappedPresenter
                 { State: Microsoft.UI.Windowing.OverlappedPresenterState.Minimized };
         void Refresh(bool active)
         {
             if (closed || !opened) return;
-            if (active && Foreground()) clock.Start();
+            var running = active && Foreground();
+            if (running) clock.Start();
             else clock.Stop();
             var next = Math.Max(0,5 - (int)clock.Elapsed.TotalSeconds);
-            if (remaining != next)
+            var paused = next > 0 && !running;
+            if (remaining != next || pausedHint != paused)
             {
                 remaining = next;
-                dialog.PrimaryButtonText = next == 0 ? action : $"{action}（{next} 秒）";
+                pausedHint = paused;
+                dialog.PrimaryButtonText = next == 0 ? action :
+                    paused ? $"{action}（已暂停 · {next} 秒）" : $"{action}（{next} 秒）";
             }
             dialog.IsPrimaryButtonEnabled = next == 0 && clock.IsRunning;
         }
@@ -91,6 +96,7 @@ internal static class NoticeDialog
         dialog.Opened += (_,_) =>
         {
             opened = true;
+            if (!Foreground()) Diagnostics.Log($"阅读{document.Title}等待窗口激活");
             Refresh(true);
             timer.Start();
         };

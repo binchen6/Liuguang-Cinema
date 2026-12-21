@@ -83,7 +83,8 @@ Type: filesandordirs; Name: "{app}\Assets\RepoPacks"
 ; Already-compressed payloads stored without re-compression for faster install & lower CPU overhead
 Source: "{#PublishRoot}\runtime\catvod-engine.jar"; DestDir: "{app}\runtime"; Flags: ignoreversion nocompression
 Source: "{#PublishRoot}\runtime\java\lib\modules"; DestDir: "{app}\runtime\java\lib"; Flags: ignoreversion nocompression
-Source: "{#PublishRoot}\*"; DestDir: "{app}"; Excludes: "runtime\catvod-engine.jar,runtime\java\lib\modules"; Flags: ignoreversion recursesubdirs createallsubdirs
+Source: "{#PublishRoot}\runtime\python\python314.zip"; DestDir: "{app}\runtime\python"; Flags: ignoreversion nocompression
+Source: "{#PublishRoot}\*"; DestDir: "{app}"; Excludes: "runtime\catvod-engine.jar,runtime\java\lib\modules,runtime\python\python314.zip"; Flags: ignoreversion recursesubdirs createallsubdirs
 
 [Registry]
 Root: HKCU; Subkey: "Software\Classes\TV.Video"; ValueType: string; ValueData: "流光影院视频"; Flags: uninsdeletekey; Check: not IsPortableSilentUpdate
@@ -385,16 +386,24 @@ begin
   if FileSize64(DataDirectory + '\diagnostic.log.1', FileBytes) then LogsBytes := LogsBytes + FileBytes;
   if FileSize64(DataDirectory + '\last-error.log', FileBytes) then LogsBytes := LogsBytes + FileBytes;
   if FileSize64(DataDirectory + '\update-install.log', FileBytes) then LogsBytes := LogsBytes + FileBytes;
+  if FileSize64(DataDirectory + '\update-state.json', FileBytes) then LogsBytes := LogsBytes + FileBytes;
   if FileSize64(DataDirectory + '\window.json', FileBytes) then LogsBytes := LogsBytes + FileBytes;
+  if FileSize64(DataDirectory + '\playback-window.json', FileBytes) then LogsBytes := LogsBytes + FileBytes;
 
   Budget := 5000;
   PersonalBytes :=
     GetDirectorySizeBytes(DataDirectory + '\config', Budget) +
     GetDirectorySizeBytes(DataDirectory + '\packs', Budget) +
-    GetDirectorySizeBytes(DataDirectory + '\repositories', Budget);
+    GetDirectorySizeBytes(DataDirectory + '\repositories', Budget) +
+    GetDirectorySizeBytes(DataDirectory + '\widgets', Budget) +
+    GetDirectorySizeBytes(DataDirectory + '\widget-network', Budget);
   if FileSize64(DataDirectory + '\tv.db', FileBytes) then PersonalBytes := PersonalBytes + FileBytes;
   if FileSize64(DataDirectory + '\tv.db-wal', FileBytes) then PersonalBytes := PersonalBytes + FileBytes;
   if FileSize64(DataDirectory + '\tv.db-shm', FileBytes) then PersonalBytes := PersonalBytes + FileBytes;
+  if FileSize64(DataDirectory + '\notice-choice.dat', FileBytes) then PersonalBytes := PersonalBytes + FileBytes;
+  if FileSize64(DataDirectory + '\site-link.bin', FileBytes) then PersonalBytes := PersonalBytes + FileBytes;
+  if FileSize64(DataDirectory + '\usb-tools.json', FileBytes) then PersonalBytes := PersonalBytes + FileBytes;
+  if FileSize64(DataDirectory + '\widget-boards.json', FileBytes) then PersonalBytes := PersonalBytes + FileBytes;
 
   Form := CreateCustomForm(ScaleX(486), ScaleY(392), False, False);
   try
@@ -616,12 +625,15 @@ begin
   { A custom root must already contain an application-owned marker; never trust an arbitrary existing directory. }
   Result := FileExists(AddBackslash(Normalized) + 'tv.db') or
     FileExists(AddBackslash(Normalized) + 'diagnostic.log') or
+    FileExists(AddBackslash(Normalized) + 'notice-choice.dat') or
+    FileExists(AddBackslash(Normalized) + 'site-link.bin') or
     DirExists(AddBackslash(Normalized) + 'config') or
     DirExists(AddBackslash(Normalized) + 'cache') or
     DirExists(AddBackslash(Normalized) + 'webview2') or
     DirExists(AddBackslash(Normalized) + 'spider') or
     DirExists(AddBackslash(Normalized) + 'packs') or
-    DirExists(AddBackslash(Normalized) + 'repositories');
+    DirExists(AddBackslash(Normalized) + 'repositories') or
+    DirExists(AddBackslash(Normalized) + 'widgets');
   if not Result then Log('Refused unmarked custom TV_DATA_ROOT during uninstall: ' + Normalized);
 end;
 
@@ -680,16 +692,24 @@ begin
         DeleteFileIfPresent(DataDirectory + '\diagnostic.log.1', AnyFailed);
         DeleteFileIfPresent(DataDirectory + '\last-error.log', AnyFailed);
         DeleteFileIfPresent(DataDirectory + '\update-install.log', AnyFailed);
+        DeleteFileIfPresent(DataDirectory + '\update-state.json', AnyFailed);
         DeleteFileIfPresent(DataDirectory + '\window.json', AnyFailed);
+        DeleteFileIfPresent(DataDirectory + '\playback-window.json', AnyFailed);
       end;
       if DeletePersonal then
       begin
         DeleteFileIfPresent(DataDirectory + '\tv.db', AnyFailed);
         DeleteFileIfPresent(DataDirectory + '\tv.db-wal', AnyFailed);
         DeleteFileIfPresent(DataDirectory + '\tv.db-shm', AnyFailed);
+        DeleteFileIfPresent(DataDirectory + '\notice-choice.dat', AnyFailed);
+        DeleteFileIfPresent(DataDirectory + '\site-link.bin', AnyFailed);
+        DeleteFileIfPresent(DataDirectory + '\usb-tools.json', AnyFailed);
+        DeleteFileIfPresent(DataDirectory + '\widget-boards.json', AnyFailed);
         DeleteDirIfPresent(DataDirectory + '\config', AnyFailed);
         DeleteDirIfPresent(DataDirectory + '\packs', AnyFailed);
         DeleteDirIfPresent(DataDirectory + '\repositories', AnyFailed);
+        DeleteDirIfPresent(DataDirectory + '\widgets', AnyFailed);
+        DeleteDirIfPresent(DataDirectory + '\widget-network', AnyFailed);
       end;
       RemoveDir(DataDirectory);
 

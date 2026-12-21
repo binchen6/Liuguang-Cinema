@@ -1,4 +1,4 @@
-#requires -Version 7.2
+﻿#requires -Version 7.2
 [CmdletBinding()]
 param(
     [Parameter(Mandatory)][Diagnostics.Process]$Process,
@@ -31,6 +31,20 @@ if ($root -notmatch '\\(?:[a-z][a-z0-9-]{0,30}-)?[a-f0-9]{32}(?:\\|$)' -and
 }
 Add-Type -AssemblyName UIAutomationClient
 Add-Type -AssemblyName UIAutomationTypes
+if (-not ('TV.NoticeUi.Win32Foreground' -as [type])) {
+    Add-Type -TypeDefinition @'
+using System;
+using System.Runtime.InteropServices;
+namespace TV.NoticeUi {
+    public static class Win32Foreground {
+        [DllImport("user32.dll")] public static extern IntPtr GetForegroundWindow();
+        [DllImport("user32.dll")] public static extern bool ShowWindow(IntPtr hWnd, int nCmdShow);
+        [DllImport("user32.dll")] public static extern bool SetForegroundWindow(IntPtr hWnd);
+        [DllImport("user32.dll")] public static extern bool AllowSetForegroundWindow(int dwProcessId);
+    }
+}
+'@
+}
 $pidFilter = [Windows.Automation.PropertyCondition]::new(
     [Windows.Automation.AutomationElement]::ProcessIdProperty,[int]$Process.Id)
 $buttonFilter = [Windows.Automation.PropertyCondition]::new(
@@ -48,7 +62,9 @@ function Read-NoticeTimes([string]$Title) {
 function Invoke-NoticeButton([string]$Name,[string]$Title,[switch]$ObserveOnly,[switch]$Immediate) {
     $deadline = [DateTime]::UtcNow.AddSeconds($(if ($Immediate) { 2 } else { 45 }))
     $disabled = $false
-    $activationAttempted = $false
+    $nextActivationUtc = [DateTime]::MinValue
+    $lastButtonName = ''
+    $lastForeground = $false
     $before = if ($Title) { @(Read-NoticeTimes $Title).Count } else { 0 }
     $clicked = $false
     do {
@@ -70,14 +86,26 @@ function Invoke-NoticeButton([string]$Name,[string]$Title,[switch]$ObserveOnly,[
                         $state = $button.Current
                         if ($state.ProcessId -ne $Process.Id -or $state.IsOffscreen -or
                             ($state.Name -cne $Name -and !$state.Name.StartsWith($Name + '（',[StringComparison]::Ordinal))) { continue }
+                        $lastButtonName = $state.Name
                         if (!$state.IsEnabled) {
+                            $hwnd = [IntPtr]$window.Current.NativeWindowHandle
+                            $isForeground = $hwnd -ne [IntPtr]::Zero -and [TV.NoticeUi.Win32Foreground]::GetForegroundWindow() -eq $hwnd
+                            $lastForeground = $isForeground
                             # A background test host can leave the newly created QA window
-                            # inactive. Focus that exact top-level window once. The real
-                            # foreground clock and both five-second checks remain in force.
-                            if ($Title -and !$ObserveOnly -and !$activationAttempted -and
-                                $window.Current.ProcessId -eq $Process.Id -and !$window.Current.IsOffscreen) {
-                                $activationAttempted = $true
-                                try { $window.SetFocus() }
+                            # inactive. Retry bringing that exact top-level window to the
+                            # foreground without bypassing either five-second countdown.
+                            if ($Title -and !$ObserveOnly -and !$isForeground -and
+                                $window.Current.ProcessId -eq $Process.Id -and !$window.Current.IsOffscreen -and
+                                [DateTime]::UtcNow -ge $nextActivationUtc) {
+                                $nextActivationUtc = [DateTime]::UtcNow.AddMilliseconds(500)
+                                try {
+                                    [void][TV.NoticeUi.Win32Foreground]::AllowSetForegroundWindow($Process.Id)
+                                    if ($hwnd -ne [IntPtr]::Zero) {
+                                        [void][TV.NoticeUi.Win32Foreground]::ShowWindow($hwnd, 9)
+                                        [void][TV.NoticeUi.Win32Foreground]::SetForegroundWindow($hwnd)
+                                    }
+                                    $window.SetFocus()
+                                }
                                 catch [InvalidOperationException] { Write-Verbose 'QA window does not accept direct keyboard focus.' }
                             }
                             $disabled = $true
@@ -104,7 +132,7 @@ function Invoke-NoticeButton([string]$Name,[string]$Title,[switch]$ObserveOnly,[
         }
         Start-Sleep -Milliseconds 110
     } while ([DateTime]::UtcNow -lt $deadline)
-    throw "Timed out waiting for $Name (disabled=$disabled, invoked=$clicked)."
+    throw "Timed out waiting for $Name (disabled=$disabled, invoked=$clicked, lastButton=$lastButtonName, foreground=$lastForeground)."
 }
 
 if ($Decision -eq 'ExitMain') {

@@ -395,4 +395,13 @@ internal sealed class LinkSession(Stream stream, CancellationToken lifetime, Lin
         _stop.Cancel();
         stream.Dispose();
     }
+
+    internal void ReleaseResources()
+    {
+        Dispose();
+        _stop.Dispose();
+        _writer.Dispose();
+        _capacity.Dispose();
+        _syncSignal.Dispose();
+    }
 }

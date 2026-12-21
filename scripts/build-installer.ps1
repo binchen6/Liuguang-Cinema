@@ -116,14 +116,14 @@ if ($LASTEXITCODE -ne 0) { throw "Maven build failed with exit code $LASTEXITCOD
 
 $restoreOptions = @()
 if ($NoRestore) { $restoreOptions += '--no-restore' }
-& $dotnet build (Join-Path $root "src/TV/TV.csproj") --configuration $Configuration @restoreOptions
+& $dotnet build (Join-Path $root "src/TV/TV.csproj") --configuration $Configuration -p:Platform=x64 @restoreOptions
 if ($LASTEXITCODE -ne 0) { throw "Current build failed with exit code $LASTEXITCODE" }
 
 & $dotnet publish (Join-Path $root "src/TV/TV.csproj") `
-    --configuration $Configuration --runtime win-x64 --self-contained true --output $publish @restoreOptions `
+    --configuration $Configuration -p:Platform=x64 --runtime win-x64 --self-contained true --output $publish @restoreOptions `
     -p:WindowsPackageType=None -p:WindowsAppSDKSelfContained=true -p:PublishSingleFile=false -p:PublishTrimmed=false
 if ($LASTEXITCODE -ne 0) { throw "dotnet publish failed with exit code $LASTEXITCODE" }
-$currentOutput = Join-Path $root "src/TV/bin/$Configuration/net10.0-windows10.0.19041.0/win-x64"
+$currentOutput = Join-Path $root "src/TV/bin/x64/$Configuration/net10.0-windows10.0.19041.0/win-x64"
 Get-ChildItem $currentOutput -Recurse -File | Where-Object { $_.Extension -in @(".xbf", ".pri") } | ForEach-Object {
     $relative = $_.FullName.Substring($currentOutput.Length + 1)
     $target = Join-Path $publish $relative
