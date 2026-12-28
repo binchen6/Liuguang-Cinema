@@ -1,4 +1,4 @@
-[CmdletBinding()]
+﻿[CmdletBinding()]
 param(
     [Parameter(Mandatory)][string]$InstallerPath,
     [Parameter(Mandatory)][string]$BaseInstallerPath,
@@ -71,11 +71,14 @@ function Assert-Target([string]$Destination, [bool]$Installed) {
 function Start-TestApp([string]$Destination, [string]$Profile) {
     $start = [Diagnostics.ProcessStartInfo]::new((Join-Path $Destination 'TV.exe'))
     $start.WorkingDirectory = $Destination
-    $start.WindowStyle = [Diagnostics.ProcessWindowStyle]::Hidden
     $start.UseShellExecute = $false
     $start.Environment['TV_DATA_ROOT'] = $Profile
     $process = [Diagnostics.Process]::Start($start)
     $processes.Add($process)
+    $dllVersionText = (Get-Item -LiteralPath (Join-Path $Destination 'TV.dll')).VersionInfo.FileVersion
+    if ($dllVersionText -and ([version]$dllVersionText -ge [version]'3.2.0.0')) {
+        & "$PSScriptRoot/Invoke-NoticeUi.ps1" -Process $process -Profile $Profile -Decision Accept
+    }
     $log = Join-Path $Profile 'diagnostic.log'
     $deadline = [DateTime]::UtcNow.AddSeconds(30)
     while ([DateTime]::UtcNow -lt $deadline) {
@@ -87,6 +90,47 @@ function Start-TestApp([string]$Destination, [string]$Profile) {
         Start-Sleep -Milliseconds 100
     }
     throw 'The test app did not activate its window.'
+}
+
+function Close-AppMainWindow([Diagnostics.Process]$Process) {
+    if (-not ('TV.FullUpgrade.Win32WindowHelper' -as [type])) {
+        Add-Type -TypeDefinition @"
+using System;
+using System.Runtime.InteropServices;
+using System.Text;
+namespace TV.FullUpgrade {
+    public static class Win32WindowHelper {
+        private delegate bool EnumWindowsProc(IntPtr hwnd, IntPtr lParam);
+        [DllImport("user32.dll")] private static extern bool EnumWindows(EnumWindowsProc callback, IntPtr lParam);
+        [DllImport("user32.dll")] private static extern uint GetWindowThreadProcessId(IntPtr hwnd, out uint pid);
+        [DllImport("user32.dll", CharSet = CharSet.Unicode)] private static extern int GetClassName(IntPtr hwnd, StringBuilder sb, int maxCount);
+        [DllImport("user32.dll")] private static extern bool IsWindowVisible(IntPtr hwnd);
+        [DllImport("user32.dll")] private static extern bool PostMessage(IntPtr hwnd, uint msg, IntPtr wParam, IntPtr lParam);
+
+        public static bool CloseWinUiMainWindow(uint targetPid) {
+            IntPtr found = IntPtr.Zero;
+            EnumWindows((hwnd, _) => {
+                GetWindowThreadProcessId(hwnd, out var pid);
+                if (pid == targetPid && IsWindowVisible(hwnd)) {
+                    var cls = new StringBuilder(128);
+                    GetClassName(hwnd, cls, cls.Capacity);
+                    if (cls.ToString() == "WinUIDesktopWin32WindowClass") {
+                        found = hwnd;
+                        return false;
+                    }
+                }
+                return true;
+            }, IntPtr.Zero);
+            return found != IntPtr.Zero && PostMessage(found, 0x0010, IntPtr.Zero, IntPtr.Zero);
+        }
+    }
+}
+"@
+    }
+    $Process.Refresh()
+    if (-not $Process.CloseMainWindow()) {
+        [void][TV.FullUpgrade.Win32WindowHelper]::CloseWinUiMainWindow([uint32]$Process.Id)
+    }
 }
 
 function Start-FileLock([string]$Path, [string]$Name) {
@@ -144,7 +188,7 @@ try {
     if ($LASTEXITCODE -ne 0) { throw 'Could not prepare the isolated test settings.' }
     $app = Start-TestApp $running $profile
     Start-Sleep -Seconds 2
-    [void]$app.CloseMainWindow()
+    Close-AppMainWindow $app
     Start-Sleep -Seconds 2
     if ($app.HasExited) { throw 'The tray-preference app exited before the installer could close it.' }
     Invoke-Setup $setup $running 'target-running' -AllowClose | Out-Null

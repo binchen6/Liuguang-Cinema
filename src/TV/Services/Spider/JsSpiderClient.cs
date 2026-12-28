@@ -1370,8 +1370,11 @@ public sealed partial class JsSpiderClient : IDisposable
             var key = Convert.FromBase64String(keyB64);
             byte[] hash = algo.ToUpperInvariant() switch
             {
+                // Third-party spider CryptoJS HMAC compatibility shim (non-security request signing).
+#pragma warning disable CA5351, CA5350
                 "MD5" => HMACMD5.HashData(key, data),
                 "SHA1" => HMACSHA1.HashData(key, data),
+#pragma warning restore CA5351, CA5350
                 _ => HMACSHA256.HashData(key, data)
             };
             return Convert.ToHexString(hash).ToLowerInvariant();
