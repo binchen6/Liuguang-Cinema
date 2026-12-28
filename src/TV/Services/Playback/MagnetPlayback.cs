@@ -107,13 +107,37 @@ internal sealed class MagnetPlayback : IAsyncDisposable
             throw new TimeoutException("等待磁力节点继续传输超时。");
         }
     }
-    internal static bool IsMagnet(string? address) => address?.StartsWith("magnet:", StringComparison.OrdinalIgnoreCase) == true;
+    internal static bool IsMagnet(string? address)
+    {
+        if (string.IsNullOrWhiteSpace(address)) return false;
+        var clean = UnwrapThunder(address);
+        return clean.StartsWith("magnet:", StringComparison.OrdinalIgnoreCase);
+    }
+
+    private static string UnwrapThunder(string raw)
+    {
+        var text = raw.Trim().Replace("&amp;", "&", StringComparison.OrdinalIgnoreCase);
+        if (text.StartsWith("thunder://", StringComparison.OrdinalIgnoreCase))
+        {
+            try
+            {
+                var bytes = Convert.FromBase64String(text["thunder://".Length..].Trim());
+                var decoded = System.Text.Encoding.UTF8.GetString(bytes);
+                if (decoded.StartsWith("AA", StringComparison.Ordinal) && decoded.EndsWith("ZZ", StringComparison.Ordinal))
+                    return decoded[2..^2].Trim();
+            }
+            catch { }
+        }
+        return text;
+    }
 
     internal static bool TryParse(string? address, [NotNullWhen(true)] out MagnetLink? magnet)
     {
         magnet = null;
-        if (!IsMagnet(address) || address!.Length > MaxLinkLength || address.Any(char.IsControl) ||
-            !MagnetLink.TryParse(address, out var parsed)) return false;
+        if (string.IsNullOrWhiteSpace(address)) return false;
+        var unwrapped = UnwrapThunder(address);
+        if (!unwrapped.StartsWith("magnet:", StringComparison.OrdinalIgnoreCase) || unwrapped.Length > MaxLinkLength || unwrapped.Any(char.IsControl) ||
+            !MagnetLink.TryParse(unwrapped, out var parsed)) return false;
         var trackers = parsed.AnnounceUrls.Where(IsTracker).Distinct(StringComparer.Ordinal).Take(16).ToArray();
         var name = new string((parsed.Name ?? "").Where(c => !char.IsControl(c)).Take(140).ToArray()).Trim();
         magnet = new MagnetLink(parsed.InfoHashes, name, trackers);
@@ -300,7 +324,13 @@ internal sealed class MagnetPlayback : IAsyncDisposable
             new HttpTrackerConnection(uri, CreateTrackerClient, AddressFamily.InterNetworkV6));
     }
 
-    private static HttpClient CreateTrackerClient(AddressFamily family) => new(new SocketsHttpHandler
+    private static readonly HttpClient SharedIpv4TrackerClient = BuildTrackerClient(AddressFamily.InterNetwork);
+    private static readonly HttpClient SharedIpv6TrackerClient = BuildTrackerClient(AddressFamily.InterNetworkV6);
+
+    private static HttpClient CreateTrackerClient(AddressFamily family) =>
+        family == AddressFamily.InterNetworkV6 ? SharedIpv6TrackerClient : SharedIpv4TrackerClient;
+
+    private static HttpClient BuildTrackerClient(AddressFamily family) => new(new SocketsHttpHandler
     {
         AllowAutoRedirect = false,
         UseProxy = false,

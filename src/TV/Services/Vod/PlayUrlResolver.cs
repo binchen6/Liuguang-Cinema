@@ -1,3 +1,4 @@
+using System.Collections.Concurrent;
 using System.Text.Json;
 using TV.Models;
 using TV.Services.Http;
@@ -8,15 +9,19 @@ namespace TV.Services.Vod;
 public sealed class PlayUrlResolver
 {
     private readonly SourceHttpClient _http;
+    private readonly ConcurrentDictionary<string, long> _parserCooldownUntil = new(StringComparer.OrdinalIgnoreCase);
 
     public PlayUrlResolver(SourceHttpClient http) => _http = http;
 
     public async Task<string> ResolveAsync(string url, IReadOnlyList<ParseSource> parses, IReadOnlyDictionary<string, string>? headers = null, CancellationToken cancellationToken = default)
     {
         if (IsDirectMedia(url) || parses.Count == 0) return url;
+        var now = Environment.TickCount64;
+        var ordered = parses.Where(item => item.Type is 0 or 1 && !string.IsNullOrWhiteSpace(item.Url))
+            .OrderBy(item => _parserCooldownUntil.TryGetValue(item.Url, out var until) && until > now ? 1 : 0)
+            .Take(4).ToList();
         using var remaining = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
-        var attempts = parses.Where(item => item.Type is 0 or 1 && !string.IsNullOrWhiteSpace(item.Url))
-            .Take(4).Select((parse, index) => ResolveAttemptAsync(parse.Url, url, headers, index, remaining.Token)).ToList();
+        var attempts = ordered.Select((parse, index) => ResolveAttemptAsync(parse.Url, url, headers, index, remaining.Token)).ToList();
         try
         {
             while (attempts.Count > 0)
@@ -47,7 +52,12 @@ public sealed class PlayUrlResolver
             var response = await _http.GetBytesAsync(parser.AbsoluteUri, scoped, 512 * 1024,
                 token, scopeRedirectHeaders: true, requestTimeout: TimeSpan.FromSeconds(6)).ConfigureAwait(false);
             using var document = JsonDocument.Parse(response.Content);
-            if (!TryFindUrl(document.RootElement, out var resolved)) return null;
+            if (!TryFindUrl(document.RootElement, out var resolved))
+            {
+                MarkParserFailure(parserAddress);
+                return null;
+            }
+            _parserCooldownUntil.TryRemove(parserAddress, out _);
             if (MagnetPlayback.TryParse(resolved, out _)) return resolved;
             return Uri.TryCreate(resolved, UriKind.Absolute, out var address) && MediaRequestHeaders.IsHttpAddress(address)
                 ? address.AbsoluteUri : null;
@@ -55,9 +65,16 @@ public sealed class PlayUrlResolver
         catch (Exception ex) when (!token.IsCancellationRequested &&
             ex is HttpRequestException or OperationCanceledException or JsonException or IOException or InvalidDataException)
         {
+            MarkParserFailure(parserAddress);
             return null;
         }
         catch (OperationCanceledException) when (token.IsCancellationRequested) { return null; }
+    }
+
+    private void MarkParserFailure(string parserAddress)
+    {
+        if (_parserCooldownUntil.Count > 128) _parserCooldownUntil.Clear();
+        _parserCooldownUntil[parserAddress] = Environment.TickCount64 + 60_000;
     }
 
     internal static bool TryBuildParserRequest(string parser, string mediaAddress, out Uri uri)
@@ -82,11 +99,19 @@ public sealed class PlayUrlResolver
         var path = Uri.TryCreate(url, UriKind.Absolute, out var uri) ? uri.AbsolutePath : url;
         return path.EndsWith(".m3u8", StringComparison.OrdinalIgnoreCase)
             || path.EndsWith(".mp4", StringComparison.OrdinalIgnoreCase)
+            || path.EndsWith(".m4v", StringComparison.OrdinalIgnoreCase)
             || path.EndsWith(".flv", StringComparison.OrdinalIgnoreCase)
+            || path.EndsWith(".f4v", StringComparison.OrdinalIgnoreCase)
             || path.EndsWith(".mpd", StringComparison.OrdinalIgnoreCase)
             || path.EndsWith(".mkv", StringComparison.OrdinalIgnoreCase)
             || path.EndsWith(".mov", StringComparison.OrdinalIgnoreCase)
+            || path.EndsWith(".webm", StringComparison.OrdinalIgnoreCase)
+            || path.EndsWith(".wmv", StringComparison.OrdinalIgnoreCase)
             || path.EndsWith(".avi", StringComparison.OrdinalIgnoreCase)
+            || path.EndsWith(".ts", StringComparison.OrdinalIgnoreCase)
+            || path.EndsWith(".3gp", StringComparison.OrdinalIgnoreCase)
+            || path.EndsWith(".mpg", StringComparison.OrdinalIgnoreCase)
+            || path.EndsWith(".mpeg", StringComparison.OrdinalIgnoreCase)
             || path.EndsWith(".iso", StringComparison.OrdinalIgnoreCase)
             || TV.Models.AudioMedia.IsAudio(url)
             || url.StartsWith("rtmp://", StringComparison.OrdinalIgnoreCase)

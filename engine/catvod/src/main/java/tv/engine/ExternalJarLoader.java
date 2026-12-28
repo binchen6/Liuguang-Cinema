@@ -285,11 +285,14 @@ final class ExternalJarLoader {
                     return cached;
                 }
                 byte[] bytes = downloaded.bytes;
+                if (hasDigest && !spec.digest.equalsIgnoreCase(digestBytes(spec.algorithm, bytes)))
+                    throw new IOException("Spider JAR checksum does not match the source configuration");
+                if (!isZipArchive(bytes)) {
+                    bytes = sliceWrappedZip(bytes);
+                }
                 if (!isZipArchive(bytes)) {
                     throw new IOException("Downloaded spider is not a valid JAR/ZIP archive: " + candidate);
                 }
-                if (hasDigest && !spec.digest.equalsIgnoreCase(digestBytes(spec.algorithm, bytes)))
-                    throw new IOException("Spider JAR checksum does not match the source configuration");
                 File tmp = new File(cached.getParentFile(), cached.getName() + "." + System.nanoTime() + ".tmp");
                 File published = cached;
                 try {
@@ -548,12 +551,14 @@ final class ExternalJarLoader {
             String segment = parts[i].trim().toLowerCase(Locale.ROOT);
             if ("sha256".equals(segment)) {
                 String digest = i + 1 < parts.length ? parts[i + 1].trim() : "";
+                if (digest.isEmpty()) return new ParsedSpec(url, "", "");
                 if (digest.matches("[0-9a-fA-F]{64}"))
                     return new ParsedSpec(url, "SHA-256", digest);
                 throw new IllegalArgumentException("Invalid external JAR checksum spec");
             }
             if ("md5".equals(segment)) {
                 String digest = i + 1 < parts.length ? parts[i + 1].trim() : "";
+                if (digest.isEmpty()) return new ParsedSpec(url, "", "");
                 if (digest.matches("[0-9a-fA-F]{32}"))
                     return new ParsedSpec(url, "MD5", digest);
                 throw new IllegalArgumentException("Invalid external JAR checksum spec");
@@ -568,6 +573,39 @@ final class ExternalJarLoader {
 
     private static boolean isZipArchive(byte[] bytes) {
         return bytes != null && bytes.length >= 4 && bytes[0] == 0x50 && bytes[1] == 0x4B;
+    }
+
+    /** Extracts a ZIP/JAR appended behind a PNG/GIF/JPEG header via exact EOCD offset calculation. */
+    private static byte[] sliceWrappedZip(byte[] bytes) {
+        if (bytes == null || bytes.length < 26) return bytes;
+        int eocdMin = Math.max(0, bytes.length - 65557);
+        for (int eocd = bytes.length - 22; eocd >= eocdMin; eocd--) {
+            if (bytes[eocd] != 0x50 || bytes[eocd + 1] != 0x4B || bytes[eocd + 2] != 0x05 || bytes[eocd + 3] != 0x06)
+                continue;
+            int commentLen = readU16Le(bytes, eocd + 20);
+            if (eocd + 22 + commentLen != bytes.length) continue;
+            long cdSize = readU32Le(bytes, eocd + 12);
+            long cdOffset = readU32Le(bytes, eocd + 16);
+            long zipStart = eocd - cdSize - cdOffset;
+            if (zipStart > 0 && zipStart + 4 <= eocd &&
+                bytes[(int) zipStart] == 0x50 && bytes[(int) zipStart + 1] == 0x4B &&
+                bytes[(int) zipStart + 2] == 0x03 && bytes[(int) zipStart + 3] == 0x04) {
+                return java.util.Arrays.copyOfRange(bytes, (int) zipStart, bytes.length);
+            }
+            return bytes;
+        }
+        return bytes;
+    }
+
+    private static int readU16Le(byte[] b, int o) {
+        return (b[o] & 0xFF) | ((b[o + 1] & 0xFF) << 8);
+    }
+
+    private static long readU32Le(byte[] b, int o) {
+        return ((long) (b[o] & 0xFF))
+            | ((long) (b[o + 1] & 0xFF) << 8)
+            | ((long) (b[o + 2] & 0xFF) << 16)
+            | ((long) (b[o + 3] & 0xFF) << 24);
     }
 
     private static String sha256Hex(String value) {

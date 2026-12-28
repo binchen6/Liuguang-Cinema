@@ -123,7 +123,7 @@ public sealed class BaiduCloudProvider : ICloudDriveProvider, IDisposable
         var credential = await RequireCredentialAsync(cancellationToken).ConfigureAwait(false);
         var savedId = file.ShareId == "drive" ? file.FileId : await SaveFileAsync(file, credential, cancellationToken).ConfigureAwait(false);
         // A missing dlink or malformed response says nothing about whether the saved copy exists.
-        return await GetDownloadAsync(savedId, credential, file.Name, cancellationToken).ConfigureAwait(false);
+        return await GetDownloadAsync(savedId, credential, file.Name, cancellationToken, file.DrivePath).ConfigureAwait(false);
     }
 
     private async Task<string> SaveFileAsync(CloudFile file, string credential, CancellationToken cancellationToken)
@@ -235,14 +235,23 @@ public sealed class BaiduCloudProvider : ICloudDriveProvider, IDisposable
         }
         throw new CloudShareDecisionException("播放目录内容较多，暂时无法排除同名文件，请在网盘中确认。");
     }
-    private async Task<CloudPlayResult> GetDownloadAsync(string fileId, string credential, string name, CancellationToken cancellationToken)
+    private async Task<CloudPlayResult> GetDownloadAsync(string fileId, string credential, string name, CancellationToken cancellationToken, string path = "")
     {
         var response = await RequestAsync(HttpMethod.Get,
             $"https://pan.baidu.com/api/filemetas?fsids=%5B{Uri.EscapeDataString(fileId)}%5D&dlink=1&channel=chunlei&web=1&app_id={AppId}",
             credential, null, cancellationToken).ConfigureAwait(false);
         var root = ReadJson(response);
+        var errno = root.TryGetProperty("errno", out var eProp) && eProp.TryGetInt32(out var code) ? code : 0;
+        var url = errno == 0 ? CloudPlayerReply.Download(Kind, fileId, root) : string.Empty;
+        if ((errno == 31326 || string.IsNullOrEmpty(url)) && path.StartsWith('/'))
+        {
+            var streaming = $"https://pan.baidu.com/api/streaming?path={Uri.EscapeDataString(path)}&type=M3U8_AUTO_1080&app_id={AppId}&channel=chunlei&web=1";
+            return new CloudPlayResult(streaming, Headers(credential, useBrowserUa: true), "application/x-mpegURL", CloudSubtitleFiles.Extension(name))
+            {
+                ExpiresAt = DateTimeOffset.UtcNow.AddHours(2)
+            };
+        }
         EnsureSuccess(root, "百度原画地址获取失败");
-        var url = CloudPlayerReply.Download(Kind, fileId, root);
         if (!Uri.TryCreate(url, UriKind.Absolute, out var media))
             throw new InvalidDataException("百度未返回与所选文件一致的原画地址。");
         var contentType = Services.Playback.HlsManifest.RecognizeResponse("https://media.invalid/" + Uri.EscapeDataString(name), null);
@@ -311,11 +320,13 @@ public sealed class BaiduCloudProvider : ICloudDriveProvider, IDisposable
         IEnumerable<KeyValuePair<string, string>>? form, CancellationToken cancellationToken) =>
         _http.SendRawAsync(method, url, Headers(credential), form, cancellationToken);
 
-    private static Dictionary<string, string> Headers(string credential)
+    private static Dictionary<string, string> Headers(string credential, bool useBrowserUa = false)
     {
         var headers = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase)
         {
-            ["User-Agent"] = "pan.baidu.com",
+            ["User-Agent"] = useBrowserUa
+                ? "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/132.0.0.0 Safari/537.36"
+                : "pan.baidu.com",
             ["Referer"] = "https://pan.baidu.com/"
         };
         if (!string.IsNullOrEmpty(credential)) headers["Cookie"] = credential;

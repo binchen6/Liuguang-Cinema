@@ -204,6 +204,24 @@ public sealed partial class LiveService
                     if (display.Length == 0) display = path[(dollar+1)..].Trim();
                     path = path[..dollar];
                 }
+                var inlineHeaders = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
+                var pipe = path.IndexOf('|');
+                if (pipe > 0)
+                {
+                    var headerSpec = path[(pipe + 1)..];
+                    path = path[..pipe].Trim();
+                    foreach (var kv in headerSpec.Split('&', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries))
+                    {
+                        var eq = kv.IndexOf('=');
+                        if (eq <= 0) continue;
+                        var hk = kv[..eq].Trim().ToLowerInvariant();
+                        var hv = kv[(eq + 1)..].Trim();
+                        if (hv.Length is 0 or > 512 || hv.Any(c => c < 32 || c > 126)) continue;
+                        if (hk == "user-agent") inlineHeaders["User-Agent"] = hv;
+                        else if ((hk is "referer" or "referrer") && Web(hv).Length > 0) inlineHeaders["Referer"] = hv;
+                        else if (hk == "origin" && Web(hv).Length > 0) inlineHeaders["Origin"] = hv;
+                    }
+                }
                 if (Resolve(path) is not { } link || !Playback.PlaybackResolver.IsRemoteMediaAddress(link.AbsoluteUri)) continue;
                 if (!_seen.TryGetValue((group,name),out var urls))
                 {
@@ -216,6 +234,11 @@ public sealed partial class LiveService
                     ? headers.Where(h => h.Key.Equals("User-Agent",StringComparison.OrdinalIgnoreCase) ||
                                          h.Key.Equals("Accept",StringComparison.OrdinalIgnoreCase))
                     : MediaRequestHeaders.ForTarget(headers,origin,link);
+                var mergedHeaders = scoped.ToDictionary(pair => pair.Key,pair => pair.Value,StringComparer.OrdinalIgnoreCase);
+                if (info.TryGetValue("http-user-agent", out var optUa) && optUa.Length > 0) mergedHeaders["User-Agent"] = optUa;
+                if (info.TryGetValue("http-referrer", out var optRef) && optRef.Length > 0) mergedHeaders["Referer"] = optRef;
+                if (info.TryGetValue("http-origin", out var optOrig) && optOrig.Length > 0) mergedHeaders["Origin"] = optOrig;
+                foreach (var ih in inlineHeaders) mergedHeaders.TryAdd(ih.Key, ih.Value);
                 var logo = Web(info.GetValueOrDefault("tvg-logo"));
                 Channels.Add(new LiveChannel
                 {
@@ -226,7 +249,7 @@ public sealed partial class LiveService
                     EpgId = info.GetValueOrDefault("tvg-id",""), EpgName = info.GetValueOrDefault("tvg-name",name),
                     EpgUrl = guide.Length > 0 ? guide : string.IsNullOrWhiteSpace(source.Epg) ? _epg : Guide(source.Epg),
                     Archive = LiveArchive.FromAttributes(info,_defaults,origin ?? link),
-                    Headers = scoped.ToDictionary(pair => pair.Key,pair => pair.Value,StringComparer.OrdinalIgnoreCase)
+                    Headers = mergedHeaders
                 });
             }
         }
@@ -247,7 +270,7 @@ public sealed partial class LiveService
                 if (line.StartsWith("#EXT-X-TARGETDURATION:",StringComparison.OrdinalIgnoreCase) ||
                     line.StartsWith("#EXT-X-STREAM-INF:",StringComparison.OrdinalIgnoreCase) ||
                     line.StartsWith("#EXT-X-MEDIA-SEQUENCE:",StringComparison.OrdinalIgnoreCase) ||
-                    line.Equals("#EXT-X-ENDLIST",StringComparison.OrdinalIgnoreCase))
+                    (line.Equals("#EXT-X-ENDLIST",StringComparison.OrdinalIgnoreCase) && Channels.Count == 0))
                     throw new InvalidDataException("这是 HLS 视频流，请用网络串流打开。");
                 if (line.StartsWith("#EXTM3U",StringComparison.OrdinalIgnoreCase))
                 {
@@ -260,6 +283,21 @@ public sealed partial class LiveService
                     info = Attributes(comma >= 0 ? line[..comma] : line);
                     var name = comma >= 0 ? line[(comma+1)..].Trim() : "";
                     pending = name.Length > 0 ? name : info.GetValueOrDefault("tvg-name","");
+                }
+                else if (line.StartsWith("#EXTVLCOPT:http-user-agent=",StringComparison.OrdinalIgnoreCase))
+                {
+                    var ua = line["#EXTVLCOPT:http-user-agent=".Length..].Trim();
+                    if (ua.Length is > 0 and <= 512 && ua.All(c => c >= 32 && c <= 126)) info["http-user-agent"] = ua;
+                }
+                else if (line.StartsWith("#EXTVLCOPT:http-referrer=",StringComparison.OrdinalIgnoreCase))
+                {
+                    var rf = line["#EXTVLCOPT:http-referrer=".Length..].Trim();
+                    if (Web(rf).Length > 0) info["http-referrer"] = rf;
+                }
+                else if (line.StartsWith("#EXTVLCOPT:http-origin=",StringComparison.OrdinalIgnoreCase))
+                {
+                    var og = line["#EXTVLCOPT:http-origin=".Length..].Trim();
+                    if (Web(og).Length > 0) info["http-origin"] = og;
                 }
                 else if (line.StartsWith("#EXTGRP:",StringComparison.OrdinalIgnoreCase))
                     scope = line["#EXTGRP:".Length..].Trim();

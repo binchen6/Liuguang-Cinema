@@ -172,7 +172,7 @@
                                        PointerEntered="OnControlPointerEntered" PointerExited="OnControlPointerExited">
                     <StackPanel Spacing="{StaticResource SpaceSmall}" HorizontalAlignment="Center">
                         <ProgressRing Width="{StaticResource PlayerRingSize}" Height="{StaticResource PlayerRingSize}"
-                                      IsActive="True" Foreground="{ThemeResource VermilionBrush}" HorizontalAlignment="Center" />
+                                      IsActive="{Binding IsBuffering}" Foreground="{ThemeResource VermilionBrush}" HorizontalAlignment="Center" />
                         <TextBlock Text="正在加载" Style="{StaticResource SectionTitleText}"
                                    Foreground="#FFF8F7F2" TextAlignment="Center" HorizontalAlignment="Center" />
                         <TextBlock Text="{Binding BufferingText}" Style="{StaticResource SecondaryText}"

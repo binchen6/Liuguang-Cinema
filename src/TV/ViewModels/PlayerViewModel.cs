@@ -2112,7 +2112,18 @@ public sealed partial class PlayerViewModel : ObservableObject, IDisposable
             LiveCaptionOriginal = string.Empty;
             LiveCaptionTranslated = string.Empty;
             await _services.RealtimeSubtitle.StartAsync(() => _services.Player.LastSnapshot.TimeMs, translate, token);
-            if (_disposed || epoch != _realtimeEpoch || generation != _loadGeneration || token.IsCancellationRequested) return;
+            if (_disposed || epoch != _realtimeEpoch || generation != _loadGeneration || token.IsCancellationRequested)
+            {
+                if (epoch == _realtimeEpoch)
+                {
+                    _services.RealtimeSubtitle.CaptionUpdated -= OnLiveCaptionUpdated;
+                    _services.RealtimeSubtitle.StatusChanged -= OnRealtimeStatusChanged;
+                    _services.RealtimeSubtitle.SessionStopped -= OnRealtimeSessionStopped;
+                    await _services.RealtimeSubtitle.StopAsync();
+                    IsRealtimeSubtitleActive = false;
+                }
+                return;
+            }
             IsRealtimeSubtitleActive = true;
         }
         catch (Exception ex)
@@ -3201,11 +3212,16 @@ public sealed partial class PlayerViewModel : ObservableObject, IDisposable
                         request.Subtitles = [];
                         request.CloudSubtitles = [];
                         request.Danmaku = null;
-                        Lines.Clear();
-                        foreach (var line in request.Lines) Lines.Add(line);
-                        SelectedLine = request.Lines[request.LineIndex];
-                        Episodes.Replace(SelectedLine.Episodes);
-                        SelectedEpisode = SelectedLine.Episodes[request.EpisodeIndex];
+                        _suppressSelection = true;
+                        try
+                        {
+                            Lines.Clear();
+                            foreach (var line in request.Lines) Lines.Add(line);
+                            SelectedLine = request.Lines[request.LineIndex];
+                            Episodes.Replace(SelectedLine.Episodes);
+                            SelectedEpisode = SelectedLine.Episodes[request.EpisodeIndex];
+                        }
+                        finally { _suppressSelection = false; }
                     }
                     if (!string.IsNullOrWhiteSpace(refreshed.Notice)) QualityMessage = refreshed.Notice;
                     ReleaseMedia(previous, refreshed);

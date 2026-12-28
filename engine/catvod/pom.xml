@@ -87,6 +87,20 @@
                 </excludes>
               </filter>
               <filter>
+                <artifact>org.xerial:sqlite-jdbc</artifact>
+                <excludes>
+                  <exclude>org/sqlite/native/Windows/aarch64/**</exclude>
+                  <exclude>org/sqlite/native/Windows/armv7/**</exclude>
+                  <exclude>org/sqlite/native/Windows/x86/**</exclude>
+                </excludes>
+              </filter>
+              <filter>
+                <artifact>org.bouncycastle:bcprov-jdk18on</artifact>
+                <excludes>
+                  <exclude>org/bouncycastle/pqc/**</exclude>
+                </excludes>
+              </filter>
+              <filter>
                 <artifact>*:*</artifact>
                 <excludes>
                   <exclude>META-INF/*.SF</exclude>

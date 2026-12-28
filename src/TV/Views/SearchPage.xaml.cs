@@ -149,7 +149,6 @@ public sealed partial class SearchPage : Page
         var pending = _suggestions;
         _suggestions = null;
         pending?.Cancel();
-        pending?.Dispose();
         var query = QueryBox.Text.Trim();
         if (query.Length == 0)
         {
@@ -171,28 +170,28 @@ public sealed partial class SearchPage : Page
         }
 
         // Phase 2 (80ms 短防抖 + 流式增量回填): 豆瓣快速联想与健康站点并发竞速，谁先返回谁先上屏
-        var cts = new CancellationTokenSource();
+        using var cts = new CancellationTokenSource();
+        var token = cts.Token;
         _suggestions = cts;
         try
         {
-            if (!ViewModel.HasFreshSuggestionCache(query)) await Task.Delay(65, cts.Token);
-            if (!IsLoaded || cts.IsCancellationRequested || QueryBox.IsComposing || QueryBox.Text.Trim() != query) return;
+            if (!ViewModel.HasFreshSuggestionCache(query)) await Task.Delay(65, token);
+            if (!IsLoaded || token.IsCancellationRequested || QueryBox.IsComposing || QueryBox.Text.Trim() != query) return;
             var gotUpdate = instant.Count > 0;
             await ViewModel.StreamRemoteSuggestionsAsync(query, updated =>
             {
-                if (cts.IsCancellationRequested) return;
+                if (token.IsCancellationRequested) return;
                 gotUpdate = updated.Count > 0;
                 ApplySuggestions(query, updated);
-            }, cts.Token);
-            if (!IsLoaded || cts.IsCancellationRequested || QueryBox.IsComposing || QueryBox.Text.Trim() != query) return;
+            }, token);
+            if (!IsLoaded || token.IsCancellationRequested || QueryBox.IsComposing || QueryBox.Text.Trim() != query) return;
             if (!gotUpdate) HideSuggestions();
         }
-        catch (OperationCanceledException) when (cts.IsCancellationRequested) { }
+        catch (OperationCanceledException) when (token.IsCancellationRequested) { }
         catch (Exception ex) { Services.Diagnostics.Log($"搜索建议失败: {ex.GetType().Name}"); }
         finally
         {
             if (ReferenceEquals(_suggestions, cts)) _suggestions = null;
-            cts.Dispose();
         }
     }
 

@@ -9,6 +9,9 @@ namespace TV.Controls;
 public sealed partial class LibraryPoster : UserControl, IDisposable
 {
     private CancellationTokenSource? _load;
+    private bool _artworkDirty;
+    private bool _artworkQueued;
+    private string? _overrideTitle;
 
     public void Dispose() => CancelPendingLoad();
 
@@ -76,11 +79,34 @@ public sealed partial class LibraryPoster : UserControl, IDisposable
 
     private void QueueArtwork()
     {
+        _artworkDirty = true;
+        if (_artworkQueued) return;
+        _artworkQueued = true;
+        if (!DispatcherQueue.TryEnqueue(Microsoft.UI.Dispatching.DispatcherQueuePriority.Low, StartQueuedArtwork))
+        {
+            _artworkQueued = false;
+            StartQueuedArtwork();
+        }
+    }
+
+    private void StartQueuedArtwork()
+    {
+        _artworkQueued = false;
+        if (!_artworkDirty || !IsLoaded) return;
+        _artworkDirty = false;
         CancelPendingLoad();
         var work = new CancellationTokenSource();
         _load = work;
         Artwork.Source = null;
-        TitleBlock.Text = Title;
+        if (_overrideTitle is not null)
+        {
+            _overrideTitle = null;
+            TitleBlock.Text = Title;
+        }
+        else if (TitleBlock.Text != Title)
+        {
+            TitleBlock.Text = Title;
+        }
         _ = LoadArtworkAsync(work);
     }
 
@@ -99,7 +125,11 @@ public sealed partial class LibraryPoster : UserControl, IDisposable
                 {
                     var info = await services.LocalArtwork.ReadAsync(path, Title, token, coverOnly: true);
                     token.ThrowIfCancellationRequested();
-                    TitleBlock.Text = info.Title;
+                    if (!string.Equals(info.Title, Title, StringComparison.Ordinal))
+                    {
+                        _overrideTitle = info.Title;
+                        TitleBlock.Text = info.Title;
+                    }
                     if (info.Picture.Length > 0) picture = info.Picture;
                 }
                 var bitmap = await services.Images.GetImageAsync(picture, token);

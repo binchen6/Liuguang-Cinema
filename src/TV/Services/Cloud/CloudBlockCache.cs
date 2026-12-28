@@ -790,7 +790,9 @@ internal sealed class CloudBlockCache : IDisposable
                     if (MediaRequestHeaders.SameOrigin(_webDavValidatorOrigin!, currentUri))
                         request.Headers.IfRange = _webDavVersion.Condition;
                 }
-                else if (upstream.EntityTag is { IsWeak: false })
+                else if (upstream.EntityTag is { IsWeak: false } &&
+                    !currentUri.Host.EndsWith(".baidupcs.com", StringComparison.OrdinalIgnoreCase) &&
+                    !currentUri.Host.Equals("baidupcs.com", StringComparison.OrdinalIgnoreCase))
                         request.Headers.IfRange = new RangeConditionHeaderValue(upstream.EntityTag);
 
                     using var response = await _http.SendAsync(request, HttpCompletionOption.ResponseHeadersRead, headerDeadline.Token).ConfigureAwait(false);
@@ -849,6 +851,10 @@ internal sealed class CloudBlockCache : IDisposable
                     AdjustSpeed(sw.Elapsed, expectedSlice);
                     block.Complete();
                     return;
+                }
+                catch (HttpRequestException ex) when (ex.StatusCode is HttpStatusCode.Unauthorized or HttpStatusCode.Forbidden or HttpStatusCode.NotFound or HttpStatusCode.Gone)
+                {
+                    throw;
                 }
                 catch (Exception ex) when (attempt + 1 < maxAttempts && !token.IsCancellationRequested &&
                     ex is IOException or HttpRequestException or OperationCanceledException)

@@ -158,6 +158,11 @@ if ((Get-FileHash -LiteralPath $pythonZip -Algorithm SHA256).Hash -ne $pythonDig
     throw "The Python.org archive failed SHA-256 verification: $pythonZip"
 }
 [IO.Compression.ZipFile]::ExtractToDirectory($pythonZip, (Join-Path $runtime 'python'))
+# Remove unused Python GUI/debugger binaries from the embedded headless spider runtime
+foreach ($unusedPy in "pythonw.exe", "_remote_debugging.pyd") {
+    $pyPath = Join-Path $runtime "python\$unusedPy"
+    if (Test-Path -LiteralPath $pyPath) { Remove-Item -LiteralPath $pyPath -Force }
+}
 
 $webViewBootstrapper = Get-RuntimePrerequisite 'MicrosoftEdgeWebView2Setup.exe' 'https://go.microsoft.com/fwlink/p/?LinkId=2124703'
 $webViewSignature = Get-AuthenticodeSignature -LiteralPath $webViewBootstrapper
@@ -167,13 +172,13 @@ if ($webViewSignature.Status -ne 'Valid' -or $webViewSignature.SignerCertificate
 Copy-Item -LiteralPath $webViewBootstrapper -Destination (Join-Path $runtime 'MicrosoftEdgeWebView2Setup.exe') -Force
 
 $javaOutput = Join-Path $runtime "java"
-$modules = "java.base,java.datatransfer,java.xml,java.prefs,java.desktop,java.logging,java.security.sasl,java.naming,java.net.http,java.scripting,java.transaction.xa,java.sql,jdk.charsets,jdk.crypto.ec,jdk.crypto.mscapi,jdk.httpserver,jdk.localedata,jdk.unsupported,jdk.zipfs"
-& "$env:JAVA_HOME\bin\jlink.exe" --add-modules $modules --compress=2 --no-header-files --no-man-pages --strip-debug --output $javaOutput
+$modules = "java.base,java.xml,java.prefs,java.logging,java.naming,java.net.http,java.sql,jdk.charsets,jdk.crypto.ec,jdk.crypto.mscapi,jdk.httpserver,jdk.localedata,jdk.unsupported,jdk.zipfs"
+& "$env:JAVA_HOME\bin\jlink.exe" --add-modules $modules --include-locales=en,zh --compress=2 --no-header-files --no-man-pages --strip-debug --output $javaOutput
 if ($LASTEXITCODE -ne 0) { throw "jlink failed with exit code $LASTEXITCODE" }
 
-# Remove unused JDK CLI utilities that are never invoked by the app
-foreach ($unusedTool in "jrunscript.exe", "keytool.exe") {
-    $toolPath = Join-Path $javaOutput "bin\$unusedTool"
+# Remove unused JDK CLI utilities and static link lib that are never invoked at runtime
+foreach ($unusedTool in "bin\jrunscript.exe", "bin\keytool.exe", "lib\jvm.lib") {
+    $toolPath = Join-Path $javaOutput $unusedTool
     if (Test-Path -LiteralPath $toolPath) { Remove-Item -LiteralPath $toolPath -Force }
 }
 
@@ -465,7 +470,7 @@ Write-Host ("Size: {0:N0} bytes ({1:N2} MB); SHA256: {2}" -f $file.Length, ($fil
 if (-not $SkipPortableZip) {
     if (Test-Path -LiteralPath $portableZip) { Remove-Item -LiteralPath $portableZip -Force }
     Add-Type -AssemblyName System.IO.Compression.FileSystem
-    [System.IO.Compression.ZipFile]::CreateFromDirectory($publish, $portableZip, [System.IO.Compression.CompressionLevel]::Fastest, $false)
+    [System.IO.Compression.ZipFile]::CreateFromDirectory($publish, $portableZip, [System.IO.Compression.CompressionLevel]::Optimal, $false)
     Assert-ReleaseIntegrity $portableZip
     $zipFile = Get-Item $portableZip
     $zipHash = Get-FileHash $zipFile.FullName -Algorithm SHA256

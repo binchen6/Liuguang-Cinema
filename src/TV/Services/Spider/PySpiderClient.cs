@@ -369,16 +369,43 @@ public sealed class PySpiderClient : IDisposable
                     with urllib.request.urlopen(req, timeout=timeout) as resp:
                         text = resp.read().decode("utf-8", errors="replace")
                         return type("Resp", (), {"text": text, "status_code": resp.status, "json": lambda self=None: json.loads(text)})()
-            def post(self, url, params=None, data=None, json_data=None, headers=None, timeout=15):
+            def _urllib_resp(resp):
+                raw = resp.read()
+                text = raw.decode("utf-8", errors="replace")
+                hdrs = dict(resp.headers.items()) if hasattr(resp, "headers") else {}
+                return type("Resp", (), {
+                    "text": text,
+                    "content": raw,
+                    "status_code": resp.status,
+                    "ok": 200 <= resp.status < 300,
+                    "url": resp.geturl() if hasattr(resp, "geturl") else "",
+                    "headers": hdrs,
+                    "cookies": {},
+                    "encoding": "utf-8",
+                    "json": lambda self=None: json.loads(text)
+                })()
+            def fetch(self, url, params=None, headers=None, timeout=15, verify=True, cookies=None, allow_redirects=True, proxies=None):
                 try:
                     import requests
-                    return requests.post(url, params=params, data=data, json=json_data, headers=headers, timeout=timeout)
+                    return requests.get(url, params=params, headers=headers, timeout=timeout, verify=verify, cookies=cookies, allow_redirects=allow_redirects, proxies=proxies)
                 except ImportError:
                     if params:
                         url = url + ("&" if "?" in url else "?") + urllib.parse.urlencode(params)
+                    req = urllib.request.Request(url, headers=headers or {})
+                    with urllib.request.urlopen(req, timeout=timeout) as resp:
+                        return self._urllib_resp(resp)
+            def post(self, url, params=None, data=None, json=None, json_data=None, headers=None, timeout=15, verify=True, cookies=None, allow_redirects=True, proxies=None):
+                payload = json if json is not None else json_data
+                try:
+                    import requests
+                    return requests.post(url, params=params, data=data, json=payload, headers=headers, timeout=timeout, verify=verify, cookies=cookies, allow_redirects=allow_redirects, proxies=proxies)
+                except ImportError:
+                    import json as _json
+                    if params:
+                        url = url + ("&" if "?" in url else "?") + urllib.parse.urlencode(params)
                     hdrs = dict(headers or {})
-                    if json_data is not None:
-                        raw = json.dumps(json_data).encode("utf-8")
+                    if payload is not None:
+                        raw = _json.dumps(payload).encode("utf-8")
                         hdrs.setdefault("Content-Type", "application/json")
                     elif isinstance(data, dict):
                         raw = urllib.parse.urlencode(data).encode("utf-8")
@@ -387,8 +414,7 @@ public sealed class PySpiderClient : IDisposable
                         raw = (str(data or "")).encode("utf-8")
                     req = urllib.request.Request(url, data=raw, headers=hdrs, method="POST")
                     with urllib.request.urlopen(req, timeout=timeout) as resp:
-                        text = resp.read().decode("utf-8", errors="replace")
-                        return type("Resp", (), {"text": text, "status_code": resp.status, "json": lambda self=None: json.loads(text)})()
+                        return self._urllib_resp(resp)
             _cache = {}
             def getCache(self, key):
                 return self._cache.get(key)

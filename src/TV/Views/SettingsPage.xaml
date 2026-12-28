@@ -1603,7 +1603,7 @@
                                                       MinWidth="0" HorizontalAlignment="Right" VerticalAlignment="Center"
                                                       AutomationProperties.Name="自动检查更新" />
                                     </Grid>
-                                    <ProgressBar Height="3" IsIndeterminate="True" Visibility="{Binding IsCheckingUpdates, Converter={StaticResource BoolToVisibility}}" />
+                                    <ProgressBar Height="3" IsIndeterminate="{Binding IsCheckingUpdates}" Visibility="{Binding IsCheckingUpdates, Converter={StaticResource BoolToVisibility}}" />
                                     <TextBlock Text="{Binding UpdateStatus}" Style="{StaticResource MetaText}" TextWrapping="Wrap" />
                                 </StackPanel>
                             </Border>

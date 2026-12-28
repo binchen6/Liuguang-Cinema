@@ -505,7 +505,7 @@
                                         AutomationProperties.Name="移除影视库" />
                             </StackPanel>
                         </Grid>
-                        <ProgressBar Grid.Row="1" IsIndeterminate="True" Height="2" Margin="0,4,0,0"
+                        <ProgressBar Grid.Row="1" IsIndeterminate="{Binding IsMediaServerLoading}" Height="2" Margin="0,4,0,0"
                                      Visibility="{Binding IsMediaServerLoading, Converter={StaticResource BoolToVisibility}}" />
                     </Grid>
                 </controls:GlassSurface>

@@ -146,6 +146,8 @@ public sealed class EnhancedVideoRenderer : UserControl, IDisposable
     private bool _swapChainBound;
     private int _activeRenderPasses;
     private int _presentedFrames;
+    private long _uploadedFrameId;
+    private int _uploadedFormatGeneration = -1;
     private FrameBuffer? _pendingFrame;
     private FrameBuffer? _lastPresentedFrame;
     private string _initializationStage = "device";
@@ -417,6 +419,7 @@ public sealed class EnhancedVideoRenderer : UserControl, IDisposable
                         {
                             if (ReferenceEquals(_lastPresentedFrame, frame)) _lastPresentedFrame = null;
                             _retiredFrames.Remove(frame);
+                            frame.State = FrameState.Free;
                             DisposeFrameLocked(frame);
                         }
                         else if (isRedraw)
@@ -856,19 +859,24 @@ public sealed class EnhancedVideoRenderer : UserControl, IDisposable
             if (_sourceView0 is null || _sourceViews is null || (inputFormat != InputPixelFormat.Rv32 && _sourceView1 is null))
                 return false;
 
-            if (inputFormat == InputPixelFormat.P010)
+            if (_uploadedFrameId != frame.Id || _uploadedFormatGeneration != frame.Generation)
             {
-                UploadPlane(_sourceTexture0!, frame.Planes[0], pitchY, width * 2, height);
-                UploadPlane(_sourceTexture1!, frame.Planes[1], pitchUv, ((width + 1) / 2) * 4, (height + 1) / 2);
-            }
-            else if (inputFormat == InputPixelFormat.Nv12)
-            {
-                UploadPlane(_sourceTexture0!, frame.Planes[0], pitchY, width, height);
-                UploadPlane(_sourceTexture1!, frame.Planes[1], pitchUv, ((width + 1) / 2) * 2, (height + 1) / 2);
-            }
-            else
-            {
-                UploadPlane(_sourceTexture0!, frame.Planes[0], pitchY, width * 4, height);
+                if (inputFormat == InputPixelFormat.P010)
+                {
+                    UploadPlane(_sourceTexture0!, frame.Planes[0], pitchY, width * 2, height);
+                    UploadPlane(_sourceTexture1!, frame.Planes[1], pitchUv, ((width + 1) / 2) * 4, (height + 1) / 2);
+                }
+                else if (inputFormat == InputPixelFormat.Nv12)
+                {
+                    UploadPlane(_sourceTexture0!, frame.Planes[0], pitchY, width, height);
+                    UploadPlane(_sourceTexture1!, frame.Planes[1], pitchUv, ((width + 1) / 2) * 2, (height + 1) / 2);
+                }
+                else
+                {
+                    UploadPlane(_sourceTexture0!, frame.Planes[0], pitchY, width * 4, height);
+                }
+                _uploadedFrameId = frame.Id;
+                _uploadedFormatGeneration = frame.Generation;
             }
 
 #if WINUI_PLAYBACK_QA
@@ -998,7 +1006,7 @@ public sealed class EnhancedVideoRenderer : UserControl, IDisposable
             var update = Stopwatch.GetTimestamp();
 #endif
             var mappedSettings = _context.MapSubresource(_settings, 0, MapMode.WriteDiscard, SharpDX.Direct3D11.MapFlags.None);
-            try { Marshal.StructureToPtr(settings, mappedSettings.DataPointer, false); }
+            try { unsafe { System.Runtime.CompilerServices.Unsafe.Write((void*)mappedSettings.DataPointer, settings); } }
             finally { _context.UnmapSubresource(_settings, 0); }
 
             // Skip full-viewport clear when video fills the entire swapchain without letterbox/pillarbox bars.
@@ -1618,6 +1626,8 @@ public sealed class EnhancedVideoRenderer : UserControl, IDisposable
         _context = null;
         _device = null;
         _swapChainIsHdr = false;
+        _uploadedFrameId = 0;
+        _uploadedFormatGeneration = -1;
     }
 
     internal void DetachCallbacks()
@@ -1749,6 +1759,7 @@ public sealed class EnhancedVideoRenderer : UserControl, IDisposable
     {
         if (_disposed) return;
         _disposed = true;
+        _resizeTimer.Stop();
         Diagnostics.Log("Enhanced video dispose: detach");
         _renderSignal.Set();
         Detach();

@@ -403,12 +403,17 @@ public sealed class SpiderRuntime : IDisposable
         _writeLock.Wait();
         try
         {
+            Process? killTarget = null;
             lock (_sync)
             {
                 if (expected is not null && !ReferenceEquals(_process, expected)) return;
-                try { if (_process is { HasExited: false }) _process.Kill(true); } catch { }
-                _process?.Dispose();
+                killTarget = _process;
                 _process = null;
+            }
+            if (killTarget is not null)
+            {
+                try { if (!killTarget.HasExited) killTarget.Kill(true); } catch { }
+                killTarget.Dispose();
             }
         }
         finally { _writeLock.Release(); }
@@ -420,8 +425,8 @@ public sealed class SpiderRuntime : IDisposable
         {
             if (_disposed) return;
             _disposed = true;
-            Restart();
         }
+        Restart();
         foreach (var pair in _pending.ToArray())
             if (_pending.TryRemove(pair.Key, out var pending)) pending.Completion.TrySetException(new ObjectDisposedException(nameof(SpiderRuntime)));
     }

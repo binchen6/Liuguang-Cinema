@@ -181,6 +181,7 @@ public sealed class CloudDriveService : IDisposable
         var result = CloudMediaCredentials.Bind(await play(_providers[provider], entry.File, cancellationToken).ConfigureAwait(false), provider, account);
         var accelerate = !string.Equals(await _database.GetSettingAsync("playback.cloudAcceleration", cancellationToken).ConfigureAwait(false), "false", StringComparison.OrdinalIgnoreCase);
         var threads = accelerate ? await ReadIntAsync("playback.cloudThreads", CloudReadAhead.DefaultConnections, 1, CloudReadAhead.MaxConnections, cancellationToken).ConfigureAwait(false) : 1;
+        if (provider == CloudProviderKind.Baidu) threads = Math.Min(threads, 2);
         var chunk = await ReadIntAsync("playback.cloudChunkMb", CloudReadAhead.DefaultChunkMiB, 1, CloudReadAhead.MaxChunkMiB, cancellationToken).ConfigureAwait(false);
         async Task<CloudPlayResult> RefreshAsync(CancellationToken token)
         {

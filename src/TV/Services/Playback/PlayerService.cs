@@ -356,7 +356,8 @@ public sealed partial class PlayerService : IDisposable
                 Diagnostics.Log("Video core reinitialization: dispose media player");
                 _mediaPlayer?.Dispose();
                 Diagnostics.Log("Video core reinitialization: dispose libvlc");
-                var retainVideoOutput = _libVLC is not null && _customCallbackRuntimes.Contains(_libVLC);
+                bool retainVideoOutput;
+        lock (_coreSync) { retainVideoOutput = _libVLC is not null && _customCallbackRuntimes.Contains(_libVLC); }
                 DisposeLibVlcCore();
                 _mediaPlayer = null;
                 _libVLC = null;
@@ -2349,7 +2350,8 @@ public sealed partial class PlayerService : IDisposable
         Diagnostics.Log("PlayerService dispose: media player");
         _mediaPlayer?.Dispose();
         Diagnostics.Log("PlayerService dispose: libvlc");
-        var retainVideoOutput = _libVLC is not null && _customCallbackRuntimes.Contains(_libVLC);
+        bool retainVideoOutput;
+        lock (_coreSync) { retainVideoOutput = _libVLC is not null && _customCallbackRuntimes.Contains(_libVLC); }
         DisposeLibVlcCore();
         _mediaPlayer = null;
         _libVLC = null;

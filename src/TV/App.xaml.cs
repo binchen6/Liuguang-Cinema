@@ -70,7 +70,7 @@ public sealed partial class App : Application
         try { StartApprovedApp(); }
         catch (Exception ex)
         {
-            Diagnostics.Log("完整模式启动失败 " + ex.GetType().Name);
+            Diagnostics.Log($"完整模式启动失败 {ex.GetType().Name}: {ex.Message}");
             try { Services?.Dispose(); }
             finally { Current.Exit(); }
         }
@@ -84,7 +84,7 @@ public sealed partial class App : Application
     private static void StartApprovedApp()
     {
         Services = new AppServices(PlayerOnly);
-        if (!PlayerOnly) _ = Task.Run(Services.SiteLink.Resume);
+        if (!PlayerOnly) _ = Task.Run(() => Services.SiteLink.Resume());
         Diagnostics.Log("Application launch" + (PlayerOnly ? " (direct local player)" : string.Empty));
         _ = Task.Run(async () =>
         {

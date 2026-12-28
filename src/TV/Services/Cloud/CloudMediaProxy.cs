@@ -1354,10 +1354,8 @@ public sealed partial class CloudMediaProxy : IDisposable
             webDavProbe?.Finish();
             // A 200 already carries the sequential body. Never replay authorization
             // failures or throttling just because the probe was a bounded range.
-            var retryOriginal = webDavProbe != null
-                ? upstream.Response.StatusCode is (HttpStatusCode.PartialContent or HttpStatusCode.BadRequest or HttpStatusCode.RequestedRangeNotSatisfiable)
-                    && planned.InitialRange != range
-                : upstream.Response.StatusCode is not (HttpStatusCode.OK or HttpStatusCode.Gone);
+            var retryOriginal = planned.InitialRange != range &&
+                upstream.Response.StatusCode is (HttpStatusCode.PartialContent or HttpStatusCode.BadRequest or HttpStatusCode.RequestedRangeNotSatisfiable);
             if (retryOriginal)
             {
                 upstream.Response.Dispose();
@@ -1417,7 +1415,8 @@ public sealed partial class CloudMediaProxy : IDisposable
                 recoverVodDemand: demandToken.CanBeCanceled, token: demandToken).ConfigureAwait(false);
             if (planned is not null && !AcceptInitialRange(upstream.Response, planned))
             {
-                if (upstream.Response.StatusCode is not (HttpStatusCode.OK or HttpStatusCode.Gone))
+                if (planned.InitialRange != range &&
+                    upstream.Response.StatusCode is (HttpStatusCode.PartialContent or HttpStatusCode.BadRequest or HttpStatusCode.RequestedRangeNotSatisfiable))
                 {
                     upstream.Response.Dispose();
                     upstream = await SendUpstreamAsync(HttpMethod.Get, origin, origin, refreshed.Headers, range, upstreamAgent).ConfigureAwait(false);

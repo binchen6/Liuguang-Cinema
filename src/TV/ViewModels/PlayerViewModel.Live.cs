@@ -75,6 +75,7 @@ public sealed partial class PlayerViewModel
         return next;
     }
 
+    private bool _lastCanReturnToLive;
     private void UpdateLiveClock(PlayerSnapshot snapshot, PlaybackSeekCoordinator.TickDecision decision)
     {
         var now = DateTimeOffset.UtcNow;
@@ -104,6 +105,11 @@ public sealed partial class PlayerViewModel
         }
         DurationText = DurationMs > 0 ? Format((long)DurationMs) : "";
         PositionText = DurationMs > 0 ? Format((long)PositionMs) : "直播";
-        OnPropertyChanged(nameof(CanReturnToLive));
+        var canReturn = CanReturnToLive;
+        if (canReturn != _lastCanReturnToLive)
+        {
+            _lastCanReturnToLive = canReturn;
+            OnPropertyChanged(nameof(CanReturnToLive));
+        }
     }
 }

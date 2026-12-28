@@ -52,7 +52,7 @@ internal sealed class ProcessAudioLoopbackCapture : IDisposable
             var isProcessLoopback = false;
             try
             {
-                client = TryActivateProcessLoopback();
+                client = TryActivateProcessLoopback(token);
                 isProcessLoopback = client is not null;
             }
             catch (Exception ex)
@@ -191,7 +191,7 @@ internal sealed class ProcessAudioLoopbackCapture : IDisposable
         }
     }
 
-    private static IAudioClient? TryActivateProcessLoopback()
+    private static IAudioClient? TryActivateProcessLoopback(CancellationToken cancellationToken)
     {
         // Requires Windows 10 Build 20348+ (Windows 10 21H2 Server / Windows 11)
         if (Environment.OSVersion.Version.Build < 20348) return null;
@@ -227,7 +227,7 @@ internal sealed class ProcessAudioLoopbackCapture : IDisposable
                     handler.FreeNativeBuffersNow();
                     return null;
                 }
-                var result = handler.WaitResult(TimeSpan.FromSeconds(3));
+                var result = handler.WaitResult(TimeSpan.FromSeconds(3), cancellationToken);
                 if (result is null) Diagnostics.Log($"WASAPI process activation failed: 0x{handler.Status:X8}");
                 return result;
             }
@@ -424,9 +424,10 @@ internal sealed class ProcessAudioLoopbackCapture : IDisposable
             return 0;
         }
 
-        public IAudioClient? WaitResult(TimeSpan timeout)
+        public IAudioClient? WaitResult(TimeSpan timeout, CancellationToken cancellationToken = default)
         {
-            _done.Wait(timeout);
+            try { _done.Wait(timeout, cancellationToken); }
+            catch (OperationCanceledException) { return null; }
             return Volatile.Read(ref _completed) != 0 ? Interlocked.Exchange(ref _result, null) : null;
         }
 

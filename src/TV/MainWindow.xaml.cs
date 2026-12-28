@@ -889,9 +889,19 @@ public sealed partial class MainWindow : Window, IDisposable
         ScheduleTitleBarInput();
     }
 
+    private Windows.Foundation.TypedEventHandler<XamlRoot, XamlRootChangedEventArgs>? _xamlRootChangedHandler;
+    private XamlRoot? _subscribedXamlRoot;
+
     private void OnTitleBarLoaded(object sender, RoutedEventArgs e)
     {
-        AppTitleBar.XamlRoot.Changed += (_, _) => ScheduleTitleBarInput();
+        if (AppTitleBar.XamlRoot is { } root && !ReferenceEquals(_subscribedXamlRoot, root))
+        {
+            if (_subscribedXamlRoot is not null && _xamlRootChangedHandler is not null)
+                _subscribedXamlRoot.Changed -= _xamlRootChangedHandler;
+            _xamlRootChangedHandler ??= (_, _) => ScheduleTitleBarInput();
+            _subscribedXamlRoot = root;
+            root.Changed += _xamlRootChangedHandler;
+        }
         UpdateWindowChrome();
     }
 
@@ -1228,6 +1238,11 @@ public sealed partial class MainWindow : Window, IDisposable
         CapturePlacement();
         SavePlacement();
         _closing = true;
+        if (_subscribedXamlRoot is not null && _xamlRootChangedHandler is not null)
+        {
+            _subscribedXamlRoot.Changed -= _xamlRootChangedHandler;
+            _subscribedXamlRoot = null;
+        }
         AppTypography.Changed -= OnTypographyChanged;
         if (!IsPlaybackOnly) App.Services.SiteLink.Synced -= LinkedDataChanged;
         _closeFlyout?.Hide();

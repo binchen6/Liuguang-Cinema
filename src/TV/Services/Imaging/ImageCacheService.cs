@@ -587,14 +587,8 @@ public sealed partial class ImageCacheService : IDisposable
 
     private static async Task<DecodedImage> SetSourceOnUiAsync(byte[] bytes, int decodeWidth)
     {
-        using var stream = new InMemoryRandomAccessStream();
-        using (var writer = new DataWriter(stream))
-        {
-            writer.WriteBytes(bytes);
-            await writer.StoreAsync();
-            writer.DetachStream();
-        }
-        stream.Seek(0);
+        using var memory = new MemoryStream(bytes, writable: false);
+        using var stream = memory.AsRandomAccessStream();
         var image = new BitmapImage
         {
             DecodePixelWidth = decodeWidth,

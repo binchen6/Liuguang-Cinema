@@ -669,8 +669,7 @@ public sealed partial class LibraryViewModel : ObservableObject, IDisposable
     internal async Task OpenServerAsync(MediaServerConfig server)
     {
         _mediaServerCts?.Cancel();
-        _mediaServerCts?.Dispose();
-        var cts = new CancellationTokenSource();
+        using var cts = new CancellationTokenSource();
         _mediaServerCts = cts;
         var token = cts.Token;
 
@@ -706,39 +705,43 @@ public sealed partial class LibraryViewModel : ObservableObject, IDisposable
         catch (OperationCanceledException) when (token.IsCancellationRequested) { }
         catch (MediaServerAuthException ex)
         {
-            if (cts.IsCancellationRequested || !ReferenceEquals(cts, _mediaServerCts)) return;
+            if (token.IsCancellationRequested || !ReferenceEquals(cts, _mediaServerCts)) return;
             MediaServerNeedsReauth = true;
             EmptyMediaServer = "认证已过期";
             ReportError(ex.Message);
         }
         catch (Exception ex)
         {
-            if (cts.IsCancellationRequested || !ReferenceEquals(cts, _mediaServerCts)) return;
+            if (token.IsCancellationRequested || !ReferenceEquals(cts, _mediaServerCts)) return;
             EmptyMediaServer = "连接失败";
             ReportError($"无法读取 {server.DisplayName}：{ex.Message}");
         }
         finally
         {
-            if (ReferenceEquals(_mediaServerCts, cts)) IsMediaServerLoading = false;
+            if (ReferenceEquals(_mediaServerCts, cts))
+            {
+                _mediaServerCts = null;
+                IsMediaServerLoading = false;
+            }
         }
     }
 
     internal async Task BrowseMediaServerAsync(MediaServerConfig server, string pathOrParentId, bool reset)
     {
         _mediaServerCts?.Cancel();
-        _mediaServerCts?.Dispose();
-        var cts = new CancellationTokenSource();
+        using var cts = new CancellationTokenSource();
         _mediaServerCts = cts;
+        var token = cts.Token;
         IsMediaServerLoading = true;
         MediaServerNeedsReauth = false;
         try
         {
-            await BrowseMediaServerCoreAsync(server, pathOrParentId, reset, cts.Token);
+            await BrowseMediaServerCoreAsync(server, pathOrParentId, reset, token);
         }
-        catch (OperationCanceledException) when (cts.IsCancellationRequested) { }
+        catch (OperationCanceledException) when (token.IsCancellationRequested) { }
         catch (MediaServerAuthException ex)
         {
-            if (cts.IsCancellationRequested || !ReferenceEquals(cts, _mediaServerCts)) return;
+            if (token.IsCancellationRequested || !ReferenceEquals(cts, _mediaServerCts)) return;
             MediaServerNeedsReauth = true;
             EmptyMediaServer = "认证已过期";
             ReportError(ex.Message);

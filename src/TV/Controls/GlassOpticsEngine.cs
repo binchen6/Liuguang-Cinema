@@ -1114,7 +1114,8 @@ public static partial class GlassOpticsEngine
             if (!TryEnsureVisuals()) return;
             if (_width <= 1f || _height <= 1f) SyncGeometry();
 
-            if (_isHovering && x == _lastX && y == _lastY && _dragging == wasDragging) return;
+            if (_isHovering && _dragging == wasDragging &&
+                MathF.Abs(x - _lastX) < 1.25f && MathF.Abs(y - _lastY) < 1.25f) return;
 
             if (!_isHovering)
             {

@@ -1078,6 +1078,18 @@ public sealed partial class SourceConfigService : IDisposable
                 i++;
                 continue;
             }
+            if (c == '#')
+            {
+                i++;
+                while (i < raw.Length && raw[i] != '\n' && raw[i] != '\r') i++;
+                continue;
+            }
+            if (c is '\u00A0' or '\u200B' or '\uFEFF')
+            {
+                sb.Append(' ');
+                i++;
+                continue;
+            }
             if (c == '/' && i + 1 < raw.Length)
             {
                 if (raw[i + 1] == '/')

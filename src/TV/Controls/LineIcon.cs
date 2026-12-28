@@ -125,17 +125,18 @@ public sealed class LineIcon : UserControl
 
         try
         {
-            var escaped = System.Security.SecurityElement.Escape(PathData);
-            var xaml = $"<Path xmlns='http://schemas.microsoft.com/winfx/2006/xaml/presentation' Data='{escaped}' />";
-            if (XamlReader.Load(xaml) is Microsoft.UI.Xaml.Shapes.Path path)
+            var geometry = Microsoft.UI.Xaml.Markup.XamlBindingHelper.ConvertValue(typeof(Geometry), PathData) as Geometry;
+            if (geometry is null) return;
+            var path = new Microsoft.UI.Xaml.Shapes.Path
             {
-                path.StrokeLineJoin = PenLineJoin.Round;
-                path.StrokeStartLineCap = PenLineCap.Round;
-                path.StrokeEndLineCap = PenLineCap.Round;
-                _path = path;
-                _canvas.Children.Add(path);
-                ApplyBrush();
-            }
+                Data = geometry,
+                StrokeLineJoin = PenLineJoin.Round,
+                StrokeStartLineCap = PenLineCap.Round,
+                StrokeEndLineCap = PenLineCap.Round
+            };
+            _path = path;
+            _canvas.Children.Add(path);
+            ApplyBrush();
         }
         catch
         {

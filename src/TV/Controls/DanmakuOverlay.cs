@@ -122,7 +122,8 @@ public sealed partial class DanmakuOverlay : Canvas
         Clip = _clip;
         SizeChanged += OnSizeChanged;
         _scheduler = DispatcherQueue.CreateTimer();
-        _scheduler.Interval = TimeSpan.FromMilliseconds(16);
+        // Horizontal scrolling runs on the Composition thread; 50ms tick suffices for spawning/recycling without wasting 60Hz CPU wakeups.
+        _scheduler.Interval = TimeSpan.FromMilliseconds(50);
         _scheduler.Tick += OnSchedule;
         Loaded += (_, _) => UpdateRendering();
         Unloaded += (_, _) => ReleasePool();
@@ -582,6 +583,9 @@ public sealed partial class DanmakuOverlay : Canvas
             node.ScrollCompleted = true;
             node.MotionBatch = null;
             batch.Dispose();
+            var idx = _active.IndexOf(node);
+            if (idx >= 0)
+                Recycle(idx);
         };
         node.Visual.StartAnimation("Translation", animation);
         batch.End();

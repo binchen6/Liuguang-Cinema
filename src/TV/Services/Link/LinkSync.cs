@@ -167,7 +167,9 @@ internal sealed class LinkSync(DatabaseService database, Func<SourceConfigServic
         foreach (var row in sent) Remember(row);
         var additions = rows.Where(row => !local.TryGetValue(row.Key, out var here)
             ? row.At > seen.GetValueOrDefault(row.Identity)
-            : row.At > here.At && row.Scope is (int)LinkScope.History or (int)LinkScope.Preferences).ToArray();
+            : row.Scope == (int)LinkScope.Preferences
+                ? row.At > here.At || (row.At == here.At && StringComparer.Ordinal.Compare(row.Value, here.Value) > 0)
+                : row.At > here.At && row.Scope == (int)LinkScope.History).ToArray();
         var needsLibrary=additions.Any(row => row.Scope!=(int)LinkScope.Preferences);
         var knownRepositories = needsLibrary
             ? (await config().GetImportsAsync(token).ConfigureAwait(false)).Select(repo => repo.Url).ToHashSet(StringComparer.OrdinalIgnoreCase)

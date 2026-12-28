@@ -1,5 +1,6 @@
 using System.Text;
 using System.Text.RegularExpressions;
+using System.Threading.Channels;
 
 namespace TV.Services;
 
@@ -7,23 +8,56 @@ public static partial class Diagnostics
 {
     private const long MaximumLogBytes = 2 * 1024 * 1024;
     private static readonly object Sync = new();
+    private static readonly Channel<string> Queue = Channel.CreateBounded<string>(new BoundedChannelOptions(2048)
+    {
+        FullMode = BoundedChannelFullMode.DropOldest,
+        SingleReader = false,
+        SingleWriter = false
+    });
+    private static readonly Task Consumer = Task.Factory.StartNew(ConsumeLoop, CancellationToken.None,
+        TaskCreationOptions.LongRunning, TaskScheduler.Default);
     private static StreamWriter? _writer;
     private static long _size;
-    private static bool _closed;
+    private static int _closed;
     private static bool _dirCreated;
     private static long _nextRotateAttemptTick;
 
     public static void Log(string message)
     {
-        if (string.IsNullOrEmpty(message)) return;
-        var safe = Redact(message);
+        if (string.IsNullOrEmpty(message) || Volatile.Read(ref _closed) != 0) return;
+        Queue.Writer.TryWrite($"[{DateTimeOffset.Now:O}] {message}");
+    }
+
+    private static void ConsumeLoop()
+    {
+        var reader = Queue.Reader;
+        while (reader.WaitToReadAsync().AsTask().GetAwaiter().GetResult())
+        {
+            while (reader.TryRead(out var entry))
+            {
+                WriteEntry(entry);
+            }
+        }
+    }
+
+    private static void DrainPending()
+    {
+        while (Queue.Reader.TryRead(out var entry))
+            WriteEntry(entry);
+    }
+
+    private static void WriteEntry(string entry)
+    {
+        var split = entry.IndexOf(']');
+        var safe = split >= 0 && split + 2 <= entry.Length
+            ? entry[..(split + 2)] + Redact(entry[(split + 2)..])
+            : Redact(entry);
         lock (Sync)
         {
-            if (_closed) return;
             try
             {
                 var path = Path.Combine(Persistence.AppPaths.Root, "diagnostic.log");
-                if (_writer is null && !Library.OfflineMedia.LocalPath(path,allowMissing:true)) return;
+                if (_writer is null && !Library.OfflineMedia.LocalPath(path, allowMissing: true)) return;
                 if (!_dirCreated)
                 {
                     Directory.CreateDirectory(Persistence.AppPaths.Root);
@@ -41,9 +75,8 @@ public static partial class Diagnostics
                     _writer = new StreamWriter(new FileStream(path, FileMode.Append, FileAccess.Write,
                         FileShare.ReadWrite | FileShare.Delete), new UTF8Encoding(false)) { AutoFlush = true };
                 }
-                var line = $"[{DateTimeOffset.Now:O}] {safe}";
-                _writer.WriteLine(line);
-                _size += Encoding.UTF8.GetByteCount(line) + Environment.NewLine.Length;
+                _writer.WriteLine(safe);
+                _size += Encoding.UTF8.GetByteCount(safe) + Environment.NewLine.Length;
                 if (_size >= MaximumLogBytes && Environment.TickCount64 >= _nextRotateAttemptTick)
                 {
                     _writer.Dispose();
@@ -72,7 +105,7 @@ public static partial class Diagnostics
 
     private static void RotateCore(string path)
     {
-        if (!Library.OfflineMedia.LocalPath(path) || !Library.OfflineMedia.LocalPath(path + ".1",allowMissing:true)) return;
+        if (!Library.OfflineMedia.LocalPath(path) || !Library.OfflineMedia.LocalPath(path + ".1", allowMissing: true)) return;
         File.Move(path, path + ".1", true);
         _size = 0;
     }
@@ -80,6 +113,7 @@ public static partial class Diagnostics
     /// <summary>Flushes buffered diagnostic log lines to disk without closing the active writer.</summary>
     public static void Flush()
     {
+        DrainPending();
         lock (Sync)
         {
             try { _writer?.Flush(); }
@@ -90,6 +124,7 @@ public static partial class Diagnostics
     /// <summary>Closes the active log writer so a subsequent log write creates a fresh file after cleanup.</summary>
     public static void ResetWriter()
     {
+        DrainPending();
         lock (Sync)
         {
             try { _writer?.Dispose(); }
@@ -101,10 +136,13 @@ public static partial class Diagnostics
 
     public static void Shutdown()
     {
+        if (Interlocked.Exchange(ref _closed, 1) != 0) return;
+        Queue.Writer.TryComplete();
+        try { Consumer.Wait(TimeSpan.FromSeconds(2)); }
+        catch { }
+        DrainPending();
         lock (Sync)
         {
-            if (_closed) return;
-            _closed = true;
             try { _writer?.Dispose(); }
             catch { }
             _writer = null;

@@ -78,6 +78,18 @@ public sealed class EpgService : IDisposable
                 foreach (var mapped in mappedIds)
                     if (seenIds.Add(mapped)) candidateIds.Add(mapped);
             }
+            var norm = NormalizeChannelKey(rawId);
+            if (norm.Length > 0 && cache.NameToChannelIds.TryGetValue("~" + norm, out var normIds))
+            {
+                foreach (var mapped in normIds)
+                    if (seenIds.Add(mapped)) candidateIds.Add(mapped);
+            }
+            var stripped = StripQualitySuffix(norm);
+            if (stripped.Length > 0 && stripped != norm && cache.NameToChannelIds.TryGetValue("~" + stripped, out var strippedIds))
+            {
+                foreach (var mapped in strippedIds)
+                    if (seenIds.Add(mapped)) candidateIds.Add(mapped);
+            }
         }
         foreach (var id in candidateIds)
         {
@@ -136,12 +148,24 @@ public sealed class EpgService : IDisposable
                 {
                     var label = display.Value.Trim();
                     if (label.Length == 0) continue;
-                    if (!nameMap.TryGetValue(label, out var ids))
+                    void Register(string key)
                     {
-                        ids = [];
-                        nameMap[label] = ids;
+                        if (key.Length == 0) return;
+                        if (!nameMap.TryGetValue(key, out var ids))
+                        {
+                            ids = [];
+                            nameMap[key] = ids;
+                        }
+                        if (!ids.Contains(channelId, StringComparer.OrdinalIgnoreCase)) ids.Add(channelId);
                     }
-                    if (!ids.Contains(channelId, StringComparer.OrdinalIgnoreCase)) ids.Add(channelId);
+                    Register(label);
+                    var norm = NormalizeChannelKey(label);
+                    if (norm.Length > 0)
+                    {
+                        Register("~" + norm);
+                        var stripped = StripQualitySuffix(norm);
+                        if (stripped != norm) Register("~" + stripped);
+                    }
                 }
                 continue;
             }
@@ -158,6 +182,18 @@ public sealed class EpgService : IDisposable
         }
         return (result, nameMap);
     }
+
+    internal static string NormalizeChannelKey(string raw)
+    {
+        if (string.IsNullOrWhiteSpace(raw)) return string.Empty;
+        var sb = new System.Text.StringBuilder(raw.Length);
+        foreach (var ch in raw.ToLowerInvariant())
+            if (char.IsLetterOrDigit(ch) || ch is >= '\u4e00' and <= '\u9fff') sb.Append(ch);
+        return sb.ToString();
+    }
+
+    private static string StripQualitySuffix(string key) =>
+        System.Text.RegularExpressions.Regex.Replace(key, "(?:4k|8k|uhd|fhd|hd|sd|超清|高清|标清|综合|卫视高清)$", "") is { Length: > 0 } s ? s : key;
 
     private static DateTimeOffset ParseTime(string? value)
     {

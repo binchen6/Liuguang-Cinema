@@ -16,7 +16,10 @@ public sealed record HttpPayload(byte[] Content, string ContentType, Uri FinalUr
     internal string? CharacterSet { get; init; }
 }
 public sealed record HttpMediaRange(byte[] Content, long? TotalLength, Uri FinalUri);
-public sealed record HttpExchangeResult(HttpPayload Payload, HttpStatusCode StatusCode, IReadOnlyList<string> SetCookies, bool HasCloudflareChallenge);
+public sealed record HttpExchangeResult(HttpPayload Payload, HttpStatusCode StatusCode, IReadOnlyList<string> SetCookies, bool HasCloudflareChallenge)
+{
+    public IReadOnlyDictionary<string, string>? ResponseHeaders { get; init; }
+}
 
 public sealed class SourceHttpClient : IDisposable
 {
@@ -127,12 +130,66 @@ public sealed class SourceHttpClient : IDisposable
             var payload = response.IsSuccessStatusCode && !hasCf && skipBodyForContentType?.Invoke(contentType) == true
                 ? new HttpPayload([], contentType, response.RequestMessage?.RequestUri ?? uri)
                 : await ReadPayloadAsync(response, uri, maxBytes, timeout.Token).ConfigureAwait(false);
-            return new HttpExchangeResult(payload, response.StatusCode, setCookies, hasCf);
+            return new HttpExchangeResult(payload, response.StatusCode, setCookies, hasCf)
+            {
+                ResponseHeaders = ReadResponseHeaders(response)
+            };
         }
         catch (OperationCanceledException ex) when (!cancellationToken.IsCancellationRequested)
         {
             throw new TimeoutException("请求超时，请稍后重试。", ex);
         }
+    }
+
+    internal async Task<HttpExchangeResult> SendExchangeAsync(
+        HttpMethod method,
+        string url,
+        IReadOnlyDictionary<string, string>? headers = null,
+        string? body = null,
+        string contentType = "application/json",
+        int maxBytes = 4 * 1024 * 1024,
+        CancellationToken cancellationToken = default,
+        TimeSpan? requestTimeout = null)
+    {
+        if (!Uri.TryCreate(url, UriKind.Absolute, out var uri) || uri.Scheme is not ("http" or "https"))
+            throw new ArgumentException("仅支持有效的 HTTP/HTTPS 地址。", nameof(url));
+
+        using var timeout = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
+        timeout.CancelAfter(requestTimeout ?? TimeSpan.FromSeconds(20));
+        using var content = body is not null && method != HttpMethod.Get && method != HttpMethod.Head
+            ? new StringContent(body, Encoding.UTF8, string.IsNullOrWhiteSpace(contentType) ? "application/json" : contentType.Split(';')[0].Trim())
+            : null;
+        try
+        {
+            using var response = await SendFollowingAsync(method, uri, headers, content, false, timeout.Token).ConfigureAwait(false);
+            var setCookies = ReadSetCookies(response);
+            var hasCf = response.Headers.TryGetValues("cf-mitigated", out var cfValues) &&
+                cfValues.Any(v => v.Contains("challenge", StringComparison.OrdinalIgnoreCase));
+            var payload = method == HttpMethod.Head
+                ? new HttpPayload([], response.Content.Headers.ContentType?.MediaType ?? string.Empty, response.RequestMessage?.RequestUri ?? uri)
+                : await ReadPayloadAsync(response, uri, maxBytes, timeout.Token).ConfigureAwait(false);
+            return new HttpExchangeResult(payload, response.StatusCode, setCookies, hasCf)
+            {
+                ResponseHeaders = ReadResponseHeaders(response)
+            };
+        }
+        catch (OperationCanceledException ex) when (!cancellationToken.IsCancellationRequested)
+        {
+            throw new TimeoutException("请求超时，请稍后重试。", ex);
+        }
+    }
+
+    private static Dictionary<string, string> ReadResponseHeaders(HttpResponseMessage response)
+    {
+        var map = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
+        foreach (var header in response.Headers)
+        {
+            if (header.Key.Equals("set-cookie", StringComparison.OrdinalIgnoreCase)) continue;
+            map[header.Key.ToLowerInvariant()] = string.Join(", ", header.Value);
+        }
+        foreach (var header in response.Content.Headers)
+            map[header.Key.ToLowerInvariant()] = string.Join(", ", header.Value);
+        return map;
     }
 
     /// <summary>

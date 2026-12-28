@@ -43,6 +43,16 @@ internal sealed partial record LiveArchive(string Mode, string Template, int Day
             }, CultureInfo.InvariantCulture),
             _ => match.Value
         });
+        if (formatted.Contains("${("))
+        {
+            var endTime = end.UtcDateTime.AddHours(CorrectionHours);
+            formatted = System.Text.RegularExpressions.Regex.Replace(formatted, @"\$\{\(([be])\)([^}]+)\}", m =>
+            {
+                var target = m.Groups[1].Value == "b" ? time : endTime;
+                try { return target.ToString(m.Groups[2].Value, CultureInfo.InvariantCulture); }
+                catch { return m.Value; }
+            });
+        }
         if (formatted == Template || formatted.Contains('{') || !Uri.TryCreate(channel.Url, UriKind.Absolute, out var live)) return null;
         Uri? result;
         if (Mode == "default") Uri.TryCreate(Playlist, formatted, out result);

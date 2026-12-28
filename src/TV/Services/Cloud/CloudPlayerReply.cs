@@ -169,7 +169,7 @@ internal static class CloudPlayerReply
         foreach (var row in list.EnumerateArray().Take(32))
         {
             var info = ali ? row : Field(row, "video_info");
-            if (!Success(row, file, finished: ali) || !ali && !Success(info, file)) continue;
+            if (!Success(row, file, finished: ali, selectedDownload: !ali) || !ali && !Success(info, file, selectedDownload: true)) continue;
             var url = Address(Text(info, "url"));
             if (url.Length == 0) continue;
             if (!int.TryParse(Text(info, "height"), out var height) || height <= 0)

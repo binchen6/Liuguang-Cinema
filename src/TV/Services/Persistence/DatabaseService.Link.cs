@@ -129,7 +129,9 @@ public sealed partial class DatabaseService
                         LinkSyncPolicy.Preference(row.Id, row.Value, true, _settings.GetValueOrDefault(setting)) is not { } value) continue;
                     var clock = LinkSyncPolicy.ClockKey(setting);
                     var local = long.TryParse(_settings.GetValueOrDefault(clock), out var stamp) ? stamp : _settings.ContainsKey(setting) ? 1L : 0L;
-                    if (local >= row.At || !LinkSyncPolicy.Valid(row,LinkScope.Preferences,DateTimeOffset.UtcNow.ToUnixTimeMilliseconds())) continue;
+                    var existingVal = _settings.GetValueOrDefault(setting) ?? string.Empty;
+                    var losesTie = local == row.At && StringComparer.Ordinal.Compare(value, existingVal) <= 0;
+                    if (local > row.At || losesTie || !LinkSyncPolicy.Valid(row,LinkScope.Preferences,DateTimeOffset.UtcNow.ToUnixTimeMilliseconds())) continue;
                     updates[setting] = value;
                     updates[clock] = row.At.ToString(CultureInfo.InvariantCulture);
                     count++;

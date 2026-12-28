@@ -27,9 +27,17 @@ internal sealed record NoticeConsent(string? DisclaimerHash = null, string? Agre
             ? this with { DisclaimerHash = LegalText.Disclaimer.Hash }
             : new NoticeConsent(LegalText.Disclaimer.Hash);
 
+    private static bool? _cachedAllowsNetwork;
+
     internal static bool AllowsNetwork()
     {
-        try { return Read().Current == NoticeStep.Online; }
+        if (_cachedAllowsNetwork is { } cached) return cached;
+        try
+        {
+            var allowed = Read().Current == NoticeStep.Online;
+            _cachedAllowsNetwork = allowed;
+            return allowed;
+        }
         catch (Exception) { return false; }
     }
 
@@ -46,6 +54,7 @@ internal sealed record NoticeConsent(string? DisclaimerHash = null, string? Agre
 
     internal void Save()
     {
+        _cachedAllowsNetwork = null;
         if (!OfflineMedia.LocalPath(FilePath, allowMissing: true)) throw new IOException("需要本机数据目录。");
         Directory.CreateDirectory(AppPaths.Root);
         var stage = Path.Combine(AppPaths.Root, $".notice-{Guid.NewGuid():N}.tmp");

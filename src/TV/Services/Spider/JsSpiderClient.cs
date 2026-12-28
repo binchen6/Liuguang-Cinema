@@ -1244,12 +1244,25 @@ public sealed partial class JsSpiderClient : IDisposable
                         ex = _sandboxHttp.PostJsonAsync(url, body ?? "{}", headers, cancellationToken: requestToken).GetAwaiter().GetResult();
                     }
                 }
+                else if (method is "PUT" or "DELETE" or "HEAD" or "PATCH" or "OPTIONS")
+                {
+                    var ct = headers.TryGetValue("Content-Type", out var rawCt) && !string.IsNullOrWhiteSpace(rawCt) ? rawCt : "application/json";
+                    ex = _sandboxHttp.SendExchangeAsync(new HttpMethod(method), url, headers, body, ct, maxBytes: 4 * 1024 * 1024, cancellationToken: requestToken).GetAwaiter().GetResult();
+                }
                 else
                 {
                     ex = _sandboxHttp.GetExchangeAsync(url, headers, maxBytes: 4 * 1024 * 1024, cancellationToken: requestToken).GetAwaiter().GetResult();
                 }
                 var content = SourceHttpClient.DecodeText(ex.Payload.Content);
                 var respHeaders = new Dictionary<string, object>(StringComparer.OrdinalIgnoreCase);
+                if (ex.ResponseHeaders is not null)
+                {
+                    foreach (var pair in ex.ResponseHeaders)
+                    {
+                        if (pair.Key.Equals("set-cookie", StringComparison.OrdinalIgnoreCase)) continue;
+                        respHeaders[pair.Key.ToLowerInvariant()] = pair.Value;
+                    }
+                }
                 if (ex.SetCookies.Count > 0) respHeaders["set-cookie"] = ex.SetCookies.ToArray();
                 return new { code = (int)ex.StatusCode, content, headers = respHeaders };
             }
@@ -1317,73 +1330,142 @@ public sealed partial class JsSpiderClient : IDisposable
             })
         });
 
-        engine.SetValue("__aesEncrypt", new Func<string, string, string, string, string, string>((plain, keyStr, ivStr, mode, pad) =>
+        engine.SetValue("__aesEncryptB64", new Func<string, string, string, string, string, string, string, string>((plainB64, keyB64, ivB64, mode, pad, _, __) =>
         {
             using var aes = Aes.Create();
-            aes.Key = NormalizeAesBytes(keyStr, 16);
+            aes.Key = NormalizeAesRawBytes(Convert.FromBase64String(keyB64), 16);
             aes.Mode = mode.Equals("ECB", StringComparison.OrdinalIgnoreCase) ? CipherMode.ECB : CipherMode.CBC;
-            aes.Padding = pad.Equals("ZeroPadding", StringComparison.OrdinalIgnoreCase) ? PaddingMode.Zeros : PaddingMode.PKCS7;
-            if (aes.Mode == CipherMode.CBC) aes.IV = NormalizeAesIv(ivStr);
-            var bytes = Encoding.UTF8.GetBytes(plain ?? string.Empty);
+            aes.Padding = pad switch
+            {
+                var p when p.Equals("ZeroPadding", StringComparison.OrdinalIgnoreCase) => PaddingMode.Zeros,
+                var p when p.Equals("NoPadding", StringComparison.OrdinalIgnoreCase) => PaddingMode.None,
+                _ => PaddingMode.PKCS7
+            };
+            if (aes.Mode == CipherMode.CBC) aes.IV = NormalizeAesRawIv(Convert.FromBase64String(ivB64));
+            var bytes = Convert.FromBase64String(plainB64);
             using var encryptor = aes.CreateEncryptor();
             var cipher = encryptor.TransformFinalBlock(bytes, 0, bytes.Length);
             return Convert.ToBase64String(cipher);
         }));
-        engine.SetValue("__aesDecrypt", new Func<string, string, string, string, string, string>((cipherText, keyStr, ivStr, mode, pad) =>
+        engine.SetValue("__aesDecryptB64", new Func<string, string, string, string, string, string>((cipherB64, keyB64, ivB64, mode, pad) =>
         {
             using var aes = Aes.Create();
-            aes.Key = NormalizeAesBytes(keyStr, 16);
+            aes.Key = NormalizeAesRawBytes(Convert.FromBase64String(keyB64), 16);
             aes.Mode = mode.Equals("ECB", StringComparison.OrdinalIgnoreCase) ? CipherMode.ECB : CipherMode.CBC;
-            aes.Padding = pad.Equals("ZeroPadding", StringComparison.OrdinalIgnoreCase) ? PaddingMode.Zeros : PaddingMode.PKCS7;
-            if (aes.Mode == CipherMode.CBC) aes.IV = NormalizeAesIv(ivStr);
-            var raw = DecodeCipherBytes(cipherText ?? string.Empty);
+            aes.Padding = pad switch
+            {
+                var p when p.Equals("ZeroPadding", StringComparison.OrdinalIgnoreCase) => PaddingMode.Zeros,
+                var p when p.Equals("NoPadding", StringComparison.OrdinalIgnoreCase) => PaddingMode.None,
+                _ => PaddingMode.PKCS7
+            };
+            if (aes.Mode == CipherMode.CBC) aes.IV = NormalizeAesRawIv(Convert.FromBase64String(ivB64));
+            var raw = Convert.FromBase64String(cipherB64);
             using var decryptor = aes.CreateDecryptor();
             var plain = decryptor.TransformFinalBlock(raw, 0, raw.Length);
-            return Encoding.UTF8.GetString(plain).TrimEnd('\0');
+            return Convert.ToBase64String(plain);
         }));
-        engine.SetValue("__hexEncode", new Func<string, string>(s => Convert.ToHexString(Encoding.UTF8.GetBytes(s ?? "")).ToLowerInvariant()));
-        engine.SetValue("__hexDecode", new Func<string, string>(s =>
+        engine.SetValue("__hmacHex", new Func<string, string, string, string>((algo, dataB64, keyB64) =>
         {
-            try { return Encoding.UTF8.GetString(Convert.FromHexString((s ?? "").Trim())); }
+            var data = Convert.FromBase64String(dataB64);
+            var key = Convert.FromBase64String(keyB64);
+            byte[] hash = algo.ToUpperInvariant() switch
+            {
+                "MD5" => HMACMD5.HashData(key, data),
+                "SHA1" => HMACSHA1.HashData(key, data),
+                _ => HMACSHA256.HashData(key, data)
+            };
+            return Convert.ToHexString(hash).ToLowerInvariant();
+        }));
+        engine.SetValue("__hexToB64", new Func<string, string>(s =>
+        {
+            try { return Convert.ToBase64String(Convert.FromHexString((s ?? "").Trim())); }
+            catch { return string.Empty; }
+        }));
+        engine.SetValue("__b64ToHex", new Func<string, string>(b64 =>
+        {
+            try { return Convert.ToHexString(Convert.FromBase64String(b64 ?? "")).ToLowerInvariant(); }
+            catch { return string.Empty; }
+        }));
+        engine.SetValue("__utf8ToB64", new Func<string, string>(s => Convert.ToBase64String(Encoding.UTF8.GetBytes(s ?? ""))));
+        engine.SetValue("__b64ToUtf8", new Func<string, string>(b64 =>
+        {
+            try { return Encoding.UTF8.GetString(Convert.FromBase64String(b64 ?? "")).TrimEnd('\0'); }
+            catch { return string.Empty; }
+        }));
+        engine.SetValue("__latin1ToB64", new Func<string, string>(s => Convert.ToBase64String(Encoding.Latin1.GetBytes(s ?? ""))));
+        engine.SetValue("__b64ToLatin1", new Func<string, string>(b64 =>
+        {
+            try { return Encoding.Latin1.GetString(Convert.FromBase64String(b64 ?? "")); }
             catch { return string.Empty; }
         }));
 
-        // CryptoJS (MD5/SHA1/SHA256/AES-CBC/AES-ECB/Utf8/Base64/Hex) + CommonJS module shims
+        // CryptoJS (MD5/SHA1/SHA256/HMAC/AES-CBC/AES-ECB/Utf8/Base64/Hex/Latin1/NoPadding) + CommonJS module shims
         engine.Execute("""
             var module = { exports: {} };
             var exports = module.exports;
-            function __wordVal(v) { return (v && typeof v === 'object' && v.__v !== undefined) ? String(v.__v) : String(v || ''); }
+            function __toB64(v) {
+                if (v && typeof v === 'object') {
+                    if (v.__b64 !== undefined) return String(v.__b64);
+                    if (v.ciphertext && v.ciphertext.__b64 !== undefined) return String(v.ciphertext.__b64);
+                    if (v.__v !== undefined) return __utf8ToB64(String(v.__v));
+                }
+                return __utf8ToB64(String(v || ''));
+            }
+            function __wordVal(v) {
+                if (v && typeof v === 'object') {
+                    if (v.__v !== undefined) return String(v.__v);
+                    if (v.__b64 !== undefined) return __b64ToUtf8(String(v.__b64));
+                }
+                return String(v || '');
+            }
+            function __wordFromB64(b64) {
+                return { __b64: String(b64 || ''), toString: function(enc) { return enc && typeof enc.stringify === 'function' ? enc.stringify(this) : __b64ToHex(this.__b64); } };
+            }
             var CryptoJS = {
-                MD5: function(s) { var h = md5(__wordVal(s)); return { __v: h, toString: function() { return h; } }; },
-                SHA1: function(s) { var h = sha1(__wordVal(s)); return { __v: h, toString: function() { return h; } }; },
-                SHA256: function(s) { var h = sha256(__wordVal(s)); return { __v: h, toString: function() { return h; } }; },
+                MD5: function(s) { var h = md5(__wordVal(s)); return { __v: h, __b64: __hexToB64(h), toString: function(enc) { return enc && typeof enc.stringify === 'function' ? enc.stringify(this) : h; } }; },
+                SHA1: function(s) { var h = sha1(__wordVal(s)); return { __v: h, __b64: __hexToB64(h), toString: function(enc) { return enc && typeof enc.stringify === 'function' ? enc.stringify(this) : h; } }; },
+                SHA256: function(s) { var h = sha256(__wordVal(s)); return { __v: h, __b64: __hexToB64(h), toString: function(enc) { return enc && typeof enc.stringify === 'function' ? enc.stringify(this) : h; } }; },
+                HmacMD5: function(s, k) { var h = __hmacHex('MD5', __toB64(s), __toB64(k)); return { __v: h, __b64: __hexToB64(h), toString: function(enc) { return enc && typeof enc.stringify === 'function' ? enc.stringify(this) : h; } }; },
+                HmacSHA1: function(s, k) { var h = __hmacHex('SHA1', __toB64(s), __toB64(k)); return { __v: h, __b64: __hexToB64(h), toString: function(enc) { return enc && typeof enc.stringify === 'function' ? enc.stringify(this) : h; } }; },
+                HmacSHA256: function(s, k) { var h = __hmacHex('SHA256', __toB64(s), __toB64(k)); return { __v: h, __b64: __hexToB64(h), toString: function(enc) { return enc && typeof enc.stringify === 'function' ? enc.stringify(this) : h; } }; },
                 mode: { CBC: 'CBC', ECB: 'ECB' },
-                pad: { Pkcs7: 'Pkcs7', ZeroPadding: 'ZeroPadding' },
+                pad: { Pkcs7: 'Pkcs7', ZeroPadding: 'ZeroPadding', NoPadding: 'NoPadding' },
                 enc: {
                     Utf8: {
-                        parse: function(s) { return { __v: String(s || ''), toString: function() { return String(s || ''); } }; },
+                        parse: function(s) { var str = String(s || ''); return { __v: str, __b64: __utf8ToB64(str), toString: function() { return str; } }; },
                         stringify: function(w) { return __wordVal(w); }
                     },
+                    Latin1: {
+                        parse: function(s) { var b = __latin1ToB64(String(s || '')); return { __b64: b, toString: function() { return __b64ToLatin1(b); } }; },
+                        stringify: function(w) { return __b64ToLatin1(__toB64(w)); }
+                    },
                     Base64: {
-                        parse: function(s) { var d = base64Decode(String(s || '')); return { __v: d, toString: function() { return d; } }; },
-                        stringify: function(w) { return base64Encode(__wordVal(w)); }
+                        parse: function(s) { var b = String(s || '').trim().replace(/-/g, '+').replace(/_/g, '/'); while (b.length % 4 !== 0) b += '='; return { __b64: b, toString: function() { return b; } }; },
+                        stringify: function(w) { return __toB64(w); }
                     },
                     Hex: {
-                        parse: function(s) { var d = __hexDecode(String(s || '')); return { __v: d, toString: function() { return d; } }; },
-                        stringify: function(w) { return __hexEncode(__wordVal(w)); }
+                        parse: function(s) { var b = __hexToB64(String(s || '')); return { __b64: b, toString: function() { return __b64ToHex(b); } }; },
+                        stringify: function(w) { return __b64ToHex(__toB64(w)); }
                     }
                 },
                 AES: {
                     encrypt: function(data, key, cfg) {
                         cfg = cfg || {};
-                        var out = __aesEncrypt(__wordVal(data), __wordVal(key), __wordVal(cfg.iv || ''), String(cfg.mode || 'CBC'), String(cfg.padding || 'Pkcs7'));
-                        return { __v: out, ciphertext: { __v: out }, toString: function() { return out; } };
+                        var out = __aesEncryptB64(__toB64(data), __toB64(key), cfg.iv ? __toB64(cfg.iv) : '', String(cfg.mode || 'CBC'), String(cfg.padding || 'Pkcs7'), '', '');
+                        return { __v: out, __b64: out, ciphertext: __wordFromB64(out), toString: function() { return out; } };
                     },
                     decrypt: function(data, key, cfg) {
                         cfg = cfg || {};
-                        var raw = (data && data.ciphertext) ? __wordVal(data.ciphertext) : __wordVal(data);
-                        var out = __aesDecrypt(raw, __wordVal(key), __wordVal(cfg.iv || ''), String(cfg.mode || 'CBC'), String(cfg.padding || 'Pkcs7'));
-                        return { __v: out, toString: function() { return out; } };
+                        var rawB64;
+                        if (data && typeof data === 'object' && data.ciphertext && data.ciphertext.__b64 !== undefined) rawB64 = String(data.ciphertext.__b64);
+                        else if (data && typeof data === 'object' && data.__b64 !== undefined) rawB64 = String(data.__b64);
+                        else {
+                            var s = String(data || '').trim();
+                            if (s.length >= 32 && s.length % 2 === 0 && /^[0-9a-fA-F]+$/.test(s)) rawB64 = __hexToB64(s);
+                            else { rawB64 = s.replace(/-/g, '+').replace(/_/g, '/'); while (rawB64.length % 4 !== 0) rawB64 += '='; }
+                        }
+                        var plainB64 = __aesDecryptB64(rawB64, __toB64(key), cfg.iv ? __toB64(cfg.iv) : '', String(cfg.mode || 'CBC'), String(cfg.padding || 'Pkcs7'));
+                        return { __v: __b64ToUtf8(plainB64), __b64: plainB64, toString: function(enc) { return enc && typeof enc.stringify === 'function' ? enc.stringify(this) : __b64ToUtf8(plainB64); } };
                     }
                 }
             };
@@ -1393,9 +1475,8 @@ public sealed partial class JsSpiderClient : IDisposable
         return engine;
     }
 
-    private static byte[] NormalizeAesBytes(string value, int defaultLength)
+    private static byte[] NormalizeAesRawBytes(byte[] raw, int defaultLength)
     {
-        var raw = Encoding.UTF8.GetBytes(value ?? string.Empty);
         var targetLen = raw.Length <= 16 ? 16 : raw.Length <= 24 ? 24 : 32;
         if (raw.Length == targetLen) return raw;
         var padded = new byte[Math.Max(defaultLength, targetLen)];
@@ -1403,23 +1484,12 @@ public sealed partial class JsSpiderClient : IDisposable
         return padded;
     }
 
-    private static byte[] NormalizeAesIv(string value)
+    private static byte[] NormalizeAesRawIv(byte[] raw)
     {
-        var raw = Encoding.UTF8.GetBytes(value ?? string.Empty);
         if (raw.Length == 16) return raw;
         var iv = new byte[16];
         Array.Copy(raw, iv, Math.Min(raw.Length, 16));
         return iv;
-    }
-
-    private static byte[] DecodeCipherBytes(string input)
-    {
-        var trimmed = input.Trim();
-        if (trimmed.Length >= 32 && trimmed.Length % 2 == 0 && trimmed.All(Uri.IsHexDigit))
-            return Convert.FromHexString(trimmed);
-        var b64 = trimmed.Replace('-', '+').Replace('_', '/');
-        while (b64.Length % 4 != 0) b64 += '=';
-        return Convert.FromBase64String(b64);
     }
 
     private static string StripJsImports(string source) =>
