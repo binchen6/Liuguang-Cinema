@@ -55,8 +55,8 @@ internal sealed class OutgoingCast(DispatcherQueue dispatcher, Func<PlaybackRequ
         }
     }
 
-    public Task FollowAsync(PlaybackRequest media, long position, int volume, IProgress<double> progress, CancellationToken token) =>
-        SendAsync(media, position, volume, false, progress, token);
+    public Task FollowAsync(PlaybackRequest media, long position, int volume, bool paused, IProgress<double> progress, CancellationToken token) =>
+        SendAsync(media, position, volume, paused, progress, token);
 
     private async Task SendAsync(PlaybackRequest media, long position, int volume, bool paused,
         IProgress<double> progress, CancellationToken token)

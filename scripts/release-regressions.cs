@@ -4848,7 +4848,8 @@ Check(!opticsCs.Contains("玻璃光效初始化", StringComparison.Ordinal) &&
     var dimensionProbe = MediaColorProbe.ProbeBytes(dimensionMp4);
     Check(dimensionProbe.Width == 3840 && dimensionProbe.Height == 1608,
         "MediaColorProbe reads MP4 visual sample dimensions before playback for native 4K renderer selection");
-    var mkvDimensions = MediaColorProbe.ProbeBytes([0x1A, 0x45, 0xDF, 0xA3, 0xE1, 0x8A, 0xB0, 0x82, 0x0F, 0x00, 0xBA, 0x82, 0x06, 0x48]);
+    // Matroska RFC 9559 Video element ID is 0xE0 (0xE1 is Audio).
+    var mkvDimensions = MediaColorProbe.ProbeBytes([0x1A, 0x45, 0xDF, 0xA3, 0xE0, 0x8A, 0xB0, 0x82, 0x0F, 0x00, 0xBA, 0x82, 0x06, 0x48]);
     Check(mkvDimensions.Width == 3840 && mkvDimensions.Height == 1608,
         "MediaColorProbe reads bounded EBML video dimensions for native 4K MKV renderer selection");
     {
@@ -6418,6 +6419,103 @@ await RepositoryAdaptationRegressions.RunAsync(args[0], Check);
             "A Bilibili -101 login rejection retries once with only the buvid3 cookie and succeeds");
     }
     ResetWbiState();
+}
+
+// --- v3.3.0 Regressions: MKV HDR/DV EBML Probing, HLG/NativeHdr Routing, SSRF, HTTP->HTTPS Upgrade, WebDAV & Posters ---
+{
+    // 1. MKV 0xE0 Video + nested 0x55B0 Colour (BT.2020 + PQ) + 0x41ED Dolby Vision BlockAddIDExtraData
+    byte[] mkvHdr10 = [
+        0x1A, 0x45, 0xDF, 0xA3, // EBML magic
+        0xE0, 0x9C,             // Video (0xE0), size=28 (4+4+3+17)
+        0xB0, 0x82, 0x0F, 0x00, // PixelWidth = 3840 (4 bytes)
+        0xBA, 0x82, 0x06, 0x48, // PixelHeight = 1608 (4 bytes)
+        0x55, 0xB0, 0x91,       // Colour (0x55B0), size=17 (4+4+4+5)
+        0x55, 0xBB, 0x81, 0x09, // Primaries = BT.2020 (9)
+        0x55, 0xBA, 0x81, 0x10, // Transfer = SMPTE 2084 PQ (16)
+        0x55, 0xB9, 0x81, 0x01, // Range = limited (1)
+        0x55, 0xBC, 0x82, 0x03, 0xE8 // MaxCLL = 1000
+    ];
+    var probedMkvHdr = MediaColorProbe.ProbeBytes(mkvHdr10);
+    Check(probedMkvHdr.ColorKind == VideoColorKind.Hdr10 && probedMkvHdr.Width == 3840 && probedMkvHdr.Height == 1608 &&
+          probedMkvHdr.FullRange == false && probedMkvHdr.MasteringPeakNits == 1000,
+        "MediaColorProbe decodes MKV 0xE0 Video dimensions and nested 0x55B0 Colour HDR10 metadata");
+
+    byte[] mkvDv = [
+        0x1A, 0x45, 0xDF, 0xA3, // EBML magic
+        0x41, 0xE4, 0x90,       // BlockAdditionMapping (0x41E4), size=16
+        0x41, 0xE7, 0x84, 0x64, 0x76, 0x63, 0x43, // BlockAddIDType = "dvcC" (7 bytes)
+        0x41, 0xED, 0x86, 0x01, 0x00, 0x10, 0x00, 0x10, 0x00 // BlockAddIDExtraData (9 bytes): Profile 8, blCompat=1
+    ];
+    var probedMkvDv = MediaColorProbe.ProbeBytes(mkvDv);
+    Check(probedMkvDv.ColorKind == VideoColorKind.DolbyVision && probedMkvDv.DolbyProfile == 8 && probedMkvDv.DolbyBlCompat == 1,
+        "MediaColorProbe recognizes Matroska 0x41ED BlockAddIDExtraData Dolby Vision configuration");
+
+    // 2. SmartPlaybackOrchestrator routes HLG and HDR-without-native-surface through EnhancedVideoRenderer
+    var hdrFlags = new PlaybackFeatureFlags(
+        NativeAdvancedColor: true, ColorRestoration: true, ClarityEnhancement: false,
+        SmartPrefetch: true, AdaptiveQuality: false);
+    var hlgOnHdr = SmartPlaybackOrchestrator.Evaluate(new SmartPlaybackContext(
+        hdrFlags, DisplayIsHdr: true, SourceColorKind: VideoColorKind.Hlg, IsHighResolution: true,
+        AdaptiveDowngradeSteps: 0, WeakNetworkActive: false, GpuFrameCostMs: 0, GpuFrameBudgetMs: 16.6,
+        IsNetworkStream: true, PreferFrameQueue: false, NativeHdrAvailable: true));
+    var hdrNoNative = SmartPlaybackOrchestrator.Evaluate(new SmartPlaybackContext(
+        hdrFlags, DisplayIsHdr: true, SourceColorKind: VideoColorKind.Hdr10, IsHighResolution: true,
+        AdaptiveDowngradeSteps: 0, WeakNetworkActive: false, GpuFrameCostMs: 0, GpuFrameBudgetMs: 16.6,
+        IsNetworkStream: true, PreferFrameQueue: false, NativeHdrAvailable: false));
+    Check(hlgOnHdr.UseCustomRenderer && hlgOnHdr.OutputHdr10 &&
+          hdrNoNative.UseCustomRenderer && hdrNoNative.OutputHdr10,
+        "SmartPlaybackOrchestrator routes HLG and unavailable-native-HDR streams to EnhancedVideoRenderer with HDR10 output");
+
+    // 3. Same-host HTTP->HTTPS upgrade keeps headers, cross-host strips, HTTPS->HTTP rejected
+    var httpOrigin = new Uri("http://media.example.invalid/stream");
+    var httpsUpgrade = new Uri("https://media.example.invalid/stream");
+    var foreignHost = new Uri("https://cdn.other.invalid/stream");
+    var authHeaders = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase)
+    {
+        ["Authorization"] = "Bearer secret-tok",
+        ["Cookie"] = "sid=abc",
+        ["User-Agent"] = "TestAgent"
+    };
+    var upgradedHeaders = MediaRequestHeaders.ForTarget(authHeaders, httpOrigin, httpsUpgrade);
+    var crossHeaders = MediaRequestHeaders.ForTarget(authHeaders, httpOrigin, foreignHost);
+    Check(MediaRequestHeaders.SameOriginOrHttpsUpgrade(httpOrigin, httpsUpgrade) &&
+          !MediaRequestHeaders.SameOriginOrHttpsUpgrade(httpsUpgrade, httpOrigin) &&
+          upgradedHeaders.ContainsKey("Authorization") && upgradedHeaders.ContainsKey("Cookie") &&
+          !crossHeaders.ContainsKey("Authorization") && !crossHeaders.ContainsKey("Cookie"),
+        "MediaRequestHeaders preserves auth on same-host HTTP->HTTPS upgrade while stripping cross-origin and blocking downgrade");
+
+    // 4. PlayUrlResolver blocks loopback/LAN/private parser targets
+    Check(!PlayUrlResolver.TryBuildParserRequest("http://127.0.0.1:8080/parse?url=", "https://video.example.invalid/v", out _) &&
+          !PlayUrlResolver.TryBuildParserRequest("http://192.168.1.2/parse?url=", "https://video.example.invalid/v", out _) &&
+          !PlayUrlResolver.TryBuildParserRequest("http://localhost/parse?url=", "https://video.example.invalid/v", out _) &&
+          PlayUrlResolver.TryBuildParserRequest("https://parser.example.invalid/parse?url=", "https://video.example.invalid/v", out _),
+        "PlayUrlResolver rejects loopback and private LAN parser endpoints while accepting public HTTPS parsers");
+
+    // 5. WebDAV path normalization preserves literal %20 without double-unescaping & blocks traversal
+    var literalPctUri = MediaServerService.BuildWebDavUri("https://dav.example.invalid/dav", "100%20Pure/../Bonus%20Track");
+    Check(literalPctUri.AbsoluteUri.Contains("Bonus%2520Track", StringComparison.Ordinal) &&
+          !literalPctUri.AbsoluteUri.Contains("100", StringComparison.Ordinal),
+        "WebDAV URI builder preserves literal percent sequences without double-decoding while collapsing '..'");
+
+    // 6. MediaServer internal poster URI round-trip (no api_key in URL)
+    var posterUri = MediaServerService.BuildMediaServerPosterUri("srv-1", "item-42");
+    Check(MediaServerService.TryParseMediaServerPosterUri(posterUri, out var parsedSrv, out var parsedItem) &&
+          parsedSrv == "srv-1" && parsedItem == "item-42" &&
+          !MediaServerService.TryParseMediaServerPosterUri("tv-mediaserver://poster/only-one", out _, out _) &&
+          !MediaServerService.TryParseMediaServerPosterUri("tv-mediaserver://poster/a/b?q=1", out _, out _),
+        "MediaServerService internal poster URIs round-trip cleanly and reject malformed inputs");
+
+    // 7. CloudShareActions human-readable byte formatting
+    Check(CloudShareActions.FormatBytes(2_223_648_825) == "2.07 GB" &&
+          CloudShareActions.FormatBytes(512 * 1024) == "512 KB",
+        "CloudShareActions.FormatBytes formats file sizes into concise human-readable units");
+
+    // 8. SubtitleFileCodec multi-encoding fallback including UTF-32BE BOM and GB18030
+    var gbBytes = Encoding.GetEncoding("GB18030").GetBytes("1\n00:00:01,000 --> 00:00:03,000\n流光影院中文字幕\n");
+    var utf32Be = new byte[] { 0x00, 0x00, 0xFE, 0xFF }.Concat(new UTF32Encoding(bigEndian: true, byteOrderMark: false).GetBytes("字幕OK")).ToArray();
+    Check(SubtitleFileCodec.Decode(gbBytes).Contains("流光影院中文字幕", StringComparison.Ordinal) &&
+          SubtitleFileCodec.Decode(utf32Be) == "字幕OK",
+        "SubtitleFileCodec decodes GB18030 and UTF-32BE BOM subtitles cleanly");
 }
 
 await DebugRegressions.RunAsync(args[0], Check);

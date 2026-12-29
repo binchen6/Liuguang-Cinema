@@ -111,7 +111,7 @@ public sealed partial class CloudDrivePage : Page
 
     private void OnSearchKeyDown(object sender, Microsoft.UI.Xaml.Input.KeyRoutedEventArgs e)
     {
-        if (e.Key != VirtualKey.Enter) return;
+        if (e.Key != VirtualKey.Enter || sender is TV.Controls.SearchTextBox { IsComposing: true }) return;
         ViewModel.SearchCommand.Execute(null);
         e.Handled = true;
     }

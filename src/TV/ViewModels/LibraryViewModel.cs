@@ -575,7 +575,7 @@ public sealed partial class LibraryViewModel : ObservableObject, IDisposable
             StatusMessage = "本地文件已移动或删除。";
             return;
         }
-        if (LocalMediaService.IsSupportedMedia(path))
+        if (LocalMediaService.IsLocalLaunchMedia(path))
         {
             _play(LocalMediaService.CreateRequest(path));
             return;

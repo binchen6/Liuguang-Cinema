@@ -69,17 +69,25 @@ internal sealed class PlaybackHistoryWriter
             try { await _save(work, CancellationToken.None).ConfigureAwait(false); }
             catch (Exception ex)
             {
+                var isConflict = ex is InvalidDataException;
                 lock (_sync)
                 {
-                    if (_lastQueued == new Checkpoint(work.Generation,WriteKey(work.Request),work.Request.LineIndex,
+                    if (!isConflict && _lastQueued == new Checkpoint(work.Generation,WriteKey(work.Request),work.Request.LineIndex,
                         work.Request.EpisodeIndex,work.PositionMs,work.DurationMs)) _lastQueued = null;
                 }
-                Diagnostics.Log($"播放历史保存失败: {ex.GetType().Name}");
-                if (ex is InvalidDataException && _conflictReported != work.Generation)
+                if (isConflict)
                 {
-                    _conflictReported = work.Generation;
-                    try { OnConflict?.Invoke(work.Generation); }
-                    catch (Exception notification) { Diagnostics.Log($"进度提示未送达: {notification.GetType().Name}"); }
+                    if (_conflictReported != work.Generation)
+                    {
+                        _conflictReported = work.Generation;
+                        Diagnostics.Log($"播放历史跳过冲突写入 (generation={work.Generation}): {ex.Message}");
+                        try { OnConflict?.Invoke(work.Generation); }
+                        catch (Exception notification) { Diagnostics.Log($"进度提示未送达: {notification.GetType().Name}"); }
+                    }
+                }
+                else
+                {
+                    Diagnostics.Log($"播放历史保存失败: {ex.GetType().Name}");
                 }
             }
         }

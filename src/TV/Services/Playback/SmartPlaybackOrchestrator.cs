@@ -17,7 +17,8 @@ internal readonly record struct SmartPlaybackContext(
     double GpuFrameCostMs,
     double GpuFrameBudgetMs,
     bool IsNetworkStream,
-    bool PreferFrameQueue = false);
+    bool PreferFrameQueue = false,
+    bool NativeHdrAvailable = true);
 
 internal readonly record struct SmartPlaybackPlan(
     bool UseCustomRenderer,
@@ -61,12 +62,17 @@ internal static class SmartPlaybackOrchestrator
         var f = context.IsHighResolution ? context.Features with { ClarityEnhancement = false } : context.Features;
         var isEnhancedColor = VideoColorCompatibility.IsEnhancedColor(context.SourceColorKind);
         var isTenBit = VideoColorCompatibility.IsTenBitColor(context.SourceColorKind);
+        // LibVLC 3.0 direct3d11 lacks native Dolby Vision Profile 5 (IPTPQc2) and HLG->PQ swapchain conversion.
+        // Route those formats (and any HDR stream when native VideoView HDR surface is unavailable) through our
+        // custom D3D11 pipeline, which supports both 10-bit PQ HDR10 passthrough and BT.2390 SDR tone mapping.
         var wantsNativeHdr = f.NativeAdvancedColor && context.DisplayIsHdr && isTenBit;
 
         // HDR/Dolby color processing and ordinary-resolution clarity share one custom pass.
         // High-resolution SDR without a color-conversion requirement stays on native D3D11,
         // avoiding the DX11 -> CPU NV12 -> GPU round trip that starves playback and audio.
         var requiresCustomColor = context.SourceColorKind == VideoColorKind.DolbyVisionProfile5 ||
+            (context.SourceColorKind == VideoColorKind.Hlg && (f.ColorRestoration || wantsNativeHdr)) ||
+            (wantsNativeHdr && !context.NativeHdrAvailable) ||
             (f.ColorRestoration && isEnhancedColor && !wantsNativeHdr);
         var queueFrames = context.PreferFrameQueue && !context.IsHighResolution &&
             context.SourceColorKind is VideoColorKind.Unknown or VideoColorKind.Sdr;

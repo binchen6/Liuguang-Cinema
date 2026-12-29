@@ -145,8 +145,9 @@ internal static class CastingRegressions
             "#EXT-X-STREAM-INF:BANDWIDTH=4800000,AUDIO=\"audio\"\nvideo/index.m3u8?hidden=2\n");
         try
         {
-            var pairing = cast.FollowAsync(hls, 0, 21, new Progress<double>(), token);
+            var pairing = cast.FollowAsync(hls, 0, 21, paused: true, new Progress<double>(), token);
             var playlistChange = await NextAsync(first);
+            check(playlistChange.GetProperty("paused").GetBoolean(), "FollowAsync preserves explicit paused intent across media handoff");
             var route = playlistChange.GetProperty("path").GetString();
             using var response = await http.GetAsync(route, token);
             var master = await response.Content.ReadAsStringAsync(token);
@@ -164,7 +165,7 @@ internal static class CastingRegressions
         finally { cloud.ReleaseMedia(hls.Url); }
         var next = request.Copy();
         next.Title = "第二集";
-        var switching = cast.FollowAsync(next, 0, 23, new Progress<double>(), token);
+        var switching = cast.FollowAsync(next, 0, 23, paused: false, new Progress<double>(), token);
         var change = await NextAsync(first);
         await StateAsync(first, seek, 81999, "playing");
         using (var retired = await http.GetAsync(path, token))

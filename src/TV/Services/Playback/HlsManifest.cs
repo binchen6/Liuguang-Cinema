@@ -257,9 +257,18 @@ internal static partial class HlsManifest
             tag.StartsWith("#EXT-X-DEFINE:", StringComparison.Ordinal));
         var previewVariantUri = SelectLightweightPreviewVariant(original);
         var rewrite = !automatic || bitrateCapped || variantCount < originalVariantCount && (preservesRouting || colorNotice is not null);
+        // When automatic selection retains both HDR top tiers and lower-res SDR fallback tiers, report the top
+        // tier's range if all top-height variants share one enhanced color range so HDR playback doesn't collapse to Unknown.
+        var effectiveRange = range.Length == 1 && (rewrite || variantCount == originalVariantCount)
+            ? range[0]
+            : (candidates.Length > 0 && (rewrite || variantCount == originalVariantCount)
+                ? candidates.Where(item => item.Format.Height == activeHeight)
+                    .Select(item => item.Range).Distinct().ToArray() is [var topRange] &&
+                    topRange is HlsVideoRange.Pq or HlsVideoRange.Hlg or HlsVideoRange.DolbyVision
+                    ? topRange : HlsVideoRange.Unknown
+                : HlsVideoRange.Unknown);
         var playlist = rewrite ? WritePlaylist(tags, candidates) : null;
-        return new HlsSelection(playlist, heights, range.Length == 1 && (rewrite || variantCount == originalVariantCount)
-            ? range[0] : HlsVideoRange.Unknown, rewrite ? variantCount : originalVariantCount)
+        return new HlsSelection(playlist, heights, effectiveRange, rewrite ? variantCount : originalVariantCount)
         {
             QualityOptions = options,
             SelectedQuality = selected,
@@ -437,13 +446,18 @@ internal static partial class HlsManifest
 
     private static HlsVideoRange GetVideoRange(Dictionary<string, string> attributes)
     {
-        // A Dolby Vision entry in SUPPLEMENTAL-CODECS describes optional
-        // metadata on a decodable base layer. A primary Dolby codec does not.
+        var videoRange = attributes.GetValueOrDefault("VIDEO-RANGE", "").ToUpperInvariant();
+        // A Dolby Vision entry in SUPPLEMENTAL-CODECS describes optional metadata on a decodable base layer.
+        // DoVi Profile 8.4 uses an HLG base layer (VIDEO-RANGE=HLG); preserve HLG instead of misrouting as PQ.
         var codecs = attributes.GetValueOrDefault("CODECS", "");
         if (codecs.Split(',', StringSplitOptions.TrimEntries).Any(VideoColorCompatibility.IsDolbyCodec))
+        {
+            var isProfile5 = codecs.Contains(".05", StringComparison.OrdinalIgnoreCase);
+            if (!isProfile5 && videoRange == "HLG") return HlsVideoRange.Hlg;
             return HlsVideoRange.DolbyVision;
+        }
 
-        return attributes.GetValueOrDefault("VIDEO-RANGE", "").ToUpperInvariant() switch
+        return videoRange switch
         {
             "SDR" => HlsVideoRange.Sdr,
             "PQ" => HlsVideoRange.Pq,

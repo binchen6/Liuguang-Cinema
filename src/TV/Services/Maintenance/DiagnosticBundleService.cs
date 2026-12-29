@@ -328,11 +328,17 @@ public static class DiagnosticBundleService
         string? line;
         while ((line = reader.ReadLine()) is not null)
         {
-            var isError = line.Contains("LibVLC Error", StringComparison.Ordinal) ||
+            var isKnownBenignNative =
+                line.Contains("option quiet does not exist", StringComparison.OrdinalIgnoreCase) ||
+                line.Contains("ES_OUT_SET_(GROUP_)PCR  is called too late", StringComparison.OrdinalIgnoreCase) ||
+                line.Contains("Failed to set on top", StringComparison.OrdinalIgnoreCase);
+            var isError = !isKnownBenignNative && (
+                          line.Contains("LibVLC Error", StringComparison.Ordinal) ||
                           line.Contains("Exception", StringComparison.Ordinal) ||
                           line.Contains("失败", StringComparison.Ordinal) ||
-                          line.Contains("崩溃", StringComparison.Ordinal);
-            var isAudioOrFrameWarn = line.Contains("LibVLC Warning", StringComparison.Ordinal) ||
+                          line.Contains("崩溃", StringComparison.Ordinal));
+            var isAudioOrFrameWarn = isKnownBenignNative ||
+                                     line.Contains("LibVLC Warning", StringComparison.Ordinal) ||
                                      line.Contains("音频管线状态", StringComparison.Ordinal) ||
                                      line.Contains("暂停恢复", StringComparison.Ordinal) ||
                                      line.Contains("硬件解码器不可用", StringComparison.Ordinal) ||

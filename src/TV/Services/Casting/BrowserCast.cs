@@ -117,11 +117,11 @@ internal sealed class BrowserCast(Func<PlaybackRequest, PairedMedia> prepare,
         return new Uri(host.Urls.Single());
     }
 
-    public async Task FollowAsync(PlaybackRequest media, long position, int volume, IProgress<double> progress, CancellationToken token)
+    public async Task FollowAsync(PlaybackRequest media, long position, int volume, bool paused, IProgress<double> progress, CancellationToken token)
     {
         token.ThrowIfCancellationRequested();
         if (!Connected) throw new InvalidOperationException("接收设备已断开。");
-        await ReplaceItem(media, position, volume, false).WaitAsync(TimeSpan.FromSeconds(30), token).ConfigureAwait(false);
+        await ReplaceItem(media, position, volume, paused).WaitAsync(TimeSpan.FromSeconds(30), token).ConfigureAwait(false);
     }
 
     private Task ReplaceItem(PlaybackRequest item, long position, int volume, bool paused)

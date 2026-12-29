@@ -291,7 +291,7 @@ public sealed partial class BilibiliLibraryPage : Page
 
     private void OnBiliSearchKeyDown(object sender, Microsoft.UI.Xaml.Input.KeyRoutedEventArgs e)
     {
-        if (e.Key != VirtualKey.Enter) return;
+        if (e.Key != VirtualKey.Enter || BiliQuery.IsComposing) return;
         _active?.SearchCommand.Execute(null);
         e.Handled = true;
     }

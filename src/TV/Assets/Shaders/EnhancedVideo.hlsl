@@ -148,12 +148,12 @@ float Bt2390EetfNits(float lumaNits, float peakNits, float targetNits)
     return PqInverseScalar(e2 * maxPq);
 }
 
-float3 ToneMapBt2020NitsToSrgb(float3 linear2020)
+float3 ToneMapBt2020NitsToSrgb(float3 linear2020, float sourcePeak)
 {
     float3 rgb709 = Bt2020ToBt709GamutMapped(linear2020);
     float target = clamp(TargetNits, 100.0, 400.0);
     float luma = max(1e-6, dot(rgb709, Luma709));
-    float mappedNits = Bt2390EetfNits(luma, PeakNits, target);
+    float mappedNits = Bt2390EetfNits(luma, sourcePeak, target);
     float3 mapped = rgb709 * (mappedNits / (luma * target));
 
     // C1-smooth luminance-preserving highlight desaturation knee (starts at 0.92 headroom)
@@ -254,7 +254,7 @@ float3 ConvertColor(float2 uv)
         linear2020 = max(0.0, linear2020);
         if (OutputHdr != 0)
             return PqForward3(linear2020);
-        return ToneMapBt2020NitsToSrgb(linear2020);
+        return ToneMapBt2020NitsToSrgb(linear2020, PeakNits);
     }
 
     if (ColorMode == 1)
@@ -262,7 +262,7 @@ float3 ConvertColor(float2 uv)
         float3 nonlinear = saturate(YCbCr2020ToRgb(yr, cr));
         if (OutputHdr != 0)
             return nonlinear;
-        return ToneMapBt2020NitsToSrgb(PqInverse3(nonlinear));
+        return ToneMapBt2020NitsToSrgb(PqInverse3(nonlinear), PeakNits);
     }
 
     if (ColorMode == 2)
@@ -270,13 +270,14 @@ float3 ConvertColor(float2 uv)
         float3 nonlinear = saturate(YCbCr2020ToRgb(yr, cr));
         float3 scene = HlgSceneLinear(nonlinear);
         float ys = max(1e-6, dot(scene, Luma2020));
-        // ITU-R BT.2100 HLG OOTF with dynamic system gamma matched to mastering/display peak nits.
-        float hlgPeak = clamp(PeakNits, 200.0, 4000.0);
-        float hlgGamma = clamp(1.2 + 0.42 * log10(hlgPeak * 0.001), 1.0, 1.35);
-        float3 linear2020 = scene * pow(ys, hlgGamma - 1.0) * hlgPeak;
+        // ITU-R BT.2100 reference HLG OOTF (nominal 1000-nit reference display, system gamma 1.2).
+        // Keeping both OOTF and EETF anchored to the nominal display avoids pumping brightness with scene PeakNits.
+        const float hlgNominalPeak = 1000.0;
+        const float hlgGamma = 1.2;
+        float3 linear2020 = scene * pow(ys, hlgGamma - 1.0) * hlgNominalPeak;
         if (OutputHdr != 0)
             return PqForward3(linear2020);
-        return ToneMapBt2020NitsToSrgb(linear2020);
+        return ToneMapBt2020NitsToSrgb(linear2020, hlgNominalPeak);
     }
 
     if (ColorMode == 4)

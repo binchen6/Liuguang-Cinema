@@ -90,10 +90,20 @@ public sealed class PlaybackResolver(AppServices services)
             if (services.PlayerOnly || services.MediaServers is null)
                 throw new InvalidOperationException("自建影视库服务未初始化。");
             var resolved = await services.MediaServers.ResolveMediaServerUriAsync(request, token);
-            if (resolved.Url.StartsWith("file://", StringComparison.OrdinalIgnoreCase) &&
-                Uri.TryCreate(resolved.Url, UriKind.Absolute, out var nasUri) &&
-                !resolved.IsMusic && !forDownload && !resolved.IsDiscImage)
-                await ApplyProbedColorAsync(resolved, MediaColorProbe.ProbeFile(nasUri.LocalPath), getHdrOutput, token);
+            if (!resolved.IsMusic && !forDownload && !resolved.IsDiscImage)
+            {
+                if (resolved.Url.StartsWith("file://", StringComparison.OrdinalIgnoreCase) &&
+                    Uri.TryCreate(resolved.Url, UriKind.Absolute, out var nasUri))
+                {
+                    await ApplyProbedColorAsync(resolved, MediaColorProbe.ProbeFile(nasUri.LocalPath), getHdrOutput, token);
+                }
+                else if (Uri.TryCreate(resolved.Url, UriKind.Absolute, out var srvUri) && srvUri.IsLoopback &&
+                    services.Cloud.OwnsMediaAddress(srvUri) && !HlsManifest.IsPlaylist(resolved.Url, null) &&
+                    !DashManifest.IsPlaylist(resolved.Url, null))
+                {
+                    await TryProbeLoopbackMediaInfoAsync(resolved, getHdrOutput, token);
+                }
+            }
             return resolved;
         }
         if (Uri.TryCreate(request.Url, UriKind.Absolute, out var input) && input.IsFile)
@@ -194,6 +204,17 @@ public sealed class PlaybackResolver(AppServices services)
                 (cloud.ContentType == "video/mp4" || HlsManifest.IsPlaylist(cloud.Url, cloud.ContentType));
             if (input?.Host == "ali") request.AvailableVideoHeights = new HashSet<int>();
             request.Headers.Clear();
+            // Probe cloud single-file containers (MKV/MP4/TS) via our own loopback CloudMediaProxy so
+            // HDR10/HLG/Dolby Vision metadata and dimensions are detected before choosing the renderer,
+            // while warming CloudBlockCache chunk 0 in RAM for zero extra upstream round-trips.
+            if (!forDownload && !request.IsMusic && !request.IsDiscImage &&
+                !HlsManifest.IsPlaylist(request.Url, cloud.ContentType) &&
+                !DashManifest.IsPlaylist(request.Url, cloud.ContentType) &&
+                Uri.TryCreate(request.Url, UriKind.Absolute, out var cloudLoopback) &&
+                cloudLoopback.IsLoopback && services.Cloud.OwnsMediaAddress(cloudLoopback))
+            {
+                await TryProbeLoopbackMediaInfoAsync(request, getHdrOutput, token);
+            }
             return request;
         }
 
@@ -239,7 +260,18 @@ public sealed class PlaybackResolver(AppServices services)
             if (result.Subtitles is not null) request.Subtitles = request.Subtitles.Concat(result.Subtitles).Distinct().ToList();
             if (result.AudioTracks is not null) request.AudioTracks = request.AudioTracks.Concat(result.AudioTracks).Distinct().ToList();
             request.Danmaku = result.Danmaku ?? request.Danmaku;
-            if (result.ReplaceHeaders) request.Headers.Clear();
+            if (result.ReplaceHeaders)
+            {
+                request.Headers.Clear();
+            }
+            else if (request.Headers.Count > 0 &&
+                Uri.TryCreate(request.Url, UriKind.Absolute, out var prevOrigin) &&
+                Uri.TryCreate(result.Url, UriKind.Absolute, out var nextTarget) &&
+                !MediaRequestHeaders.SameOriginOrHttpsUpgrade(prevOrigin, nextTarget))
+            {
+                request.Headers = new(MediaRequestHeaders.ForTarget(request.Headers, prevOrigin, nextTarget),
+                    StringComparer.OrdinalIgnoreCase);
+            }
             foreach (var header in result.Headers) request.Headers[header.Key] = header.Value;
             request.Url = result.Url;
             if (MagnetPlayback.IsMagnet(request.Url)) return ResolveMagnet(request);
@@ -337,7 +369,8 @@ public sealed class PlaybackResolver(AppServices services)
                         if (contentType is null)
                             throw new SiteUnavailableException("此播放页没有返回 C# 可识别的媒体数据，请切换线路或更新适配。", "csharp-page-playback-unavailable");
                     }
-                    request.Headers.TryAdd("Referer", result.Url);
+                    if (Uri.TryCreate(result.Url, UriKind.Absolute, out var pageRef) && MediaRequestHeaders.IsHttpAddress(pageRef))
+                        request.Headers.TryAdd("Referer", pageRef.GetLeftPart(UriPartial.Path));
                 }
             }
         }
@@ -651,6 +684,46 @@ public sealed class PlaybackResolver(AppServices services)
         forDownload || request.Kind == PlaybackKind.Live || request.AudioTracks.Count > 0 ||
         request.Subtitles.Count > 0 || request.CloudSubtitles.Count > 0;
 
+    private async Task TryProbeLoopbackMediaInfoAsync(PlaybackRequest request,
+        Func<CancellationToken, Task<bool>>? getHdrOutput, CancellationToken token)
+    {
+        const int headBytes = 256 * 1024;
+        const int maxTailBytes = 1024 * 1024;
+        using var budget = CancellationTokenSource.CreateLinkedTokenSource(token);
+        budget.CancelAfter(TimeSpan.FromMilliseconds(3800));
+        try
+        {
+            var head = await services.Cloud.ProbeProxiedRangeAsync(request.Url, 0, headBytes - 1, budget.Token);
+            if (head is not { Content.Length: >= 12 }) return;
+            var info = MediaColorProbe.ProbeBytes(head.Value.Content);
+            if ((info.ColorKind == VideoColorKind.Unknown || info.Height <= 0) && head.Value.TotalLength is > 0 && !budget.IsCancellationRequested)
+            {
+                var total = head.Value.TotalLength.Value;
+                if (MediaColorProbe.TryFindMp4MoovRange(head.Value.Content, total, maxTailBytes, out var moovOff, out var moovLen) &&
+                    moovOff + moovLen > head.Value.Content.Length)
+                {
+                    var moov = await services.Cloud.ProbeProxiedRangeAsync(request.Url, moovOff, moovOff + moovLen - 1, budget.Token);
+                    if (moov is { Content.Length: > 0 })
+                        info = MediaColorProbe.MergeInfos(info, MediaColorProbe.ProbeMp4Metadata(moov.Value.Content));
+                }
+                else if (MediaColorProbe.TryFindMkvTracksRange(head.Value.Content, total, 512 * 1024, out var mkvOff, out var mkvLen))
+                {
+                    var tracks = await services.Cloud.ProbeProxiedRangeAsync(request.Url, mkvOff, mkvOff + mkvLen - 1, budget.Token);
+                    if (tracks is { Content.Length: >= 16 })
+                        info = MediaColorProbe.MergeInfos(info, MediaColorProbe.ProbeMkvSpan(tracks.Value.Content));
+                }
+            }
+            if (info.ColorKind == VideoColorKind.Unknown && info.Height <= 0) return;
+            Diagnostics.Log($"网盘/代理媒体自动探测: color={info.ColorKind}, fullRange={info.FullRange}, peak={info.MasteringPeakNits}, size={info.Width}x{info.Height}");
+            await ApplyProbedColorAsync(request, info, getHdrOutput, token);
+        }
+        catch (Exception ex) when (!token.IsCancellationRequested &&
+            ex is OperationCanceledException or TimeoutException or HttpRequestException or IOException or InvalidDataException)
+        {
+            Diagnostics.Log($"网盘/代理媒体探测跳过: {ex.GetType().Name}");
+        }
+    }
+
     private async Task TryProbeRemoteMediaInfoAsync(PlaybackRequest request, Uri mediaUri,
         Func<CancellationToken, Task<bool>>? getHdrOutput, CancellationToken token)
     {
@@ -663,28 +736,48 @@ public sealed class PlaybackResolver(AppServices services)
     internal static async Task<MediaColorInfo> ProbeRemoteMediaInfoAsync(SourceHttpClient http, Uri mediaUri,
         IReadOnlyDictionary<string, string> headers, CancellationToken token)
     {
-        // Keep remote startup probes tiny and bounded (64 KB initial head + at most 1 MB tail moov within 800 ms total)
+        // Keep remote startup probes tiny and bounded (128 KB initial head + at most 1 MB tail moov/tracks within 1200 ms total)
         // so normal 720p/1080p VOD playback never stalls waiting for multi-megabyte pre-probes.
-        const int probeBytes = 64 * 1024;
+        const int probeBytes = 128 * 1024;
         const int maxMoovBytes = 1024 * 1024;
+        const int maxMkvTracksBytes = 512 * 1024;
         using var budget = CancellationTokenSource.CreateLinkedTokenSource(token);
-        budget.CancelAfter(TimeSpan.FromMilliseconds(800));
-        var head = await http.ReadMediaRangeAsync(mediaUri, 0, probeBytes - 1, headers,
-            probeBytes, TimeSpan.FromMilliseconds(600), budget.Token);
-        if (head is null || head.Content.Length < 12) return default;
-        var info = MediaColorProbe.ProbeBytes(head.Content);
-        if (info.Height <= 0 && head.TotalLength is > 0 && !budget.IsCancellationRequested &&
-            MediaColorProbe.TryFindMp4MoovRange(head.Content, head.TotalLength.Value, maxMoovBytes, out var offset, out var length) &&
-            offset + length > head.Content.Length)
+        budget.CancelAfter(TimeSpan.FromMilliseconds(1600));
+        try
         {
-            var target = head.FinalUri;
-            var rangeHeaders = MediaRequestHeaders.ForTarget(headers, mediaUri, target);
-            var moov = await http.ReadMediaRangeAsync(target, offset, offset + length - 1, rangeHeaders,
-                maxMoovBytes, TimeSpan.FromMilliseconds(600), budget.Token);
-            if (moov is not null && moov.Content.Length == length)
-                info = MediaColorProbe.ProbeMp4Metadata(moov.Content);
+            var head = await http.ReadMediaRangeAsync(mediaUri, 0, probeBytes - 1, headers,
+                probeBytes, TimeSpan.FromMilliseconds(900), budget.Token);
+            if (head is null || head.Content.Length < 12) return default;
+            var info = MediaColorProbe.ProbeBytes(head.Content);
+            if ((info.ColorKind == VideoColorKind.Unknown || info.Height <= 0) && head.TotalLength is > 0 && !budget.IsCancellationRequested)
+            {
+                if (MediaColorProbe.TryFindMp4MoovRange(head.Content, head.TotalLength.Value, maxMoovBytes, out var offset, out var length) &&
+                    offset + length > head.Content.Length)
+                {
+                    var target = head.FinalUri;
+                    var rangeHeaders = MediaRequestHeaders.ForTarget(headers, mediaUri, target);
+                    var moov = await http.ReadMediaRangeAsync(target, offset, offset + length - 1, rangeHeaders,
+                        maxMoovBytes, TimeSpan.FromMilliseconds(700), budget.Token);
+                    if (moov is not null && moov.Content.Length == length)
+                        info = MediaColorProbe.MergeInfos(info, MediaColorProbe.ProbeMp4Metadata(moov.Content));
+                }
+                else if (MediaColorProbe.TryFindMkvTracksRange(head.Content, head.TotalLength.Value, maxMkvTracksBytes, out var mkvOffset, out var mkvLength))
+                {
+                    var target = head.FinalUri;
+                    var rangeHeaders = MediaRequestHeaders.ForTarget(headers, mediaUri, target);
+                    var tracks = await http.ReadMediaRangeAsync(target, mkvOffset, mkvOffset + mkvLength - 1, rangeHeaders,
+                        maxMkvTracksBytes, TimeSpan.FromMilliseconds(700), budget.Token);
+                    if (tracks is not null && tracks.Content.Length >= 16)
+                        info = MediaColorProbe.MergeInfos(info, MediaColorProbe.ProbeMkvSpan(tracks.Content));
+                }
+            }
+            return info;
         }
-        return info;
+        catch (Exception ex) when (!token.IsCancellationRequested &&
+            ex is OperationCanceledException or TimeoutException or HttpRequestException or IOException or InvalidDataException)
+        {
+            return default;
+        }
     }
 
     private async Task ApplyProbedColorAsync(PlaybackRequest request, MediaColorInfo info,
@@ -704,6 +797,19 @@ public sealed class PlaybackResolver(AppServices services)
         {
             request.UseCustomColorRendering = true;
             request.Notice ??= nativeHdr ? VideoColorCompatibility.DolbyNativeNotice : VideoColorCompatibility.DolbyCompatNotice;
+        }
+        else if (info.ColorKind == VideoColorKind.Hlg)
+        {
+            // LibVLC 3.0 direct3d11 lacks native HLG->PQ DXGI output; our custom D3D11 pipeline handles both HDR10 PQ and SDR tone mapping.
+            if (nativeHdr || colorRestoration)
+            {
+                request.UseCustomColorRendering = true;
+                request.Notice ??= nativeHdr ? "已启用原生 HDR10 兼容输出（HLG）" : VideoColorCompatibility.ToneMapNotice;
+            }
+            else
+            {
+                request.PromptForColorRestoration = true;
+            }
         }
         else if (!nativeHdr && colorRestoration)
         {

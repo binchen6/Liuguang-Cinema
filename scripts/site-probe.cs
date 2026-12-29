@@ -172,7 +172,7 @@ if (decode && selected.Count == 0)
 if (decode) Core.Initialize(Path.Combine(AppContext.BaseDirectory, "libvlc", "win-x64"));
 // Dummy outputs have no real rendering surface for a hardware decoder.
 // These samples verify source resolution and software A/V decoding, separately from WinUI hardware playback.
-using var decoder = decode ? new LibVLC("--quiet", "--vout=dummy", "--aout=dummy", "--avcodec-hw=none", "--network-caching=1000") : null;
+using var decoder = decode ? new LibVLC("--vout=dummy", "--aout=dummy", "--avcodec-hw=none", "--network-caching=1000") : null;
 if (decode) Console.Error.WriteLine("Decode mode: software; dummy audio/video outputs");
 var sites = document.Sites.Where(site => selected.Count == 0 || selected.Contains(site.Key) || selected.Contains(site.Api)).ToArray();
 var lives = document.Lives.Select((source, index) => (Source: source, Key: $"live:{index + 1}"))

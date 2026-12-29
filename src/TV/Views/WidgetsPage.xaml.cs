@@ -811,7 +811,7 @@ public sealed partial class WidgetsPage : Page
     {
         var box = new TextBox { PlaceholderText = "https://…/widget.js", MaxLength = 4096, IsSpellCheckEnabled = false };
         var prompt = DialogKit.CreatePrompt(XamlRoot, "从地址导入", box, "支持公开的 HTTPS 脚本或 .fwd 清单。请勿填写账号、密钥或带令牌的链接。", "预览");
-        if (await DialogKit.ShowAsync(prompt) != ContentDialogResult.Primary)
+        if (await DialogKit.ShowAsync(prompt, token) != ContentDialogResult.Primary)
         {
             if (!token.IsCancellationRequested) Status.Text = "";
             return;
@@ -856,7 +856,7 @@ public sealed partial class WidgetsPage : Page
             $"{info.Modules.Length} 个数据源 · {string.Join("、", info.Modules.Take(3).Select(m => m.Title))}\n\n" +
             $"SHA-256   {package.Digest[..16]}…\n运行时组件能联网，并能发送你在组件中填写的内容。请核对来源，勿输入隐私信息。";
         var prompt = DialogKit.CreateConfirm(XamlRoot, action + "组件", details, action, eyebrow: info.Title);
-        if (await DialogKit.ShowAsync(prompt) != ContentDialogResult.Primary)
+        if (await DialogKit.ShowAsync(prompt, token) != ContentDialogResult.Primary)
         {
             if (!token.IsCancellationRequested) Status.Text = "";
             return;
@@ -887,7 +887,7 @@ public sealed partial class WidgetsPage : Page
         Start("移除组件", async token =>
         {
             var dialog = DialogKit.CreateConfirm(XamlRoot, "移除组件", $"移除“{package.Info.Title}”的本地副本？原文件与收藏不会受影响。", "移除");
-            if (await DialogKit.ShowAsync(dialog) != ContentDialogResult.Primary)
+            if (await DialogKit.ShowAsync(dialog, token) != ContentDialogResult.Primary)
             {
                 if (!token.IsCancellationRequested) Status.Text = "";
                 return;

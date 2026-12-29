@@ -186,7 +186,7 @@ public sealed partial class MainWindow : Window, IDisposable
             Key = Windows.System.VirtualKey.Left,
             Modifiers = Windows.System.VirtualKeyModifiers.Menu
         };
-        backShortcut.Invoked += (_, args) => { GoBack(); args.Handled = true; };
+        backShortcut.Invoked += (_, args) => { if (!DialogKit.HasActiveDialog) GoBack(); args.Handled = true; };
         ShellRoot.KeyboardAcceleratorPlacementMode = KeyboardAcceleratorPlacementMode.Hidden;
         ShellRoot.KeyboardAccelerators.Add(backShortcut);
         if (!IsPlaybackOnly)
@@ -203,7 +203,7 @@ public sealed partial class MainWindow : Window, IDisposable
             ShellRoot.KeyboardAccelerators.Add(quickSearch);
 
             var refreshShortcut = new KeyboardAccelerator { Key = Windows.System.VirtualKey.F5 };
-            refreshShortcut.Invoked += (_, args) => { RefreshCurrentPage(); args.Handled = true; };
+            refreshShortcut.Invoked += (_, args) => { if (!DialogKit.HasActiveDialog) RefreshCurrentPage(); args.Handled = true; };
             ShellRoot.KeyboardAccelerators.Add(refreshShortcut);
         }
         _tray = new WindowTray(WinRT.Interop.WindowNative.GetWindowHandle(this), DispatcherQueue, Title, Activate,

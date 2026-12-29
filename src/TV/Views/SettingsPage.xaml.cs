@@ -505,9 +505,19 @@ public sealed partial class SettingsPage : Page
 
     private async void OnLogoutCloudClick(object sender, RoutedEventArgs e)
     {
-        if (sender is not Button { Tag: Models.CloudProviderKind provider }) return;
-        if (await ConfirmAsync("退出网盘", "将删除本机保存的登录凭据，不会删除网盘文件。", "退出登录"))
-            await ViewModel.LogoutCloudCommand.ExecuteAsync(provider);
+        if (sender is not Button { Tag: Models.CloudProviderKind provider } button) return;
+        button.IsEnabled = false;
+        try
+        {
+            if (await ConfirmAsync("退出网盘", "将删除本机保存的登录凭据，不会删除网盘文件。", "退出登录"))
+                await ViewModel.LogoutCloudCommand.ExecuteAsync(provider);
+        }
+        catch (Exception ex)
+        {
+            TV.Services.Diagnostics.Log($"退出网盘失败: {ex.GetType().Name}");
+            ViewModel.StatusMessage = "退出网盘失败：" + ex.Message;
+        }
+        finally { button.IsEnabled = true; }
     }
 
     private void OnCloudQrClick(object sender, RoutedEventArgs e)
@@ -550,7 +560,15 @@ public sealed partial class SettingsPage : Page
             !ReferenceEquals(sender, panel) || DataContext is not SettingsViewModel model || model.CloudLogin.Provider != provider)
             return;
         current.Hide();
-        await model.RefreshCloudAccountsCommand.ExecuteAsync(null);
+        try
+        {
+            await model.RefreshCloudAccountsCommand.ExecuteAsync(null);
+        }
+        catch (Exception ex)
+        {
+            TV.Services.Diagnostics.Log($"刷新网盘登录状态失败: {ex.GetType().Name}");
+            model.StatusMessage = "刷新网盘状态失败：" + ex.Message;
+        }
     }
 
     private async Task<bool> ConfirmAsync(string title, string message, string action)

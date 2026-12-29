@@ -55,6 +55,7 @@ public sealed partial class ImageCacheService : IDisposable
     private volatile bool _dirEnsured;
     private volatile bool _disposed;
     private long _generation;
+    internal Func<string, string, CancellationToken, Task<byte[]?>>? MediaServerPosterFetcher { get; set; }
 
     public ImageCacheService(DispatcherQueue? dispatcher = null, DnsResolverService? dns = null)
     {
@@ -93,7 +94,9 @@ public sealed partial class ImageCacheService : IDisposable
         var address = Unwrap(raw);
         if (string.IsNullOrWhiteSpace(address) || !Uri.TryCreate(address, UriKind.Absolute, out var uri)) return null;
         if (uri.Scheme is not ("http" or "https"))
-            return LocalArtworkPath(uri) is null ? null : new ArtworkSource(address, address);
+            return LocalArtworkPath(uri) is not null || Library.MediaServerService.TryParseMediaServerPosterUri(address, out _, out _)
+                ? new ArtworkSource(address, address)
+                : null;
         if (uri.UserInfo.Length != 0) return null;
         var start = FindInlineHeaderSuffix(raw);
         if (start < 0) return new ArtworkSource(address, address);
@@ -463,6 +466,12 @@ public sealed partial class ImageCacheService : IDisposable
         cts.CancelAfter(RequestTimeout);
         if (url.StartsWith("W|", StringComparison.Ordinal))
             return await Widgets.WidgetNetwork.FetchPosterAsync(url[2..], cts.Token).ConfigureAwait(false);
+        if (Library.MediaServerService.TryParseMediaServerPosterUri(url, out var serverId, out var itemId))
+        {
+            var fetcher = MediaServerPosterFetcher ?? throw new InvalidDataException("自建影视库封面服务未连接。");
+            return await fetcher(serverId, itemId, cts.Token).ConfigureAwait(false)
+                ?? throw new InvalidDataException("自建影视库未返回封面图像。");
+        }
         var initial = new Uri(url);
         var uri = initial;
         var suppressReferer = false;

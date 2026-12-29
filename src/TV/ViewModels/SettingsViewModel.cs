@@ -219,6 +219,7 @@ public sealed partial class SettingsViewModel : ObservableObject, IDisposable
     [ObservableProperty] private bool _autoSwitchLine = true;
     [ObservableProperty] private int _searchConcurrency = Services.Vod.SourceRecoveryService.DefaultSearchConcurrency;
     [ObservableProperty] private bool _cloudAcceleration = true;
+    [ObservableProperty] private bool _cloudAutoTransfer;
     [ObservableProperty] private int _cloudThreads = CloudReadAhead.DefaultConnections;
     [ObservableProperty] private int _cloudChunkMb = CloudReadAhead.DefaultChunkMiB;
     private bool _manualReadAhead;
@@ -373,6 +374,7 @@ public sealed partial class SettingsViewModel : ObservableObject, IDisposable
             AutoSwitchLine = Bool("playback.autoSwitchLine", true);
             SearchConcurrency = Int("search.concurrency", Services.Vod.SourceRecoveryService.DefaultSearchConcurrency);
             CloudAcceleration = Bool("playback.cloudAcceleration", true);
+            CloudAutoTransfer = Bool(Services.Cloud.CloudShareActions.AutoTransferSettingKey, false);
             _manualReadAhead = false;
             CloudThreads = Math.Clamp(Int("playback.cloudThreads", CloudReadAhead.DefaultConnections), 1, CloudReadAhead.MaxConnections);
             CloudChunkMb = Math.Clamp(Int("playback.cloudChunkMb", CloudReadAhead.DefaultChunkMiB), 1, CloudReadAhead.MaxChunkMiB);
@@ -1729,6 +1731,7 @@ public sealed partial class SettingsViewModel : ObservableObject, IDisposable
     partial void OnAutoSwitchLineChanged(bool value) => Save("playback.autoSwitchLine", value);
     partial void OnSearchConcurrencyChanged(int value) => Save("search.concurrency", Math.Clamp(value, 1, 36));
     partial void OnCloudAccelerationChanged(bool value) => Save("playback.cloudAcceleration", value);
+    partial void OnCloudAutoTransferChanged(bool value) => Save(Services.Cloud.CloudShareActions.AutoTransferSettingKey, value);
     partial void OnCloudThreadsChanged(int value)
     {
         Save("playback.cloudThreads", Math.Clamp(value, 1, CloudReadAhead.MaxConnections));

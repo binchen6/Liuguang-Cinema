@@ -230,6 +230,61 @@ public sealed partial class CloudMediaProxy : IDisposable
 
     public string BaseUrl { get; }
 
+    private static readonly HttpClient LoopbackProbeHttp = new(new SocketsHttpHandler
+    {
+        UseProxy = false,
+        AllowAutoRedirect = false,
+        UseCookies = false,
+        AutomaticDecompression = DecompressionMethods.None,
+        ConnectTimeout = TimeSpan.FromSeconds(2),
+        PooledConnectionIdleTimeout = TimeSpan.FromSeconds(30)
+    }) { Timeout = TimeSpan.FromSeconds(4) };
+
+    /// <summary>
+    /// Reads a bounded byte range from an owned local proxy URL, warming the underlying
+    /// CloudBlockCache chunk 0 so LibVLC immediately reuses the cached bytes with zero extra upstream fetch.
+    /// </summary>
+    internal async Task<(byte[] Content, long? TotalLength)?> ProbeOwnedRangeAsync(
+        string address, long start, long end, CancellationToken token)
+    {
+        if (start < 0 || end < start || end - start + 1 > 2 * 1024 * 1024) return null;
+        if (!Uri.TryCreate(address, UriKind.Absolute, out var uri) || !OwnsAddress(uri)) return null;
+        try
+        {
+            using var req = new HttpRequestMessage(HttpMethod.Get, uri);
+            req.Headers.Range = new RangeHeaderValue(start, end);
+            using var resp = await LoopbackProbeHttp.SendAsync(req, HttpCompletionOption.ResponseHeadersRead, token).ConfigureAwait(false);
+            if (!resp.IsSuccessStatusCode) return null;
+            var maxRead = (int)(end - start + 1);
+            var totalLength = resp.Content.Headers.ContentRange?.Length
+                ?? (resp.StatusCode == HttpStatusCode.OK ? resp.Content.Headers.ContentLength : null);
+            await using var stream = await resp.Content.ReadAsStreamAsync(token).ConfigureAwait(false);
+            var buffer = new byte[maxRead];
+            var total = 0;
+            while (total < maxRead)
+            {
+                int n;
+                try
+                {
+                    n = await stream.ReadAsync(buffer.AsMemory(total, maxRead - total), token).ConfigureAwait(false);
+                }
+                catch (OperationCanceledException) when (total >= 16 * 1024)
+                {
+                    break;
+                }
+                if (n <= 0) break;
+                total += n;
+            }
+            if (total == 0) return null;
+            return (total == buffer.Length ? buffer : buffer[..total], totalLength);
+        }
+        catch (Exception ex) when (!token.IsCancellationRequested &&
+            ex is HttpRequestException or OperationCanceledException or IOException)
+        {
+            return null;
+        }
+    }
+
     internal bool OwnsAddress(Uri address) => address.Scheme == "http" && address.UserInfo.Length == 0 &&
         address.Authority == _authority && address.AbsolutePath.StartsWith("/media/", StringComparison.Ordinal) &&
         _sessions.ContainsKey(address.AbsolutePath[7..].Split('/', 2)[0].Split('.', 2)[0]);

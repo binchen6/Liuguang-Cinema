@@ -156,8 +156,6 @@ internal static class DashManifest
 
     private static VideoColorKind ReadColorKind(XElement element, XElement set, string codecs)
     {
-        var codecColor = VideoColorCompatibility.ClassifyCodec(codecs);
-        if (codecColor != VideoColorKind.Unknown) return codecColor;
         int primaries = 0, transfer = 0;
         var ns = element.Name.Namespace;
         foreach (var container in new[] { element, set })
@@ -171,16 +169,25 @@ internal static class DashManifest
                 else if (scheme.EndsWith(":ColourPrimaries", StringComparison.OrdinalIgnoreCase)) primaries = num;
             }
         }
-        if (transfer == 16) return VideoColorKind.Hdr10;
+        var codecColor = VideoColorCompatibility.ClassifyCodec(codecs, transfer == 18 ? "HLG" : transfer == 16 ? "PQ" : null);
+        if (codecColor == VideoColorKind.DolbyVisionProfile5) return codecColor;
         if (transfer == 18) return VideoColorKind.Hlg;
+        if (codecColor != VideoColorKind.Unknown) return codecColor;
+        if (transfer == 16) return VideoColorKind.Hdr10;
         if (primaries == 9 && transfer is 1 or 6 or 13 or 14 or 15 or 0) return VideoColorKind.WideColorSdr;
         return VideoColorKind.Unknown;
     }
 
     private static VideoColorKind DetectColorKind(IEnumerable<Representation> reps)
     {
-        var kinds = reps.Select(rep => rep.ColorKind).Where(kind => kind != VideoColorKind.Unknown).Distinct().ToArray();
-        return kinds.Length == 1 ? kinds[0] : VideoColorKind.Unknown;
+        var list = reps.ToArray();
+        var kinds = list.Select(rep => rep.ColorKind).Where(kind => kind != VideoColorKind.Unknown).Distinct().ToArray();
+        if (kinds.Length == 1) return kinds[0];
+        if (list.Length == 0) return VideoColorKind.Unknown;
+        var maxHeight = list.Max(rep => rep.Format.Height);
+        var topKinds = list.Where(rep => rep.Format.Height == maxHeight)
+            .Select(rep => rep.ColorKind).Where(kind => kind != VideoColorKind.Unknown).Distinct().ToArray();
+        return topKinds.Length == 1 ? topKinds[0] : VideoColorKind.Unknown;
     }
 
     private sealed record Representation(XElement Element, XElement Set, VideoFormat Format, long Bandwidth, VideoColorKind ColorKind, string MimeType);

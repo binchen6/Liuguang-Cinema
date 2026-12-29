@@ -40,13 +40,41 @@ public sealed partial class MainWindow
         var provider = CloudAccountInfo.DisplayName(prompt.Provider);
         ContentDialog dialog;
         var selected = prompt.Transfer ? 0 : -1;
+        CheckBox? rememberAutoCheck = null;
         if (prompt.Transfer)
         {
             var message = $"{prompt.Labels.Single()}\n\n将保存到当前{provider}账号的“流光影院”文件夹。文件夹不存在时会创建。副本占用网盘空间，播放结束后仍会保留。";
             if (prompt.PreviousUncertain)
                 message += "\n\n上次提交的结果未确认，请先在网盘中查看。再次提交可能产生重复文件。";
-            dialog = DialogKit.CreateConfirm(root, "转存后继续", message,
-                prompt.PreviousUncertain ? "已核对，重新转存" : "确认转存", theme: ShellRoot.ActualTheme);
+            if (!prompt.PreviousUncertain)
+            {
+                var body = new StackPanel { Spacing = 12 };
+                body.Children.Add(new TextBlock
+                {
+                    Text = message,
+                    TextWrapping = TextWrapping.Wrap,
+                    LineHeight = 22
+                });
+                rememberAutoCheck = new CheckBox
+                {
+                    Content = "以后自动允许转存并轻提示（不再每次弹窗，可在设置 → 网盘中关闭）",
+                    IsChecked = false
+                };
+                body.Children.Add(rememberAutoCheck);
+                dialog = DialogKit.Configure(new ContentDialog
+                {
+                    Title = "转存后继续",
+                    Content = body,
+                    PrimaryButtonText = "确认转存",
+                    CloseButtonText = "取消",
+                    DefaultButton = ContentDialogButton.Close
+                }, root, ShellRoot.ActualTheme, maxWidth: 480, destructivePrimary: true);
+            }
+            else
+            {
+                dialog = DialogKit.CreateConfirm(root, "转存后继续", message,
+                    "已核对，重新转存", theme: ShellRoot.ActualTheme);
+            }
         }
         else
         {
@@ -88,9 +116,13 @@ public sealed partial class MainWindow
             Refresh();
         }
         dialog.DefaultButton = ContentDialogButton.Close;
-        using var cancel = token.Register(() => DispatcherQueue.TryEnqueue(() => dialog.Hide()));
-        if (token.IsCancellationRequested || await DialogKit.ShowAsync(dialog) != ContentDialogResult.Primary ||
+        if (token.IsCancellationRequested || await DialogKit.ShowAsync(dialog, token) != ContentDialogResult.Primary ||
             token.IsCancellationRequested || _closing) return -1;
+        if (prompt.Transfer && rememberAutoCheck?.IsChecked == true)
+        {
+            await App.Services.Database.SetSettingAsync(CloudShareActions.AutoTransferSettingKey, "true", token);
+            if (App.Window.ViewModel.TryGetSettings() is { } settings) settings.CloudAutoTransfer = true;
+        }
         return selected;
     }
 }

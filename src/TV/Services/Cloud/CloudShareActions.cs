@@ -15,7 +15,9 @@ internal sealed class CloudShareDecisionException(string message) : NotSupported
 
 internal sealed class CloudShareActions
 {
+    internal const string AutoTransferSettingKey = "cloud.autoTransfer";
     internal Func<CloudSharePrompt, CancellationToken, Task<int>>? Prompt { get; set; }
+    internal Action<string>? AutoTransferNotified { get; set; }
     private readonly AsyncLocal<bool> _background = new();
 
     internal async Task<T> WithoutPromptAsync<T>(Func<Task<T>> read)
@@ -89,6 +91,16 @@ internal sealed class CloudShareActions
             throw new CloudShareDecisionException("当前文件需要转存，请回到网盘分享中确认。");
         var pending = "cloud.pending." + Convert.ToHexString(SHA256.HashData(Encoding.UTF8.GetBytes(settingKey)));
         var uncertain = !string.IsNullOrEmpty(await database.GetSettingAsync(pending, token).ConfigureAwait(false));
+        if (!uncertain && string.Equals(
+            await database.GetSettingAsync(AutoTransferSettingKey, token).ConfigureAwait(false),
+            "true", StringComparison.OrdinalIgnoreCase))
+        {
+            var providerName = CloudAccountInfo.DisplayName(file.Provider);
+            var cleanName = CleanFileText(file.Name);
+            var label = cleanName.Length > 0 ? $"「{cleanName}」" : "当前文件";
+            AutoTransferNotified?.Invoke($"已自动允许转存{label}至{providerName}「流光影院」");
+            return new CopyPermit(database, pending);
+        }
         await AskAsync(new(file.Provider, [Label(file)], Transfer: true, PreviousUncertain: uncertain), token).ConfigureAwait(false);
         return new CopyPermit(database, pending);
     }
@@ -105,16 +117,25 @@ internal sealed class CloudShareActions
         return index;
     }
 
+    private static string CleanFileText(string text) => new string(text.Where(c => !char.IsControl(c) &&
+        CharUnicodeInfo.GetUnicodeCategory(c) != UnicodeCategory.Format).Take(512).ToArray()).Trim();
+
     private static string Label(CloudFile file)
     {
-        static string Clean(string text) => new string(text.Where(c => !char.IsControl(c) &&
-            CharUnicodeInfo.GetUnicodeCategory(c) != UnicodeCategory.Format).Take(512).ToArray()).Trim();
-        var parent = Clean(file.ParentName);
-        var name = Clean(file.Name);
+        var parent = CleanFileText(file.ParentName);
+        var name = CleanFileText(file.Name);
         if (name.Length == 0) name = "未命名文件";
         return (parent.Length == 0 ? "" : parent + " / ") + name +
-            (file.Size > 0 ? $"  ·  {file.Size:N0} 字节" : "");
+            (file.Size > 0 ? $"  ·  {FormatBytes(file.Size)}" : "");
     }
+
+    internal static string FormatBytes(long bytes) => bytes switch
+    {
+        >= 1024L * 1024 * 1024 => $"{bytes / (1024d * 1024 * 1024):0.##} GB",
+        >= 1024L * 1024 => $"{bytes / (1024d * 1024):0.##} MB",
+        >= 1024L => $"{bytes / 1024d:0.#} KB",
+        _ => $"{bytes} B"
+    };
 
     internal sealed class CopyPermit(DatabaseService database, string pending)
     {

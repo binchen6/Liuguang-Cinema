@@ -106,9 +106,10 @@ internal static class AudioEndpoint
             }
         }, CancellationToken.None, TaskCreationOptions.LongRunning, TaskScheduler.Default);
         internal void Attach(long generation) => Interlocked.Exchange(ref _generation,generation);
-        internal void Observe(long generation,long timeMs,bool active,int audioTrack)
+        internal void Observe(long generation,long timeMs,bool active,int audioTrack,bool audioDisabled = false)
         {
-            if (timeMs > 0 && active && audioTrack >= 0 && generation == Interlocked.Read(ref _generation)) Release();
+            if (generation != Interlocked.Read(ref _generation)) return;
+            if (active && timeMs > 0 && (audioTrack >= 0 || audioDisabled)) Release();
         }
         internal void Release() => _release.TrySetResult();
     }
@@ -176,7 +177,7 @@ internal static class AudioEndpoint
                         else
                         {
                             Diagnostics.Log($"共享音频就绪: WASAPI elapsed={Environment.TickCount64 - start}ms");
-                            release.Wait(TimeSpan.FromSeconds(12));
+                            release.Wait(TimeSpan.FromSeconds(5));
                         }
                     }
                     Marshal.ThrowExceptionForHR(client.Stop());

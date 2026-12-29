@@ -16,11 +16,29 @@ public static class DialogKit
     private static int _activeDialogs;
     internal static bool HasActiveDialog => Volatile.Read(ref _activeDialogs) > 0;
 
-    public static async Task<ContentDialogResult> ShowAsync(ContentDialog dialog)
+    public static Task<ContentDialogResult> ShowAsync(ContentDialog dialog) =>
+        ShowAsync(dialog, CancellationToken.None);
+
+    public static async Task<ContentDialogResult> ShowAsync(ContentDialog dialog, CancellationToken token)
     {
-        await ShowGate.WaitAsync();
+        if (token.IsCancellationRequested) return ContentDialogResult.None;
+        try { await ShowGate.WaitAsync(token); }
+        catch (OperationCanceledException) { return ContentDialogResult.None; }
+
+        if (token.IsCancellationRequested)
+        {
+            ShowGate.Release();
+            return ContentDialogResult.None;
+        }
         Interlocked.Increment(ref _activeDialogs);
-        try { return await dialog.ShowAsync(); }
+        try
+        {
+            using var cancel = token.CanBeCanceled
+                ? token.Register(() => dialog.DispatcherQueue?.TryEnqueue(() => dialog.Hide()))
+                : default;
+            if (token.IsCancellationRequested) return ContentDialogResult.None;
+            return await dialog.ShowAsync();
+        }
         finally
         {
             Interlocked.Decrement(ref _activeDialogs);

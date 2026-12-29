@@ -304,6 +304,9 @@ public sealed class CloudDriveService : IDisposable
     internal bool CanShareMedia(Uri root, Uri address) =>
         _mediaProxy.IsValueCreated && _mediaProxy.Value.CanShareMedia(root, address);
     internal bool OwnsMediaAddress(Uri address) => _mediaProxy.IsValueCreated && _mediaProxy.Value.OwnsAddress(address);
+    internal Task<(byte[] Content, long? TotalLength)?> ProbeProxiedRangeAsync(string address, long start, long end, CancellationToken token) =>
+        _mediaProxy.IsValueCreated ? _mediaProxy.Value.ProbeOwnedRangeAsync(address, start, end, token)
+            : Task.FromResult<(byte[] Content, long? TotalLength)?>(null);
     internal void ResetPlaybackTelemetry()
     {
         if (_mediaProxy.IsValueCreated) _mediaProxy.Value.ResetPlaybackTelemetry();

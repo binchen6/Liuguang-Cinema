@@ -276,11 +276,11 @@ public sealed class EnhancedVideoRenderer : UserControl, IDisposable
         if (!_opaque.IsAllocated) _opaque = GCHandle.Alloc(this);
 
         var wantHdr = outputHdr && VideoColorCompatibility.IsTenBitColor(color);
-        var hdrChanged = _outputHdrRequested != wantHdr;
         _outputHdrRequested = wantHdr;
 
         Initialize();
-        if (hdrChanged && _device is not null && _swapChain is not null && IsLoaded && ActualWidth > 0 && ActualHeight > 0)
+        if (_device is not null && _swapChain is not null && _swapChainIsHdr != _outputHdrRequested &&
+            IsLoaded && ActualWidth > 0 && ActualHeight > 0)
             RecreateSwapChain();
 
         EnsureRenderThread();
@@ -437,6 +437,11 @@ public sealed class EnhancedVideoRenderer : UserControl, IDisposable
                                 {
                                     _retiredFrames.Remove(previous);
                                     DisposeFrameLocked(previous);
+                                }
+                                else if (previous.ActiveReaders > 0)
+                                {
+                                    // Keep frame untouched until passive thumbnail reader finishes reading its planes.
+                                    previous.State = FrameState.Free;
                                 }
                                 else if (previous.State == FrameState.LastPresented)
                                 {
@@ -655,7 +660,7 @@ public sealed class EnhancedVideoRenderer : UserControl, IDisposable
                 FrameBuffer? frame = null;
                 for (var i = 0; i < _frames.Count; i++)
                 {
-                    if (_frames[i].State == FrameState.Free)
+                    if (_frames[i].State == FrameState.Free && _frames[i].ActiveReaders == 0)
                     {
                         frame = _frames[i];
                         break;
@@ -669,7 +674,7 @@ public sealed class EnhancedVideoRenderer : UserControl, IDisposable
                     for (var i = _frames.Count - 1; i >= 0 && _frames.Count > InitialPoolFrames; i--)
                     {
                         var candidate = _frames[i];
-                        if (candidate.State == FrameState.Free && !ReferenceEquals(candidate, frame))
+                        if (candidate.State == FrameState.Free && candidate.ActiveReaders == 0 && !ReferenceEquals(candidate, frame))
                         {
                             _frames.RemoveAt(i);
                             DisposeFrameLocked(candidate);
@@ -1305,7 +1310,7 @@ public sealed class EnhancedVideoRenderer : UserControl, IDisposable
             var (hdrSc, hdrFlags) = TryCreateCompositionSwapChainWithLatency(factory, dxgiDevice, width, height, Format.R10G10B10A2_UNorm, 3, SwapEffect.FlipDiscard, AlphaMode.Ignore);
             if (hdrSc is not null)
             {
-                if (TryEnablePqColorSpace(hdrSc))
+                if (TryEnablePqColorSpace(hdrSc, _masteringPeakNits))
                 {
                     swapChain = hdrSc;
                     isHdr = true;
@@ -1411,7 +1416,7 @@ public sealed class EnhancedVideoRenderer : UserControl, IDisposable
         }
     }
 
-    private static bool TryEnablePqColorSpace(SwapChain1 swapChain)
+    private static bool TryEnablePqColorSpace(SwapChain1 swapChain, double? masteringPeakNits = null)
     {
         try
         {
@@ -1420,12 +1425,53 @@ public sealed class EnhancedVideoRenderer : UserControl, IDisposable
             var support = swapChain3.CheckColorSpaceSupport(ColorSpaceType.RgbFullG2084NoneP2020);
             if ((support & SwapChainColorSpaceSupportFlags.Present) == 0) return false;
             swapChain3.ColorSpace1 = ColorSpaceType.RgbFullG2084NoneP2020;
+            TrySetHdr10Metadata(swapChain, masteringPeakNits);
             return true;
         }
         catch (Exception ex)
         {
             Diagnostics.Log($"10-bit PQ 交换链色彩空间设置回退至 sRGB: {ex.GetType().Name}");
             return false;
+        }
+    }
+
+    [StructLayout(LayoutKind.Sequential)]
+    private struct DxgiHdrMetadataHdr10
+    {
+        public ushort RedPrimaryX, RedPrimaryY;
+        public ushort GreenPrimaryX, GreenPrimaryY;
+        public ushort BluePrimaryX, BluePrimaryY;
+        public ushort WhitePointX, WhitePointY;
+        public uint MaxMasteringLuminance;
+        public uint MinMasteringLuminance;
+        public ushort MaxContentLightLevel;
+        public ushort MaxFrameAverageLightLevel;
+    }
+
+    private static unsafe void TrySetHdr10Metadata(SwapChain1 swapChain, double? masteringPeakNits)
+    {
+        try
+        {
+            using var swapChain4 = swapChain.QueryInterfaceOrNull<SwapChain4>();
+            if (swapChain4 is null) return;
+            var peak = (uint)Math.Clamp(masteringPeakNits is >= 200 and <= 10_000 ? masteringPeakNits.Value : 1000d, 200, 10_000);
+            var metadata = new DxgiHdrMetadataHdr10
+            {
+                // ITU-R BT.2020 primaries & D65 white point in 0.00002 increments (50000 = 1.0).
+                RedPrimaryX = 35400, RedPrimaryY = 14600,
+                GreenPrimaryX = 8500, GreenPrimaryY = 39850,
+                BluePrimaryX = 6550, BluePrimaryY = 2300,
+                WhitePointX = 15635, WhitePointY = 16450,
+                MaxMasteringLuminance = peak * 10_000u,
+                MinMasteringLuminance = 50u, // 0.005 nits
+                MaxContentLightLevel = (ushort)Math.Clamp(peak, 200, 10_000),
+                MaxFrameAverageLightLevel = (ushort)Math.Clamp(peak / 3, 100, 1000)
+            };
+            swapChain4.SetHDRMetaData(HdrMetadataType.Hdr10, sizeof(DxgiHdrMetadataHdr10), (nint)(&metadata));
+        }
+        catch (Exception ex)
+        {
+            Diagnostics.Log($"设置 HDR10 元数据跳过: {ex.GetType().Name}");
         }
     }
 
@@ -1672,6 +1718,9 @@ public sealed class EnhancedVideoRenderer : UserControl, IDisposable
         int srcW, srcH, pitchY, pitchUv;
         InputPixelFormat format;
         bool fullRange;
+        VideoColorKind color;
+        double peakNits;
+        double targetNits;
         lock (_frameSync)
         {
             frame = _lastPresentedFrame;
@@ -1685,7 +1734,11 @@ public sealed class EnhancedVideoRenderer : UserControl, IDisposable
             pitchY = _pitchY;
             pitchUv = _pitchUv;
             format = _inputFormat;
-            fullRange = _knownFullRange ?? false;
+            color = _color;
+            var curTone = _restorer.Current;
+            fullRange = _knownFullRange ?? curTone.FullRange;
+            peakNits = curTone.PeakNits;
+            targetNits = curTone.TargetNits;
             if (srcW <= 0 || srcH <= 0 || pitchY <= 0 || pitchUv <= 0 || format == InputPixelFormat.Rv32)
                 return false;
             Interlocked.Increment(ref _activeRenderPasses);
@@ -1697,6 +1750,7 @@ public sealed class EnhancedVideoRenderer : UserControl, IDisposable
             var yPlane = (byte*)frame.Planes[0];
             var uvPlane = (byte*)frame.Planes[1];
             var isP010 = format == InputPixelFormat.P010;
+            var isEnhanced = VideoColorCompatibility.IsEnhancedColor(color);
             var dst = 0;
             for (var ty = 0; ty < targetHeight; ty++)
             {
@@ -1706,10 +1760,60 @@ public sealed class EnhancedVideoRenderer : UserControl, IDisposable
                 for (var tx = 0; tx < targetWidth; tx++)
                 {
                     var sx = (tx * srcW) / targetWidth;
+                    if (isEnhanced && isP010)
+                    {
+                        var y10 = ((ushort*)yRow)[sx] >> 6;
+                        var uvWord = (ushort*)uvRow;
+                        var uvIdx = sx & ~1;
+                        var cb10 = uvWord[uvIdx] >> 6;
+                        var cr10 = uvWord[uvIdx + 1] >> 6;
+                        var yr = fullRange ? y10 / 1023.0 : (y10 - 64.0) / 876.0;
+                        var cbr = (cb10 - 512.0) / (fullRange ? 1023.0 : 896.0);
+                        var crr = (cr10 - 512.0) / (fullRange ? 1023.0 : 896.0);
+                        double sr, sg, sb;
+                        if (color == VideoColorKind.DolbyVisionProfile5)
+                        {
+                            var (r20, g20, b20) = VideoColorMath.DolbyProfile5ToLinear2020(yr, cbr, crr);
+                            (sr, sg, sb) = VideoColorMath.RestoreBt2020NitsToSrgb(Math.Max(0, r20), Math.Max(0, g20), Math.Max(0, b20), peakNits, targetNits);
+                        }
+                        else
+                        {
+                            var rn = Math.Clamp(yr + 1.474600 * crr, 0, 1);
+                            var gn = Math.Clamp(yr - 0.164553 * cbr - 0.571353 * crr, 0, 1);
+                            var bn = Math.Clamp(yr + 1.881400 * cbr, 0, 1);
+                            if (color == VideoColorKind.Hlg)
+                            {
+                                var rS = VideoColorMath.HlgInverse(rn) / 1000.0;
+                                var gS = VideoColorMath.HlgInverse(gn) / 1000.0;
+                                var bS = VideoColorMath.HlgInverse(bn) / 1000.0;
+                                var (r20, g20, b20) = VideoColorMath.HlgSceneToDisplayNits(rS, gS, bS, 1000.0);
+                                (sr, sg, sb) = VideoColorMath.RestoreBt2020NitsToSrgb(r20, g20, b20, peakNits, targetNits);
+                            }
+                            else if (color == VideoColorKind.WideColorSdr)
+                            {
+                                var r20 = Math.Pow(rn, 2.2) * 203.0;
+                                var g20 = Math.Pow(gn, 2.2) * 203.0;
+                                var b20 = Math.Pow(bn, 2.2) * 203.0;
+                                (sr, sg, sb) = VideoColorMath.RestoreBt2020NitsToSrgb(r20, g20, b20, 203.0, 203.0);
+                            }
+                            else
+                            {
+                                var r20 = VideoColorRestorer.LookupPqInverseNits((int)(rn * 1023.0 + 0.5));
+                                var g20 = VideoColorRestorer.LookupPqInverseNits((int)(gn * 1023.0 + 0.5));
+                                var b20 = VideoColorRestorer.LookupPqInverseNits((int)(bn * 1023.0 + 0.5));
+                                (sr, sg, sb) = VideoColorMath.RestoreBt2020NitsToSrgb(r20, g20, b20, peakNits, targetNits);
+                            }
+                        }
+                        destination[dst] = (byte)Math.Clamp((int)(sb * 255.0 + 0.5), 0, 255);
+                        destination[dst + 1] = (byte)Math.Clamp((int)(sg * 255.0 + 0.5), 0, 255);
+                        destination[dst + 2] = (byte)Math.Clamp((int)(sr * 255.0 + 0.5), 0, 255);
+                        destination[dst + 3] = 255;
+                        dst += 4;
+                        continue;
+                    }
                     int yVal, cbVal, crVal;
                     if (isP010)
                     {
-                        // P010 stores 10-bit samples in the upper bits of 16-bit LE words; high byte = 8-bit preview approx.
                         yVal = yRow[(sx << 1) + 1];
                         var uvIdx = (sx & ~1) << 1;
                         cbVal = uvRow[uvIdx + 1];

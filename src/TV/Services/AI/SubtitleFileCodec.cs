@@ -11,6 +11,19 @@ namespace TV.Services.AI;
 public static partial class SubtitleFileCodec
 {
     private static readonly Encoding StrictUtf8 = new UTF8Encoding(encoderShouldEmitUTF8Identifier: false, throwOnInvalidBytes: true);
+    private static readonly Encoding Utf32Be = new UTF32Encoding(bigEndian: true, byteOrderMark: false);
+    private static readonly Lazy<Encoding[]> FallbackEncodings = new(() =>
+    {
+        Encoding.RegisterProvider(CodePagesEncodingProvider.Instance);
+        int[] codePages = [54936, 950, 932, 949, 1252];
+        var list = new List<Encoding>(codePages.Length);
+        foreach (var cp in codePages)
+        {
+            try { list.Add(Encoding.GetEncoding(cp, EncoderFallback.ReplacementFallback, DecoderFallback.ReplacementFallback)); }
+            catch { }
+        }
+        return list.ToArray();
+    });
 
     public static List<SubtitleCue> ParseFile(string filePath)
     {
@@ -46,6 +59,8 @@ public static partial class SubtitleFileCodec
             return Encoding.UTF8.GetString(bytes, 3, bytes.Length - 3);
         if (bytes.Length >= 4 && bytes[0] == 0xFF && bytes[1] == 0xFE && bytes[2] == 0 && bytes[3] == 0)
             return Encoding.UTF32.GetString(bytes, 4, bytes.Length - 4);
+        if (bytes.Length >= 4 && bytes[0] == 0 && bytes[1] == 0 && bytes[2] == 0xFE && bytes[3] == 0xFF)
+            return Utf32Be.GetString(bytes, 4, bytes.Length - 4);
         if (bytes.Length >= 2 && bytes[0] == 0xFF && bytes[1] == 0xFE)
             return Encoding.Unicode.GetString(bytes, 2, bytes.Length - 2);
         if (bytes.Length >= 2 && bytes[0] == 0xFE && bytes[1] == 0xFF)
@@ -56,9 +71,39 @@ public static partial class SubtitleFileCodec
         }
         catch (DecoderFallbackException)
         {
-            Encoding.RegisterProvider(CodePagesEncodingProvider.Instance);
-            return Encoding.GetEncoding(54936).GetString(bytes);
+            var candidates = FallbackEncodings.Value;
+            if (candidates.Length == 0) return Encoding.UTF8.GetString(bytes);
+            string bestText = candidates[0].GetString(bytes);
+            var bestScore = ScoreDecodedSubtitle(bestText, 0);
+            for (var i = 1; i < candidates.Length; i++)
+            {
+                var decoded = candidates[i].GetString(bytes);
+                var score = ScoreDecodedSubtitle(decoded, i);
+                if (score > bestScore)
+                {
+                    bestScore = score;
+                    bestText = decoded;
+                }
+            }
+            return bestText;
         }
+    }
+
+    private static long ScoreDecodedSubtitle(string text, int priorityIndex)
+    {
+        long score = -priorityIndex * 10L;
+        var limit = Math.Min(text.Length, 32_768);
+        for (var i = 0; i < limit; i++)
+        {
+            var c = text[i];
+            if (c == '\uFFFD') score -= 40;
+            else if (c < 0x20 && c is not ('\r' or '\n' or '\t')) score -= 25;
+            else if (c is >= '\u4E00' and <= '\u9FFF' or >= '\u3040' and <= '\u30FF' or >= '\uAC00' and <= '\uD7AF') score += 3;
+            else if (c is >= '\u3000' and <= '\u303F' or >= '\uFF00' and <= '\uFFEF') score += 2;
+            else if (c is >= ' ' and <= '~') score += 1;
+            else if (c is >= '\uE000' and <= '\uF8FF') score -= 12;
+        }
+        return score;
     }
 
     private static List<SubtitleCue> ParseJson(string text)

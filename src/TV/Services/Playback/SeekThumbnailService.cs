@@ -276,13 +276,22 @@ internal sealed class SeekThumbnailService : IDisposable
     /// Tier 1 zero-overhead passive harvesting: copies an already-decoded frame from the main renderer
     /// when playback enters an uncached seek bucket, avoiding any second decoder or network I/O.
     /// </summary>
+    private long _lastPassiveHarvestTick;
+    private long _lastPassiveHarvestPositionMs = long.MinValue;
+
     internal bool TryIngestPassiveFrame(PlaybackRequest request, long positionMs, long durationMs,
         Func<byte[], int, int, bool> copyBgra)
     {
         if (_disposed || !IsSupported(request) || positionMs < 0 || durationMs <= 0) return false;
+        var now = Environment.TickCount64;
+        var lastTick = Volatile.Read(ref _lastPassiveHarvestTick);
+        var lastPos = Volatile.Read(ref _lastPassiveHarvestPositionMs);
+        if (lastTick > 0 && now - lastTick < 5000 && Math.Abs(positionMs - lastPos) < 5000) return false;
         var bucketMs = QuantizeBucketMs(positionMs, durationMs);
         var key = BuildKey(request.Url, bucketMs);
         if (TryGetCached(key, out _)) return false;
+        Volatile.Write(ref _lastPassiveHarvestTick, now);
+        Volatile.Write(ref _lastPassiveHarvestPositionMs, positionMs);
         var version = Volatile.Read(ref _cacheVersion);
         var buffer = RentFrameBuffer();
         if (!copyBgra(buffer, Width, Height))
@@ -1310,7 +1319,11 @@ internal sealed class SeekThumbnailService : IDisposable
         lock (_cacheSync)
         {
             if (version != _cacheVersion) return false;
-            if (_cache.Remove(key, out var existing)) _lru.Remove(existing);
+            if (_cache.Remove(key, out var existing))
+            {
+                _lru.Remove(existing);
+                ReturnFrameBuffer(existing.Value.Frame.Bgra);
+            }
             var node = new LinkedListNode<(string Key, string Url, SeekThumbnail Frame)>((key, url, frame));
             _lru.AddFirst(node);
             _cache[key] = node;
@@ -1318,6 +1331,7 @@ internal sealed class SeekThumbnailService : IDisposable
             {
                 _lru.RemoveLast();
                 _cache.Remove(last.Value.Key);
+                ReturnFrameBuffer(last.Value.Frame.Bgra);
             }
             return true;
         }

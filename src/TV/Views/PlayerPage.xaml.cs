@@ -318,12 +318,14 @@ public sealed partial class PlayerPage : Page, IDisposable
         {
             // The same page can outlive a stopped audio/video session. Resetting
             // the ready task does not cause WinUI to initialize its view again.
-            if (!current.IsLoaded || current.MediaPlayer == null || ViewModel.Service.BindingVideoOutput) return;
-            if (ViewModel.Service.IsCurrentVideoOutput(current.MediaPlayer))
+            if (ViewModel.Service.BindingVideoOutput) return;
+            if (!current.IsLoaded) return;
+            if (current.MediaPlayer != null && ViewModel.Service.IsCurrentVideoOutput(current.MediaPlayer))
             {
                 ViewModel.NotifyVideoReady();
                 return;
             }
+            // Broken/unattached VideoView (e.g. after a failed initialization) must be removed and recreated.
             DetachVideoOutput();
         }
         // Always create a fresh VideoView whenever attaching to the visual tree so WinUI issues a live SwapChainPanel
@@ -474,6 +476,8 @@ public sealed partial class PlayerPage : Page, IDisposable
         catch (Exception ex)
         {
             Diagnostics.Log("VideoView initialization failed: " + ex);
+            if (sender is LibVLCSharp.Platforms.Windows.VideoView broken && ReferenceEquals(broken, VideoView))
+                DetachVideoOutput();
             ViewModel.StatusMessage = "播放器初始化失败：" + ex.Message;
         }
     }
@@ -614,7 +618,9 @@ public sealed partial class PlayerPage : Page, IDisposable
             _enhancedVideo.SetClarity(clarity, animate: false);
             var player = ViewModel.Service.MediaPlayer;
             ViewModel.Service.MarkCustomCallbackRuntime();
-            var outputHdr = request.NativeHdrOutput && VideoDisplay.IsHdrActive(PlaybackHost.AppWindow.Id);
+            var outputHdr = request.NativeHdrOutput &&
+                VideoColorCompatibility.IsEnhancedColor(request.ColorKind) &&
+                VideoDisplay.IsHdrActive(PlaybackHost.AppWindow.Id);
             var animateClarity = clarity && ViewModel.ConsumeClarityRevealAnimation();
             _enhancedVideo.Attach(
                 player,
@@ -1403,12 +1409,24 @@ public sealed partial class PlayerPage : Page, IDisposable
                 (PlaybackFeatures.AdaptiveQualityKey, adaptiveSwitch.IsOn ? "true" : "false")
             ], CancellationToken.None);
 
-            if (claritySwitch.IsOn != prevClarity)
-                await ViewModel.SetClarityEnhancementAsync(claritySwitch.IsOn);
-            if (prevHw != hwSwitch.IsOn || prevRestore != colorRestoreSwitch.IsOn || prevHdr != nativeHdrSwitch.IsOn)
+            var needsReload = prevHw != hwSwitch.IsOn || prevRestore != colorRestoreSwitch.IsOn || prevHdr != nativeHdrSwitch.IsOn;
+            if (prevRestore != colorRestoreSwitch.IsOn || prevHdr != nativeHdrSwitch.IsOn)
+                ViewModel.ResetColorFailureFlags();
+            if (needsReload)
             {
+                if (App.Window.ViewModel.TryGetSettings() is { } settings)
+                {
+                    settings.HardwareDecoding = hwSwitch.IsOn;
+                    settings.ColorRestoration = colorRestoreSwitch.IsOn;
+                    settings.NativeAdvancedColor = nativeHdrSwitch.IsOn;
+                    settings.ClarityEnhancement = claritySwitch.IsOn;
+                }
                 var resume = ViewModel.GetResumeRequest();
                 if (resume is not null) await ViewModel.LoadAsync(resume);
+            }
+            else if (claritySwitch.IsOn != prevClarity)
+            {
+                await ViewModel.SetClarityEnhancementAsync(claritySwitch.IsOn);
             }
             ShowOsd("播放器设置已保存");
         }

@@ -707,9 +707,7 @@ public sealed class MediaServerService : IDisposable
                 var runtimeTicks = ReadLong(item, "RunTimeTicks") ?? 0;
                 var sourceId = ExtractFirstMediaSourceId(item);
                 var hasPrimary = item.TryGetProperty("ImageTags", out var imgTags) && imgTags.ValueKind == JsonValueKind.Object && imgTags.TryGetProperty("Primary", out _);
-                var picture = hasPrimary
-                    ? $"{baseUrl}/Items/{Uri.EscapeDataString(id)}/Images/Primary?maxWidth=480&quality=88&api_key={Uri.EscapeDataString(accessToken)}"
-                    : string.Empty;
+                var picture = hasPrimary ? BuildMediaServerPosterUri(config.Id, id) : string.Empty;
 
                 list.Add(new MediaServerItem
                 {
@@ -826,6 +824,69 @@ public sealed class MediaServerService : IDisposable
         }
     }
 
+    internal static string BuildMediaServerPosterUri(string serverId, string itemId) =>
+        $"tv-mediaserver://poster/{Uri.EscapeDataString(serverId)}/{Uri.EscapeDataString(itemId)}";
+
+    internal static bool TryParseMediaServerPosterUri(string? raw, out string serverId, out string itemId)
+    {
+        serverId = string.Empty;
+        itemId = string.Empty;
+        if (string.IsNullOrWhiteSpace(raw) || !Uri.TryCreate(raw, UriKind.Absolute, out var uri) ||
+            !uri.Scheme.Equals("tv-mediaserver", StringComparison.OrdinalIgnoreCase) ||
+            !uri.IdnHost.Equals("poster", StringComparison.OrdinalIgnoreCase) ||
+            uri.Query.Length != 0 || uri.Fragment.Length != 0 || uri.UserInfo.Length != 0)
+            return false;
+        var parts = uri.AbsolutePath.Split('/', StringSplitOptions.RemoveEmptyEntries);
+        if (parts.Length != 2) return false;
+        serverId = Uri.UnescapeDataString(parts[0]);
+        itemId = Uri.UnescapeDataString(parts[1]);
+        return !string.IsNullOrWhiteSpace(serverId) && !string.IsNullOrWhiteSpace(itemId);
+    }
+
+    public async Task<byte[]?> FetchPosterAsync(string serverId, string itemId, CancellationToken token)
+    {
+        var config = await FindServerAsync(serverId, token).ConfigureAwait(false);
+        if (config is null || config.Kind is not (MediaServerKind.Emby or MediaServerKind.Jellyfin)) return null;
+        var baseUrl = TrimTrailingSlash(config.Address);
+        if (!Uri.TryCreate($"{baseUrl}/Items/{Uri.EscapeDataString(itemId)}/Images/Primary?maxWidth=480&quality=88",
+            UriKind.Absolute, out var uri) || !MediaRequestHeaders.IsHttpAddress(uri))
+            return null;
+
+        const int maxPosterBytes = 8 * 1024 * 1024;
+        var (accessToken, _) = await EnsureEmbySessionAsync(config, forceReauth: false, token).ConfigureAwait(false);
+        var deviceId = await GetDeviceIdAsync(token).ConfigureAwait(false);
+        for (var attempt = 0; attempt < 2; attempt++)
+        {
+            var tokenForAttempt = accessToken;
+            using var resp = await SendFollowingRedirectsAsync(uri, target =>
+            {
+                var req = new HttpRequestMessage(HttpMethod.Get, target);
+                ApplyEmbyAuthHeaders(req, config.Kind, deviceId, tokenForAttempt);
+                req.Headers.TryAddWithoutValidation("Accept", "image/webp,image/jpeg,image/png,image/*;q=0.8");
+                return req;
+            }, token).ConfigureAwait(false);
+            if (resp.StatusCode is HttpStatusCode.Unauthorized or HttpStatusCode.Forbidden && attempt == 0 && !config.UseApiKey)
+            {
+                (accessToken, _) = await EnsureEmbySessionAsync(config, forceReauth: true, token).ConfigureAwait(false);
+                continue;
+            }
+            if (!resp.IsSuccessStatusCode) return null;
+            if (resp.Content.Headers.ContentLength > maxPosterBytes) return null;
+            await using var stream = await resp.Content.ReadAsStreamAsync(token).ConfigureAwait(false);
+            using var memory = new MemoryStream(resp.Content.Headers.ContentLength is > 0 and <= maxPosterBytes
+                ? (int)resp.Content.Headers.ContentLength.Value : 48 * 1024);
+            var buffer = new byte[32 * 1024];
+            int read;
+            while ((read = await stream.ReadAsync(buffer, token).ConfigureAwait(false)) > 0)
+            {
+                if (memory.Length + read > maxPosterBytes) return null;
+                memory.Write(buffer, 0, read);
+            }
+            return memory.ToArray();
+        }
+        return null;
+    }
+
     internal static string StripApiKeyFromUrl(string? url)
     {
         if (string.IsNullOrWhiteSpace(url) || !Uri.TryCreate(url, UriKind.Absolute, out var uri) || string.IsNullOrEmpty(uri.Query))
@@ -851,7 +912,7 @@ public sealed class MediaServerService : IDisposable
         for (var hop = 0; hop <= 5; hop++)
         {
             using var req = createRequest(current);
-            if (!MediaRequestHeaders.SameOrigin(origin, current))
+            if (!MediaRequestHeaders.SameOriginOrHttpsUpgrade(origin, current))
             {
                 req.Headers.Authorization = null;
                 req.Headers.Remove("X-Emby-Token");
@@ -868,7 +929,7 @@ public sealed class MediaServerService : IDisposable
                         resp.Dispose();
                         throw new HttpRequestException("WebDAV 重定向不能包含登录信息。");
                     }
-                    if (!MediaRequestHeaders.SameOrigin(origin, next) && req.Content is not null)
+                    if (!MediaRequestHeaders.SameOriginOrHttpsUpgrade(origin, next) && req.Content is not null)
                     {
                         resp.Dispose();
                         throw new HttpRequestException("拒绝将含请求体的认证请求重定向到其他源。");
@@ -1187,12 +1248,13 @@ public sealed class MediaServerService : IDisposable
         if (string.IsNullOrWhiteSpace(path)) return string.Empty;
         var segments = path.Replace('\\', '/').Split('/', StringSplitOptions.RemoveEmptyEntries);
         var safe = new List<string>(segments.Length);
-        foreach (var s in segments)
+        foreach (var raw in segments)
         {
-            var decoded = Uri.UnescapeDataString(s).Trim();
-            if (decoded.Length == 0 || decoded == ".") continue;
-            if (decoded == "..") { if (safe.Count > 0) safe.RemoveAt(safe.Count - 1); continue; }
-            safe.Add(decoded);
+            var segment = raw.Trim();
+            if (segment.Length == 0 || segment == ".") continue;
+            if (segment == "..") { if (safe.Count > 0) safe.RemoveAt(safe.Count - 1); continue; }
+            if (segment.Any(ch => ch < 0x20 || ch == 0x7F)) continue;
+            safe.Add(segment);
         }
         return string.Join('/', safe);
     }

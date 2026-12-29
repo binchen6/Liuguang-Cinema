@@ -17,7 +17,7 @@
 
 ## 当前版本
 
-- [Windows 3.2.2 更新记录](releases/release-3.2.2.md) · [Android 3.2.5 更新记录](https://github.com/binchen6/Liuguang-Cinema-Android/blob/main/CHANGELOG.md)
+- [Windows 3.3.0 更新记录](releases/release-3.3.0.md) · [Android 3.3.0 更新记录](https://github.com/binchen6/Liuguang-Cinema-Android/blob/main/CHANGELOG.md)
 - [手机站点样本与限制](项目经验/专题/站点适配/实机站点统计.md) · [三路联动实测](项目经验/专题/多端设计/三路实机联动.md) · [双端功能对照](项目经验/专题/多端设计/Windows与Android功能对照.md) · [连接与同步](项目经验/专题/多端设计/安卓手机辅助读取.md)
 - [历史复验索引](项目经验/README.md)按版本保留当时的样本与结论。
 

@@ -138,9 +138,8 @@ public sealed class AudioExtractionService
                 {
                     await Task.WhenAny(tcs.Task, Task.Delay(350, token)).ConfigureAwait(false);
                     var pos = player.Position;
-                    long currentBytes = File.Exists(outputPath) ? new FileInfo(outputPath).Length : 0;
-                    if (currentBytes > lastFileBytes) lastFileBytes = currentBytes;
-                    currentBytes = File.Exists(outputPath) ? new FileInfo(outputPath).Length : currentBytes;
+                    var info = new FileInfo(outputPath);
+                    var currentBytes = info.Exists ? info.Length : 0L;
                     if (pos is > 0f and <= 1f)
                         progress?.Report(new AiSubtitleProgress($"正在提取音轨 ({pos * 100:0}%)…", pos * 100));
                     if (currentBytes > MaxUploadAudioBytes)
@@ -148,8 +147,8 @@ public sealed class AudioExtractionService
 
                     if (pos > lastPosition + 0.0005f || currentBytes > lastFileBytes)
                     {
-                        lastPosition = pos;
-                        lastFileBytes = currentBytes;
+                        if (pos > lastPosition) lastPosition = pos;
+                        if (currentBytes > lastFileBytes) lastFileBytes = currentBytes;
                         lastProgressAt = Environment.TickCount64;
                     }
                     else if (Environment.TickCount64 - lastProgressAt >= StallTimeoutMs)

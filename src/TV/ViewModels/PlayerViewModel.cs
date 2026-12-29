@@ -332,6 +332,11 @@ public sealed partial class PlayerViewModel : ObservableObject, IDisposable
     internal TV.Controls.EnhancedVideoRenderer? RetainedEnhancedVideo { get; set; }
     internal event EventHandler<string>? QualityChangeCompleted;
     internal event EventHandler<string>? HlsCleanupNoticeRaised;
+    internal void RaisePlaybackNotice(string message)
+    {
+        if (!string.IsNullOrWhiteSpace(message))
+            HlsCleanupNoticeRaised?.Invoke(this, message);
+    }
     internal event EventHandler<(AdaptiveNoticeKind Kind, string Message)>? AdaptiveNoticeRaised;
     internal event EventHandler? SeekPreviewResetRequested;
     internal string AdaptiveTelemetrySummary => _adaptiveTelemetrySummary;
@@ -666,7 +671,7 @@ public sealed partial class PlayerViewModel : ObservableObject, IDisposable
 #if WINUI_PLAYBACK_QA
             Diagnostics.Log("QA open resolved");
 #endif
-            if (!await FollowCastAsync(media, token))
+            if (!await FollowCastAsync(media, startPaused, token))
             {
                 // DirectSound needs a freshly activated shared device after the video host is ready.
                 if (_services.Player.AudioOutputMode == 0) _ = _services.Player.PrepareAudioOutputAsync(media);
@@ -1225,9 +1230,17 @@ public sealed partial class PlayerViewModel : ObservableObject, IDisposable
             next.Danmaku = null;
         }
         next.Url = episode.Url;
-        if (next.SiteKey == "local")
+        if (next.SiteKey == "local" ||
+            (RepositorySiteKeyConverter.ServerKey(next.SiteKey) &&
+             Uri.TryCreate(episode.Url, UriKind.Absolute, out var nasEpCheck) && nasEpCheck.IsFile))
         {
-            if (!next.HasLocalAccess || !Uri.TryCreate(episode.Url, UriKind.Absolute, out var localEpUri) || !localEpUri.IsFile)
+            if (!Uri.TryCreate(episode.Url, UriKind.Absolute, out var localEpUri) || !localEpUri.IsFile)
+            {
+                _pendingLineIndex = _pendingEpisodeIndex = -1;
+                StatusMessage = "此文件不在本次选择的播放列表中，请从本地媒体重新打开。";
+                return;
+            }
+            if (next.SiteKey == "local" && !next.HasLocalAccess)
             {
                 _pendingLineIndex = _pendingEpisodeIndex = -1;
                 StatusMessage = "此文件不在本次选择的播放列表中，请从本地媒体重新打开。";
@@ -1235,9 +1248,13 @@ public sealed partial class PlayerViewModel : ObservableObject, IDisposable
             }
             var filePath = localEpUri.LocalPath;
             next.Title = episode.Name;
-            next.VodId = filePath;
-            next.Subtitle = Path.GetFileName(Path.GetDirectoryName(filePath) ?? string.Empty);
+            next.VodId = next.SiteKey == "local" ? filePath : $"nas:{filePath}";
+            next.Subtitle = next.SiteKey == "local"
+                ? Path.GetFileName(Path.GetDirectoryName(filePath) ?? string.Empty)
+                : $"{next.Item?.SiteName} · {line.Name} · {episode.Name}";
             next.IsMusic = AudioMedia.IsAudio(filePath);
+            next.IsDiscImage = IsoMediaReader.IsIsoPath(filePath);
+            if (next.Item is not null) next.Item.Name = episode.Name;
             TV.Services.Library.LocalMediaService.RefreshLocalRequestSidecars(next, filePath);
         }
         else
@@ -1353,7 +1370,9 @@ public sealed partial class PlayerViewModel : ObservableObject, IDisposable
             return;
         }
         var bandwidthChanged = targetMaxBandwidthBps != _activeMaxBandwidthBps;
-        if (_settingQuality || _request is not { } current || !refresh && !bandwidthChanged &&
+        // Allow explicit user quality switches to preempt an in-flight switch instead of silently dropping the click.
+        if (_settingQuality && automaticNotice is not null) return;
+        if (_request is not { } current || !refresh && !bandwidthChanged &&
             (SelectedQuality == quality || !CanSelectQuality(quality))) return;
         if (_resolvedMedia?.Magnet is not null) return;
         if (automaticNotice is null && QualityVerification != null) SetVerification(null);
@@ -1433,7 +1452,7 @@ public sealed partial class PlayerViewModel : ObservableObject, IDisposable
             _seek.Reset(PlaybackSeekCoordinator.NowMs(), media.StartPositionMs, tracks.Paused,
                 currentSeekGeneration: _services.Player.LastSnapshot.SeekGeneration);
             if (!media.IsMusic) SeekPerformed?.Invoke(this, media.StartPositionMs);
-            if (await FollowCastAsync(media, token))
+            if (await FollowCastAsync(media, tracks?.Paused == true, token))
             {
                 if (tracks?.Paused == true) SetTransportPause(true);
             }
@@ -1479,6 +1498,7 @@ public sealed partial class PlayerViewModel : ObservableObject, IDisposable
         catch (Exception ex)
         {
             if (token.IsCancellationRequested) return;
+            var timerRestarted = false;
             if (interrupted && previous is not null && media is not null && !IsCasting && !BilibiliAccessChanged)
             {
                 try
@@ -1487,11 +1507,12 @@ public sealed partial class PlayerViewModel : ObservableObject, IDisposable
                     rollback.StartPositionMs = media.StartPositionMs;
                     await ConfigureVideoProcessingAsync(rollback, token);
                     await _services.Player.PlayAsync(rollback, tracks, token);
-                    if (!token.IsCancellationRequested) _timer.Start();
+                    if (!token.IsCancellationRequested) { _timer.Start(); timerRestarted = true; }
                 }
                 catch (OperationCanceledException) when (token.IsCancellationRequested) { }
                 catch (Exception retry) { Diagnostics.Log($"恢复原清晰度失败: {retry.GetType().Name} {retry.Message}"); }
             }
+            if (interrupted && !timerRestarted && !token.IsCancellationRequested && !_disposed) _timer.Start();
             if (!token.IsCancellationRequested && automaticNotice is null) QualityMessage = ex.Message;
         }
         finally
@@ -1566,6 +1587,7 @@ public sealed partial class PlayerViewModel : ObservableObject, IDisposable
         // native surface is attached after stopping the old media below.
         if (_customRenderingActive) return true;
         await EnsureVideoOutputAsync(token);
+        await _services.Player.EnsureHdrOutputStateAsync(token);
         return _services.Player.HasHdrSurface && VideoDisplay.IsHdrActive(App.PlaybackWindow.AppWindow.Id);
     }
 
@@ -1600,7 +1622,8 @@ public sealed partial class PlayerViewModel : ObservableObject, IDisposable
             PlaybackFeatures.IsEnabled(db, PlaybackFeatures.ClarityEnhancementKey),
             PlaybackFeatures.IsEnabled(db, PlaybackFeatures.SmartPrefetchKey),
             PlaybackFeatures.IsEnabled(db, PlaybackFeatures.AdaptiveQualityKey));
-        var displayHdr = _displayHdrCached ??= VideoDisplay.IsHdrActive(App.PlaybackWindow.AppWindow.Id);
+        var displayHdr = VideoDisplay.IsHdrActive(App.PlaybackWindow.AppWindow.Id);
+        _displayHdrCached = displayHdr;
         // A new selection must not inherit the height of the preceding title.
         var current = ReferenceEquals(media, _resolvedMedia);
         var width = current ? _services.Player.CurrentVideoWidth : 0;
@@ -1611,6 +1634,8 @@ public sealed partial class PlayerViewModel : ObservableObject, IDisposable
         var isHighRes = width > 0 && videoHeight > 0
             ? !SmartPlaybackOrchestrator.FitsClarity(width, videoHeight) : videoHeight > 1080;
         var isNetStream = !(Uri.TryCreate(media.Url, UriKind.Absolute, out var u) && u.IsFile);
+        var nativeHdrAvailable = !_nativeAdvancedColorFailed && displayHdr &&
+            (media.NativeHdrOutput || _services.Player.HasHdrSurface || media.ColorKind is VideoColorKind.DolbyVisionProfile5 or VideoColorKind.Hlg);
         var ctx = new SmartPlaybackContext(
             flags,
             displayHdr,
@@ -1623,7 +1648,8 @@ public sealed partial class PlayerViewModel : ObservableObject, IDisposable
             isNetStream,
             PreferFrameQueue: media.Kind == PlaybackKind.Vod && !media.IsMusic && !media.ForceSoftwareDecoding &&
                 !media.NativeHdrOutput && videoHeight is > 0 and <= 1080 &&
-                Math.Max(media.MainVideoHeight, media.ResolvedQuality?.Height ?? 0) > 0 && VideoDisplay.PreferFrameQueue);
+                Math.Max(media.MainVideoHeight, media.ResolvedQuality?.Height ?? 0) > 0 && VideoDisplay.PreferFrameQueue,
+            NativeHdrAvailable: nativeHdrAvailable);
         return _activeSmartPlan = SmartPlaybackOrchestrator.Evaluate(in ctx);
     }
 
@@ -1644,7 +1670,11 @@ public sealed partial class PlayerViewModel : ObservableObject, IDisposable
         ApplySmartPlanResources(in plan);
         var clarityRequested = await PlaybackFeatures.IsEnabledAsync(_services.Database, PlaybackFeatures.ClarityEnhancementKey, token);
         var wantsCustom = plan.UseCustomRenderer &&
-            (media.UseCustomColorRendering || plan.UseFrameQueue || (clarityRequested && !media.ForceSoftwareDecoding)) &&
+            (media.UseCustomColorRendering || plan.UseFrameQueue ||
+                (plan.OutputHdr10 && media.ColorKind is VideoColorKind.DolbyVisionProfile5 or VideoColorKind.Hlg) ||
+                (VideoColorCompatibility.IsEnhancedColor(media.ColorKind) && !plan.OutputHdr10 &&
+                    await PlaybackFeatures.IsEnabledAsync(_services.Database, PlaybackFeatures.ColorRestorationKey, token)) ||
+                (clarityRequested && !media.ForceSoftwareDecoding)) &&
             !_customRenderingFailed && CustomVideoOutputRequested is not null;
         if (!plan.UseCustomRenderer && clarityRequested && !media.UseCustomColorRendering)
             media.Notice ??= "超过 1080P，跳过清晰度增强";
@@ -1689,7 +1719,29 @@ public sealed partial class PlayerViewModel : ObservableObject, IDisposable
 
     internal bool CanChooseDecoder => !_disposed && !_decoderSwitchPending && !IsMusicMode && !IsCasting &&
         !_settingQuality && _recoveryRunning == 0 && _request is { IsIncomingCast: false };
-    internal string RendererName => _customRenderingActive ? "增强画面" : Service.HasHdrSurface ? "原生 HDR" : "原生 D3D11";
+    internal string RendererName
+    {
+        get
+        {
+            var color = _resolvedMedia?.ColorKind ?? VideoColorKind.Unknown;
+            if (_customRenderingActive)
+            {
+                if (_activeSmartPlan.OutputHdr10 && VideoColorCompatibility.IsTenBitColor(color))
+                    return color == VideoColorKind.Hlg ? "增强 HDR10 (HLG)" : "增强 HDR10 原生";
+                return color switch
+                {
+                    VideoColorKind.Hdr10 => "HDR10 智能色彩还原",
+                    VideoColorKind.Hlg => "HLG 智能色彩还原",
+                    VideoColorKind.DolbyVision or VideoColorKind.DolbyVisionProfile5 => "杜比视界色彩还原",
+                    VideoColorKind.WideColorSdr => "广色域色彩还原",
+                    _ => "增强画面"
+                };
+            }
+            if (Service.HasHdrSurface && VideoColorCompatibility.IsTenBitColor(color))
+                return color == VideoColorKind.DolbyVision ? "原生 HDR (杜比基础层)" : "原生 HDR";
+            return Service.HasHdrSurface ? "原生 HDR" : "原生 D3D11";
+        }
+    }
 
     internal async Task<string?> SetHardwareDecodingAsync(bool hardware)
     {
@@ -1748,12 +1800,21 @@ public sealed partial class PlayerViewModel : ObservableObject, IDisposable
         }
     }
 
+    internal void ResetColorFailureFlags()
+    {
+        _nativeAdvancedColorFailed = false;
+        _customRenderingFailed = false;
+        _displayHdrCached = null;
+    }
+
     internal async Task<bool> ToggleColorRestorationAsync()
     {
         var enabled = !await PlaybackFeatures.IsEnabledAsync(_services.Database, PlaybackFeatures.ColorRestorationKey, CancellationToken.None);
         await _services.Database.SetSettingAsync(PlaybackFeatures.ColorRestorationKey, enabled ? "true" : "false");
         if (App.Window.ViewModel.TryGetSettings() is { } settings) settings.ColorRestoration = enabled;
-        if (_request is not null && !IsMusicMode && VideoColorCompatibility.IsEnhancedColor(_resolvedMedia?.ColorKind ?? VideoColorKind.Unknown))
+        _customRenderingFailed = false;
+        _displayHdrCached = null;
+        if (_request is not null && !IsMusicMode)
             await ReloadFromCurrentPositionAsync(enabled ? "已开启智能色彩还原" : "已关闭智能色彩还原");
         return enabled;
     }
@@ -1805,7 +1866,7 @@ public sealed partial class PlayerViewModel : ObservableObject, IDisposable
         var enabled = !await PlaybackFeatures.IsEnabledAsync(_services.Database, PlaybackFeatures.NativeAdvancedColorKey, CancellationToken.None);
         await _services.Database.SetSettingAsync(PlaybackFeatures.NativeAdvancedColorKey, enabled ? "true" : "false");
         if (App.Window.ViewModel.TryGetSettings() is { } settings) settings.NativeAdvancedColor = enabled;
-        _nativeAdvancedColorFailed = false;
+        ResetColorFailureFlags();
         if (_request is not null && !IsMusicMode)
             await ReloadFromCurrentPositionAsync(enabled ? "已开启原生 HDR 与杜比色彩输出" : "已切换为兼容色彩输出");
         return enabled;
@@ -3307,6 +3368,7 @@ public sealed partial class PlayerViewModel : ObservableObject, IDisposable
 
     private async Task RestartMediaForRecoveryAsync(PlaybackRequest media, PlaybackTrackSelection tracks, CancellationToken token)
     {
+        _hasPlayedMedia = false;
         await ConfigureVideoProcessingAsync(media, token);
         var selection = tracks with { Paused = _seek.ManualPaused || tracks.Paused };
         await _services.Player.PlayAsync(media, selection, token);

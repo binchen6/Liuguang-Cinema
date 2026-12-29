@@ -114,6 +114,8 @@ public sealed class AppServices : IDisposable
         {
             var cloud = new CloudDriveService(Database, _dns.Value);
             cloud.ShareActions.Prompt = (prompt, token) => MainWindow.RequestCloudShareAsync(_uiDispatcher, prompt, token);
+            cloud.ShareActions.AutoTransferNotified = message =>
+                _uiDispatcher?.TryEnqueue(() => App.Window?.ViewModel.Player.RaisePlaybackNotice(message));
             return cloud;
         });
         _cloudLogin = new Lazy<CloudLoginCoordinator>(() => new CloudLoginCoordinator(_cloud.Value, _uiDispatcher ?? DispatcherQueue.GetForCurrentThread()));
@@ -147,14 +149,17 @@ public sealed class AppServices : IDisposable
         _epg = new Lazy<EpgService>(() => new EpgService(_http.Value));
         _douban = new Lazy<DoubanService>(() => new DoubanService(_http.Value, Database));
         _localArtwork = new Lazy<LocalMediaArtwork>(() => new LocalMediaArtwork(_douban.Value, _thumbnails));
-        _images = new Lazy<ImageCacheService>(() => new ImageCacheService(_uiDispatcher, _dns.Value));
+        _localMedia = new Lazy<LocalMediaService>(() => new LocalMediaService(Database));
+        _mediaServers = new Lazy<MediaServerService>(() => new MediaServerService(Database, _dns.Value, _cloud.Value));
+        _images = new Lazy<ImageCacheService>(() => new ImageCacheService(_uiDispatcher, _dns.Value)
+        {
+            MediaServerPosterFetcher = (serverId, itemId, ct) => _mediaServers.Value.FetchPosterAsync(serverId, itemId, ct)
+        });
         _updates = new Lazy<AppUpdateService>(() => new AppUpdateService(_http.Value, _dns.Value, Database));
-        _resolver = new Lazy<PlayUrlResolver>(() => new PlayUrlResolver(_http.Value));
+        _resolver = new Lazy<PlayUrlResolver>(() => new PlayUrlResolver(_linkedHttp.Value));
         _sourceRecovery = new Lazy<SourceRecoveryService>(() => new SourceRecoveryService(this));
         _downloads = new Lazy<VideoDownloadService>(() => new VideoDownloadService(_dns.Value));
         _onlineMedia = new Lazy<OnlineMediaService>(() => new OnlineMediaService(_http.Value, _bilibili.Value));
-        _localMedia = new Lazy<LocalMediaService>(() => new LocalMediaService(Database));
-        _mediaServers = new Lazy<MediaServerService>(() => new MediaServerService(Database, _dns.Value, _cloud.Value));
         _cleanup = new Lazy<CleanupService>(() => new CleanupService(Database)
         {
             ReadVideoMemoryCache = ReadLiveVideoMemoryCache,

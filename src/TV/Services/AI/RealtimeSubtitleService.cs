@@ -271,6 +271,7 @@ public sealed class RealtimeSubtitleService : IDisposable
                 Interlocked.Increment(ref _captionVersion);
                 _partialTranscript.Clear();
                 _currentTurnStartMs = Math.Max(0, _getMediaTimeMs?.Invoke() ?? 0);
+                CaptionUpdated?.Invoke(this, new LiveCaptionUpdate(string.Empty, null, IsFinal: false));
                 return;
             }
 
@@ -321,9 +322,12 @@ public sealed class RealtimeSubtitleService : IDisposable
 
             if (type == "error")
             {
+                Interlocked.Increment(ref _captionVersion);
+                _partialTranscript.Clear();
                 var errMsg = root.TryGetProperty("error", out var err) && err.TryGetProperty("message", out var m)
                     ? m.GetString() ?? "服务端返回错误"
                     : "实时字幕服务端错误";
+                CaptionUpdated?.Invoke(this, new LiveCaptionUpdate(string.Empty, null, IsFinal: false));
                 StatusChanged?.Invoke(this, "实时字幕错误：" + errMsg);
             }
         }

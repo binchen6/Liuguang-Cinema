@@ -941,6 +941,7 @@ public sealed partial class VodViewModel : ObservableObject, IDisposable
         if (account && nextCategories.Count > 0)
             nextCategories.Add(new VodCategory { Id = "peizhi", Name = "B 站账号" });
 
+        var previousCategoryId = SelectedCategory?.Id;
         var sameCategories = Categories.Count == nextCategories.Count;
         for (var i = 0; sameCategories && i < nextCategories.Count; i++)
         {
@@ -954,7 +955,10 @@ public sealed partial class VodViewModel : ObservableObject, IDisposable
             Categories.Clear();
             foreach (var category in nextCategories) Categories.Add(category);
         }
-        SelectedCategory = Categories.FirstOrDefault();
+        var preserved = sameCategories && previousCategoryId is not null
+            ? Categories.FirstOrDefault(category => string.Equals(category.Id, previousCategoryId, StringComparison.Ordinal))
+            : null;
+        SelectedCategory = preserved ?? Categories.FirstOrDefault();
         UpdateCategoryFilters(SelectedCategory);
         }
         finally { _suppressSelection = false; }

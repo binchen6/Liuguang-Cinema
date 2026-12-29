@@ -75,8 +75,8 @@
                         </ItemsControl>
                     </ScrollViewer>
                     <StackPanel Grid.Column="1" Orientation="Horizontal" Spacing="{StaticResource SpaceMini}">
-                        <TextBox x:Name="SearchBox" Width="232" PlaceholderText="搜索当前网盘" Text="{Binding Query, Mode=TwoWay, UpdateSourceTrigger=PropertyChanged}"
-                                 KeyDown="OnSearchKeyDown" AutomationProperties.Name="搜索我的云盘" />
+                        <controls:SearchTextBox x:Name="SearchBox" Width="232" PlaceholderText="搜索当前网盘" Text="{Binding Query, Mode=TwoWay, UpdateSourceTrigger=PropertyChanged}"
+                                                KeyDown="OnSearchKeyDown" AutomationProperties.Name="搜索我的云盘" />
                         <Button x:Name="CloudSearchButton" Content="搜索" Command="{Binding SearchCommand}" Style="{StaticResource PrimaryButtonStyle}"
                                 AutomationProperties.Name="搜索云盘文件" />
                     </StackPanel>

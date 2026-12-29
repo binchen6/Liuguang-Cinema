@@ -29,6 +29,8 @@ public sealed partial class VideoDownloadService : IDisposable
         using var response = await ProbeHeadersAsync(new Uri(request.Url), request.Headers, token).ConfigureAwait(false);
         var uri = response.RequestMessage!.RequestUri!;
         var contentType = response.Content.Headers.ContentType?.MediaType;
+        if (DashManifest.IsPlaylist(uri.AbsoluteUri, contentType))
+            throw new NotSupportedException("当前版本暂不支持 DASH 流媒体离线下载。");
         if (HlsManifest.IsPlaylist(uri.AbsoluteUri, contentType)) return ".m3u8";
         var filename = response.Content.Headers.ContentDisposition?.FileNameStar
             ?? response.Content.Headers.ContentDisposition?.FileName ?? uri.AbsolutePath;
@@ -84,7 +86,11 @@ public sealed partial class VideoDownloadService : IDisposable
             else
             {
                 using var response = await OpenAsync(uri, request.Headers, token).ConfigureAwait(false);
-                if (HlsManifest.IsPlaylist(response.RequestMessage!.RequestUri!.AbsoluteUri, response.Content.Headers.ContentType?.MediaType))
+                var finalUrl = response.RequestMessage!.RequestUri!.AbsoluteUri;
+                var mediaType = response.Content.Headers.ContentType?.MediaType;
+                if (DashManifest.IsPlaylist(finalUrl, mediaType))
+                    throw new NotSupportedException("当前版本暂不支持 DASH 流媒体离线下载。");
+                if (HlsManifest.IsPlaylist(finalUrl, mediaType))
                 {
                     assets = Path.Combine(Path.GetDirectoryName(destination)!, "media-" + Guid.NewGuid().ToString("N")[..12]);
                     Directory.CreateDirectory(assets);

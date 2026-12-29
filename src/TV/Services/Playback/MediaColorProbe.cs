@@ -40,7 +40,22 @@ internal static class MediaColorProbe
             if (IsIsoBmff(buffer.AsSpan(0, read)) && stream.Length > MaxProbeBytes)
             {
                 var tailInfo = ProbeMp4MoovFromStream(stream);
-                if (tailInfo.ColorKind != VideoColorKind.Unknown || tailInfo.DolbyProfile.HasValue) return tailInfo;
+                if (tailInfo.ColorKind != VideoColorKind.Unknown || tailInfo.DolbyProfile.HasValue || tailInfo.Height > 0)
+                    return MergeInfos(info, tailInfo);
+            }
+            // Matroska files sometimes place Tracks after the first 512 KB (or at tail via SeekHead).
+            if (IsEbml(buffer.AsSpan(0, read)) && stream.Length > MaxProbeBytes &&
+                TryFindMkvTracksRange(buffer.AsSpan(0, read), stream.Length, MaxProbeBytes, out var mkvOffset, out var mkvLen))
+            {
+                stream.Position = mkvOffset;
+                var tracksBuf = new byte[mkvLen];
+                var tracksRead = ReadFully(stream, tracksBuf, mkvLen);
+                if (tracksRead >= 16)
+                {
+                    var tailInfo = ProbeMkvSpan(tracksBuf.AsSpan(0, tracksRead));
+                    if (tailInfo.ColorKind != VideoColorKind.Unknown || tailInfo.DolbyProfile.HasValue || tailInfo.Height > 0)
+                        return MergeInfos(info, tailInfo);
+                }
             }
             return info;
         }
@@ -265,6 +280,18 @@ internal static class MediaColorProbe
                         dolbyBlCompat = (body[4] >> 4) & 0x0F;
                     }
                     break;
+                case 0x68766343: // hvcC
+                    Merge(ref color, ref fullRange, ref peakNits, ref dolbyProfile, ref dolbyBlCompat, ref width, ref height,
+                        ProbeHvccConfig(body));
+                    break;
+                case 0x61766343: // avcC
+                    Merge(ref color, ref fullRange, ref peakNits, ref dolbyProfile, ref dolbyBlCompat, ref width, ref height,
+                        ProbeAvccConfig(body));
+                    break;
+                case 0x61763143: // av1C
+                    Merge(ref color, ref fullRange, ref peakNits, ref dolbyProfile, ref dolbyBlCompat, ref width, ref height,
+                        ProbeAv1cConfig(body));
+                    break;
                 case 0x636F6C72: // colr
                     if (body.Length >= 10 && body[0] == (byte)'n' && body[1] == (byte)'c' && body[2] == (byte)'l' &&
                         (body[3] == (byte)'x' || body[3] == (byte)'c'))
@@ -295,7 +322,7 @@ internal static class MediaColorProbe
             pos += (int)size;
         }
 
-        var resolved = ResolveCicpAndDolby(color, dolbyProfile, dolbyBlCompat, primaries, transfer);
+        var resolved = ResolveCicpAndDolby(color, dolbyProfile, dolbyBlCompat, primaries, transfer, peakNits);
         return new MediaColorInfo(resolved, fullRange, peakNits, dolbyProfile, dolbyBlCompat, width, height);
     }
 
@@ -311,7 +338,105 @@ internal static class MediaColorProbe
         }
     }
 
-    private static MediaColorInfo ProbeMkvSpan(ReadOnlySpan<byte> data)
+    internal static bool TryFindMkvTracksRange(ReadOnlySpan<byte> head, long totalLength, int maxBytes,
+        out long offset, out int length)
+    {
+        offset = 0;
+        length = 0;
+        if (!IsEbml(head) || totalLength <= head.Length || maxBytes < 64) return false;
+        // Locate Segment (0x18538067) payload start; SeekPosition values in SeekHead are relative to Segment payload.
+        long segmentDataStart = -1;
+        var pos = 0;
+        while (pos + 4 < head.Length)
+        {
+            if (head[pos] == 0x18 && head[pos + 1] == 0x53 && head[pos + 2] == 0x80 && head[pos + 3] == 0x67)
+            {
+                var sp = pos + 4;
+                if (TryReadEbmlVint(head, ref sp, out _))
+                {
+                    segmentDataStart = sp;
+                    pos = sp;
+                    break;
+                }
+            }
+            pos++;
+        }
+        if (segmentDataStart < 0) return false;
+
+        // Scan SeekHead (0x114D9B74) entries for Tracks SeekID (0x1654AE6B) before the first Cluster.
+        var scanLimit = Math.Min(head.Length, 64 * 1024);
+        while (pos + 4 < scanLimit)
+        {
+            if (head[pos] == 0x1F && head[pos + 1] == 0x43 && head[pos + 2] == 0xB6 && head[pos + 3] == 0x75)
+                break;
+            if (head[pos] == 0x4D && head[pos + 1] == 0xBB) // Seek entry
+            {
+                var p = pos + 2;
+                if (TryReadEbmlVint(head, ref p, out var size) && size is >= 6 and <= 64 && p + (int)size <= head.Length)
+                {
+                    var entry = head.Slice(p, (int)size);
+                    var isTracks = false;
+                    ulong seekPos = 0;
+                    var hasSeekPos = false;
+                    var ep = 0;
+                    while (ep + 3 <= entry.Length)
+                    {
+                        if (entry[ep] == 0x53 && entry[ep + 1] == 0xAB) // SeekID
+                        {
+                            var ip = ep + 2;
+                            if (TryReadEbmlVint(entry, ref ip, out var idLen) && idLen == 4 && ip + 4 <= entry.Length)
+                            {
+                                isTracks = entry[ip] == 0x16 && entry[ip + 1] == 0x54 && entry[ip + 2] == 0xAE && entry[ip + 3] == 0x6B;
+                                ep = ip + 4;
+                                continue;
+                            }
+                        }
+                        else if (entry[ep] == 0x53 && entry[ep + 1] == 0xAC) // SeekPosition
+                        {
+                            var pp = ep + 2;
+                            if (TryReadEbmlVint(entry, ref pp, out var posLen) && posLen is >= 1 and <= 8 && pp + (int)posLen <= entry.Length)
+                            {
+                                seekPos = ReadBigEndianUint(entry.Slice(pp, (int)posLen));
+                                hasSeekPos = true;
+                                ep = pp + (int)posLen;
+                                continue;
+                            }
+                        }
+                        ep++;
+                    }
+                    if (isTracks && hasSeekPos)
+                    {
+                        var abs = segmentDataStart + (long)seekPos;
+                        if (abs >= head.Length && abs < totalLength)
+                        {
+                            offset = abs;
+                            length = (int)Math.Min(maxBytes, totalLength - abs);
+                            return length >= 16;
+                        }
+                    }
+                    pos = p + (int)size;
+                    continue;
+                }
+            }
+            pos++;
+        }
+        return false;
+    }
+
+    internal static MediaColorInfo MergeInfos(MediaColorInfo primary, MediaColorInfo secondary)
+    {
+        var color = primary.ColorKind;
+        var fullRange = primary.FullRange;
+        var peakNits = primary.MasteringPeakNits;
+        var dolbyProfile = primary.DolbyProfile;
+        var dolbyBlCompat = primary.DolbyBlCompat;
+        var width = primary.Width;
+        var height = primary.Height;
+        Merge(ref color, ref fullRange, ref peakNits, ref dolbyProfile, ref dolbyBlCompat, ref width, ref height, secondary);
+        return new MediaColorInfo(color, fullRange, peakNits, dolbyProfile, dolbyBlCompat, width, height);
+    }
+
+    internal static MediaColorInfo ProbeMkvSpan(ReadOnlySpan<byte> data)
     {
         int primaries = 0, transfer = 0;
         bool? fullRange = null;
@@ -320,33 +445,65 @@ internal static class MediaColorProbe
         int? dolbyBlCompat = null;
         var width = 0;
         var height = 0;
+        VideoColorKind codecPrivateColor = VideoColorKind.Unknown;
 
-        // Scan bounded EBML header/Tracks window for video dimensions, Matroska Colour (0x55B0) and Dolby dvcC/dvvC extra data.
+        // Scan bounded EBML header/Tracks window for Video (0xE0), Colour (0x55B0), CodecPrivate (0x63A2 -> hvcC/avcC/av1C),
+        // and Dolby dvcC/dvvC/dvwC BlockAdditionMapping (0x41E4 / 0x41E7 / 0x41ED).
         // Stop immediately at the first Cluster (0x1F43B675) so compressed media payloads never trigger false positives.
         var pos = 0;
         while (pos + 4 < data.Length)
         {
             if (data[pos] == 0x1F && data[pos + 1] == 0x43 && data[pos + 2] == 0xB6 && data[pos + 3] == 0x75)
                 break;
-            if (data[pos] == 0xE1) // Video element
+            if (data[pos] == 0xE0) // Matroska Video element (0xE0; 0xE1 is Audio)
             {
                 var p = pos + 1;
-                if (TryReadEbmlVint(data, ref p, out var size) && size > 0 && size <= 64 * 1024 && p < data.Length)
+                if (TryReadEbmlVint(data, ref p, out var size) && size is >= 4 and <= 64 * 1024 && p < data.Length)
                 {
                     var end = (int)Math.Min(p + (long)size, data.Length);
-                    for (var vp = p; vp + 3 <= end; vp++)
+                    var vp = p;
+                    int foundW = 0, foundH = 0;
+                    var matchedKnownChild = false;
+                    var validFrame = true;
+                    while (vp < end)
                     {
-                        if (data[vp] is not (0xB0 or 0xBA)) continue;
-                        var id = data[vp];
-                        var sp = vp + 1;
-                        if (!TryReadEbmlVint(data, ref sp, out var dimension) || dimension == 0 || dimension > 4 || sp + (int)dimension > end) continue;
-                        var value = ReadBigEndianUint(data.Slice(sp, (int)dimension));
-                        if (value == 0 || value > 16384) continue;
-                        if (id == 0xB0) width = Math.Max(width, (int)value);
-                        else height = Math.Max(height, (int)value);
+                        if (!TryReadEbmlElementId(data.Slice(0, end), ref vp, out var childId) ||
+                            !TryReadEbmlVint(data.Slice(0, end), ref vp, out var childSize))
+                        {
+                            validFrame = false;
+                            break;
+                        }
+                        if (vp + (long)childSize > end)
+                        {
+                            // Truncated probe tail: keep any already-parsed valid children, reject corrupt frames inside buffer.
+                            if (p + (long)size <= data.Length) validFrame = false;
+                            break;
+                        }
+                        var payload = data.Slice(vp, (int)childSize);
+                        if (childId == 0x55B0 && childSize is > 0 and <= 4096) // Colour
+                        {
+                            ParseMkvColour(payload, ref primaries, ref transfer, ref fullRange, ref peakNits);
+                            matchedKnownChild = true;
+                        }
+                        else if (childId is 0xB0 or 0xBA && childSize is >= 1 and <= 4) // PixelWidth / PixelHeight
+                        {
+                            var value = ReadBigEndianUint(payload);
+                            if (value is > 0 and <= 16384)
+                            {
+                                if (childId == 0xB0) foundW = Math.Max(foundW, (int)value);
+                                else foundH = Math.Max(foundH, (int)value);
+                                matchedKnownChild = true;
+                            }
+                        }
+                        vp += (int)childSize;
                     }
-                    pos = end;
-                    continue;
+                    if (validFrame && matchedKnownChild)
+                    {
+                        if (foundW > 0) width = Math.Max(width, foundW);
+                        if (foundH > 0) height = Math.Max(height, foundH);
+                        pos = end;
+                        continue;
+                    }
                 }
             }
             if (data[pos] == 0x55 && data[pos + 1] == 0xB0) // Colour element
@@ -359,7 +516,31 @@ internal static class MediaColorProbe
                     continue;
                 }
             }
-            else if (data[pos] == 0x41 && data[pos + 1] == 0xE7) // BlockAddIDType
+            else if (data[pos] == 0x63 && data[pos + 1] == 0xA2) // CodecPrivate (hvcC / avcC / av1C)
+            {
+                var p = pos + 2;
+                if (TryReadEbmlVint(data, ref p, out var size) && size is >= 4 and <= 16 * 1024 && p + (int)size <= data.Length)
+                {
+                    var priv = data.Slice(p, (int)size);
+                    var probed = ProbeHvccConfig(priv);
+                    if (probed.ColorKind == VideoColorKind.Unknown && probed.Height == 0) probed = ProbeAvccConfig(priv);
+                    if (probed.ColorKind == VideoColorKind.Unknown && probed.Height == 0) probed = ProbeAv1cConfig(priv);
+                    Merge(ref codecPrivateColor, ref fullRange, ref peakNits, ref dolbyProfile, ref dolbyBlCompat, ref width, ref height, probed);
+                    pos = p + (int)size;
+                    continue;
+                }
+            }
+            else if (data[pos] == 0x41 && data[pos + 1] == 0xE4) // BlockAdditionMapping container
+            {
+                var p = pos + 2;
+                if (TryReadEbmlVint(data, ref p, out var size) && size is >= 8 and <= 512 && p + (int)size <= data.Length)
+                {
+                    ParseMkvBlockAdditionMapping(data.Slice(p, (int)size), ref dolbyProfile, ref dolbyBlCompat);
+                    pos = p + (int)size;
+                    continue;
+                }
+            }
+            else if (data[pos] == 0x41 && data[pos + 1] == 0xE7) // Fallback standalone BlockAddIDType
             {
                 var p = pos + 2;
                 if (TryReadEbmlVint(data, ref p, out var size) && size == 4 && p + 4 <= data.Length)
@@ -368,10 +549,11 @@ internal static class MediaColorProbe
                     if (idType is 0x64766343 or 0x64767643 or 0x64767743) // dvcC / dvvC / dvwC
                     {
                         var scan = p + 4;
-                        var limit = Math.Min(data.Length, scan + 64);
+                        var limit = Math.Min(data.Length, scan + 128);
                         while (scan + 4 < limit)
                         {
-                            if (data[scan] == 0x41 && data[scan + 1] == 0xA4) // BlockAddIDExtraData
+                            // RFC 9559: BlockAddIDExtraData = 0x41ED (0x41A4 is BlockAddIDName)
+                            if (data[scan] == 0x41 && data[scan + 1] == 0xED)
                             {
                                 var ep = scan + 2;
                                 if (TryReadEbmlVint(data, ref ep, out var esize) && esize >= 5 && ep + (int)esize <= data.Length)
@@ -389,8 +571,280 @@ internal static class MediaColorProbe
             pos++;
         }
 
-        var color = ResolveCicpAndDolby(VideoColorKind.Unknown, dolbyProfile, dolbyBlCompat, primaries, transfer);
+        var color = ResolveCicpAndDolby(codecPrivateColor, dolbyProfile, dolbyBlCompat, primaries, transfer, peakNits);
         return new MediaColorInfo(color, fullRange, peakNits, dolbyProfile, dolbyBlCompat, width, height);
+    }
+
+    private static void ParseMkvBlockAdditionMapping(ReadOnlySpan<byte> mapping, ref int? dolbyProfile, ref int? dolbyBlCompat)
+    {
+        var isDolby = false;
+        ReadOnlySpan<byte> extra = default;
+        var pos = 0;
+        while (pos + 3 <= mapping.Length)
+        {
+            if (mapping[pos] == 0x41 && mapping[pos + 1] == 0xE7) // BlockAddIDType
+            {
+                var p = pos + 2;
+                if (TryReadEbmlVint(mapping, ref p, out var size) && size == 4 && p + 4 <= mapping.Length)
+                {
+                    var idType = BinaryPrimitives.ReadUInt32BigEndian(mapping.Slice(p, 4));
+                    if (idType is 0x64766343 or 0x64767643 or 0x64767743) isDolby = true;
+                    pos = p + 4;
+                    continue;
+                }
+            }
+            else if (mapping[pos] == 0x41 && mapping[pos + 1] == 0xED) // BlockAddIDExtraData (RFC 9559)
+            {
+                var p = pos + 2;
+                if (TryReadEbmlVint(mapping, ref p, out var size) && size >= 5 && p + (int)size <= mapping.Length)
+                {
+                    extra = mapping.Slice(p, (int)size);
+                    pos = p + (int)size;
+                    continue;
+                }
+            }
+            pos++;
+        }
+        if (isDolby && extra.Length >= 5)
+        {
+            dolbyProfile = (extra[2] >> 1) & 0x7F;
+            dolbyBlCompat = (extra[4] >> 4) & 0x0F;
+        }
+    }
+
+    private static MediaColorInfo ProbeHvccConfig(ReadOnlySpan<byte> hvcc)
+    {
+        // ISO/IEC 14496-15 HEVCDecoderConfigurationRecord: version=1, 22-byte header + numOfArrays at index 22.
+        if (hvcc.Length < 26 || hvcc[0] != 1) return default;
+        var numArrays = hvcc[22];
+        var pos = 23;
+        for (var a = 0; a < numArrays && pos + 3 <= hvcc.Length; a++)
+        {
+            var nalType = hvcc[pos] & 0x3F;
+            var numNalus = BinaryPrimitives.ReadUInt16BigEndian(hvcc.Slice(pos + 1, 2));
+            pos += 3;
+            for (var n = 0; n < numNalus && pos + 2 <= hvcc.Length; n++)
+            {
+                var nalLen = BinaryPrimitives.ReadUInt16BigEndian(hvcc.Slice(pos, 2));
+                pos += 2;
+                if (nalLen == 0 || pos + nalLen > hvcc.Length) return default;
+                var nal = hvcc.Slice(pos, nalLen);
+                pos += nalLen;
+                if (nalType == 33 && nal.Length >= 4 && (nal[0] & 0x80) == 0 && ((nal[0] >> 1) & 0x3F) == 33)
+                {
+                    var rbsp = StripEmulationPrevention(nal[2..], maxOut: 1024);
+                    if (TryParseHevcSpsVui(rbsp, out var primaries, out var transfer, out var fullRange, out var width, out var height))
+                    {
+                        var kind = ResolveCicpAndDolby(VideoColorKind.Unknown, null, null, primaries, transfer);
+                        return new MediaColorInfo(kind, fullRange, Width: width, Height: height);
+                    }
+                }
+            }
+        }
+        return default;
+    }
+
+    private static MediaColorInfo ProbeAvccConfig(ReadOnlySpan<byte> avcc)
+    {
+        // ISO/IEC 14496-15 AVCDecoderConfigurationRecord: version=1, numOfSequenceParameterSets at index 5 (& 0x1F).
+        if (avcc.Length < 10 || avcc[0] != 1 || (avcc[4] & 0xFC) != 0xFC || (avcc[5] & 0xE0) != 0xE0) return default;
+        var numSps = avcc[5] & 0x1F;
+        var pos = 6;
+        for (var i = 0; i < numSps && pos + 2 <= avcc.Length; i++)
+        {
+            var nalLen = BinaryPrimitives.ReadUInt16BigEndian(avcc.Slice(pos, 2));
+            pos += 2;
+            if (nalLen == 0 || pos + nalLen > avcc.Length) return default;
+            var nal = avcc.Slice(pos, nalLen);
+            pos += nalLen;
+            if (nal.Length >= 4 && (nal[0] & 0x80) == 0 && (nal[0] & 0x1F) == 7)
+            {
+                var rbsp = StripEmulationPrevention(nal[1..], maxOut: 1024);
+                if (TryParseAvcSpsVui(rbsp, out var primaries, out var transfer, out var fullRange, out var width, out var height))
+                {
+                    var kind = ResolveCicpAndDolby(VideoColorKind.Unknown, null, null, primaries, transfer);
+                    return new MediaColorInfo(kind, fullRange, Width: width, Height: height);
+                }
+            }
+        }
+        return default;
+    }
+
+    private static MediaColorInfo ProbeAv1cConfig(ReadOnlySpan<byte> av1c)
+    {
+        // AV1CodecConfigurationRecord: marker(1)=1, version(7)=1, followed by optional configOBUs starting at byte 4.
+        if (av1c.Length < 8 || av1c[0] != 0x81) return default;
+        var pos = 4;
+        while (pos + 2 < av1c.Length)
+        {
+            var header = av1c[pos++];
+            if ((header & 0x80) != 0) break; // forbidden bit
+            var obuType = (header >> 3) & 0x0F;
+            var hasExt = (header & 0x04) != 0;
+            var hasSize = (header & 0x02) != 0;
+            if (hasExt)
+            {
+                if (pos >= av1c.Length) break;
+                pos++;
+            }
+            var obuSize = av1c.Length - pos;
+            if (hasSize)
+            {
+                if (!TryReadLeb128(av1c, ref pos, out var parsedSize) || parsedSize > (ulong)(av1c.Length - pos)) break;
+                obuSize = (int)parsedSize;
+            }
+            if (obuType == 1 && obuSize >= 4) // OBU_SEQUENCE_HEADER
+            {
+                if (TryParseAv1SequenceHeaderColor(av1c.Slice(pos, obuSize), out var primaries, out var transfer, out var fullRange, out var width, out var height))
+                {
+                    var kind = ResolveCicpAndDolby(VideoColorKind.Unknown, null, null, primaries, transfer);
+                    return new MediaColorInfo(kind, fullRange, Width: width, Height: height);
+                }
+            }
+            pos += obuSize;
+        }
+        return default;
+    }
+
+    private static bool TryReadLeb128(ReadOnlySpan<byte> data, ref int pos, out ulong value)
+    {
+        value = 0;
+        for (var i = 0; i < 8 && pos < data.Length; i++)
+        {
+            var b = data[pos++];
+            value |= (ulong)(b & 0x7F) << (i * 7);
+            if ((b & 0x80) == 0) return true;
+        }
+        return false;
+    }
+
+    private static bool TryParseAv1SequenceHeaderColor(ReadOnlySpan<byte> seq, out int primaries, out int transfer,
+        out bool? fullRange, out int width, out int height)
+    {
+        primaries = 0;
+        transfer = 0;
+        fullRange = null;
+        width = 0;
+        height = 0;
+        var r = new BitReader(seq);
+        if (!r.CanRead(16)) return false;
+        var seqProfile = r.ReadBits(3);
+        var stillPicture = r.ReadBits(1) != 0;
+        var reducedStill = r.ReadBits(1) != 0;
+        if (reducedStill)
+        {
+            if (!r.SkipBits(5)) return false; // seq_level_idx[0]
+        }
+        else
+        {
+            var timingPresent = r.ReadBits(1) != 0;
+            var decoderModelPresent = false;
+            uint bufferDelayLenMinus1 = 0;
+            if (timingPresent)
+            {
+                if (!r.SkipBits(64)) return false;
+                if (!r.CanRead(1)) return false;
+                if (r.ReadBits(1) != 0) // equal_picture_interval
+                {
+                    // uvlc
+                    if (!SkipAv1Uvlc(ref r)) return false;
+                }
+                if (!r.CanRead(1)) return false;
+                decoderModelPresent = r.ReadBits(1) != 0;
+                if (decoderModelPresent)
+                {
+                    if (!r.CanRead(5)) return false;
+                    bufferDelayLenMinus1 = r.ReadBits(5);
+                    if (!r.SkipBits(32 + 5 + 5)) return false;
+                }
+            }
+            if (!r.CanRead(1)) return false;
+            var initialDisplayPresent = r.ReadBits(1) != 0;
+            if (!r.CanRead(5)) return false;
+            var operatingPointsCntMinus1 = (int)r.ReadBits(5);
+            for (var i = 0; i <= operatingPointsCntMinus1; i++)
+            {
+                if (!r.SkipBits(12)) return false;
+                if (!r.CanRead(5)) return false;
+                var levelIdx = r.ReadBits(5);
+                if (levelIdx > 7 && !r.SkipBits(1)) return false;
+                if (decoderModelPresent)
+                {
+                    if (!r.CanRead(1)) return false;
+                    if (r.ReadBits(1) != 0 && !r.SkipBits((int)(bufferDelayLenMinus1 + 1) * 2 + 1)) return false;
+                }
+                if (initialDisplayPresent)
+                {
+                    if (!r.CanRead(1)) return false;
+                    if (r.ReadBits(1) != 0 && !r.SkipBits(4)) return false;
+                }
+            }
+        }
+        if (!r.CanRead(8)) return false;
+        var widthBits = (int)r.ReadBits(4) + 1;
+        var heightBits = (int)r.ReadBits(4) + 1;
+        if (!r.CanRead(widthBits + heightBits)) return false;
+        width = (int)r.ReadBits(widthBits) + 1;
+        height = (int)r.ReadBits(heightBits) + 1;
+        if (!reducedStill)
+        {
+            if (!r.CanRead(1)) return false;
+            if (r.ReadBits(1) != 0 && !r.SkipBits(7)) return false; // frame_id_numbers_present_flag
+        }
+        if (!r.SkipBits(3)) return false; // use_128x128_superblock + enable_filter_intra + enable_intra_edge_filter
+        if (!reducedStill)
+        {
+            if (!r.SkipBits(4)) return false;
+            if (!r.CanRead(1)) return false;
+            var enableOrderHint = r.ReadBits(1) != 0;
+            if (enableOrderHint && !r.SkipBits(2)) return false;
+            if (!r.CanRead(1)) return false;
+            var forceScreen = r.ReadBits(1) != 0 ? 2u : (r.CanRead(1) ? r.ReadBits(1) : 0u);
+            if (forceScreen > 0)
+            {
+                if (!r.CanRead(1)) return false;
+                if (r.ReadBits(1) == 0 && !r.SkipBits(1)) return false;
+            }
+            if (enableOrderHint && !r.SkipBits(3)) return false;
+        }
+        if (!r.SkipBits(3)) return false; // enable_superres + enable_cdef + enable_restoration
+        // color_config():
+        if (!r.CanRead(1)) return false;
+        var highBitdepth = r.ReadBits(1) != 0;
+        if (seqProfile == 2 && highBitdepth && !r.SkipBits(1)) return false; // twelve_bit
+        var monoChrome = seqProfile != 1 && r.CanRead(1) && r.ReadBits(1) != 0;
+        if (!r.CanRead(1)) return false;
+        var colorDescPresent = r.ReadBits(1) != 0;
+        if (colorDescPresent)
+        {
+            if (!r.CanRead(24)) return false;
+            primaries = (int)r.ReadBits(8);
+            transfer = (int)r.ReadBits(8);
+            _ = r.ReadBits(8); // matrix_coefficients
+        }
+        if (monoChrome)
+        {
+            if (r.CanRead(1)) fullRange = r.ReadBits(1) != 0;
+            return true;
+        }
+        if (primaries == 1 && transfer == 13)
+        {
+            fullRange = true;
+            return true;
+        }
+        if (r.CanRead(1)) fullRange = r.ReadBits(1) != 0;
+        return true;
+    }
+
+    private static bool SkipAv1Uvlc(ref BitReader r)
+    {
+        var leadingZeros = 0;
+        while (r.CanRead(1) && r.ReadBits(1) == 0)
+        {
+            leadingZeros++;
+            if (leadingZeros >= 32) return true;
+        }
+        return r.SkipBits(leadingZeros);
     }
 
     private static void ParseMkvColour(ReadOnlySpan<byte> colour, ref int primaries, ref int transfer,
@@ -446,7 +900,7 @@ internal static class MediaColorProbe
     }
 
     private static VideoColorKind ResolveCicpAndDolby(VideoColorKind current, int? dolbyProfile, int? dolbyBlCompat,
-        int primaries, int transfer)
+        int primaries, int transfer, double? peakNits = null)
     {
         if (dolbyProfile == 5) return VideoColorKind.DolbyVisionProfile5;
         if (dolbyProfile is 7 or 8 or 10)
@@ -454,6 +908,8 @@ internal static class MediaColorProbe
         if (current is VideoColorKind.DolbyVision or VideoColorKind.DolbyVisionProfile5) return current;
         if (transfer == 16) return VideoColorKind.Hdr10;
         if (transfer == 18) return VideoColorKind.Hlg;
+        if (current is VideoColorKind.Hdr10 or VideoColorKind.Hlg) return current;
+        if (transfer == 0 && peakNits.HasValue) return VideoColorKind.Hdr10;
         if (primaries == 9 && transfer is 1 or 6 or 13 or 14 or 15 or 0) return VideoColorKind.WideColorSdr;
         if (primaries == 1 && transfer is 1 or 6 or 13) return VideoColorKind.Sdr;
         return current;
@@ -470,6 +926,27 @@ internal static class MediaColorProbe
         fullRange ??= child.FullRange;
         peakNits ??= child.MasteringPeakNits;
         if (child.Width > 0 && child.Height > 0) (width, height) = (child.Width, child.Height);
+    }
+
+    private static bool TryReadEbmlElementId(ReadOnlySpan<byte> data, ref int pos, out uint id)
+    {
+        id = 0;
+        if (pos >= data.Length) return false;
+        var first = data[pos];
+        if (first == 0) return false;
+        var length = 1;
+        byte mask = 0x80;
+        while ((first & mask) == 0 && length < 4)
+        {
+            mask >>= 1;
+            length++;
+        }
+        if ((first & mask) == 0 || pos + length > data.Length) return false;
+        uint value = first;
+        for (var i = 1; i < length; i++) value = (value << 8) | data[pos + i];
+        pos += length;
+        id = value;
+        return true;
     }
 
     private static bool TryReadEbmlVint(ReadOnlySpan<byte> data, ref int pos, out ulong value)

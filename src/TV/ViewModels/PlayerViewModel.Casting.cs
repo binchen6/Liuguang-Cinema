@@ -175,7 +175,7 @@ public sealed partial class PlayerViewModel
                 QualityMessage = $"正在准备磁力文件 · {progress:0}%";
         });
 
-    private async Task<bool> FollowCastAsync(PlaybackRequest media, CancellationToken token)
+    private async Task<bool> FollowCastAsync(PlaybackRequest media, bool paused, CancellationToken token)
     {
         if (_outgoingCast is not { Connected: true } cast) return false;
         if (!CanCastToDevice || media.IsIncomingCast)
@@ -187,7 +187,7 @@ public sealed partial class PlayerViewModel
         _followingCast = true;
         try
         {
-            await cast.FollowAsync(media, media.StartPositionMs, Volume, CastProgress(cast), token);
+            await cast.FollowAsync(media, media.StartPositionMs, Volume, paused, CastProgress(cast), token);
             return _outgoingCast == cast;
         }
         catch (OperationCanceledException) when (token.IsCancellationRequested) { throw; }

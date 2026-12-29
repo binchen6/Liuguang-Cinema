@@ -36,14 +36,51 @@ internal static class VideoDisplay
         try
         {
             using var display = DisplayInformation.CreateForWindowId(window);
-            return display.GetAdvancedColorInfo().CurrentAdvancedColorKind == DisplayAdvancedColorKind.HighDynamicRange;
+            if (display.GetAdvancedColorInfo().CurrentAdvancedColorKind == DisplayAdvancedColorKind.HighDynamicRange)
+                return true;
         }
         catch (Exception ex)
         {
-            Diagnostics.Log($"HDR display query unavailable: {ex.GetType().Name}");
-            return false;
+            Diagnostics.Log($"DisplayInformation HDR query fallback ({ex.GetType().Name})");
         }
+        return IsHdrActiveViaDxgi(window);
     }
+
+    // Thread-safe DXGI Output6 fallback for background probes and hybrid-GPU laptops where
+    // WinRT DisplayInformation may reject non-UI threads or lag behind display mode changes.
+    private static bool IsHdrActiveViaDxgi(WindowId window)
+    {
+        try
+        {
+            var hwnd = Win32Interop.GetWindowFromWindowId(window);
+            var monitor = hwnd != 0 ? MonitorFromWindow(hwnd, MonitorDefaultToNearest) : 0;
+            using var factory = new Factory1();
+            var adapterCount = factory.GetAdapterCount1();
+            for (var a = 0; a < adapterCount; a++)
+            {
+                using var adapter = factory.GetAdapter1(a);
+                var outputCount = adapter.GetOutputCount();
+                for (var o = 0; o < outputCount; o++)
+                {
+                    using var output = adapter.GetOutput(o);
+                    using var output6 = output.QueryInterfaceOrNull<Output6>();
+                    if (output6 is null) continue;
+                    if (monitor != 0 && output.Description.MonitorHandle != monitor) continue;
+                    return output6.Description1.ColorSpace == ColorSpaceType.RgbFullG2084NoneP2020;
+                }
+            }
+        }
+        catch (Exception ex)
+        {
+            Diagnostics.Log($"DXGI HDR display query unavailable: {ex.GetType().Name}");
+        }
+        return false;
+    }
+
+    private const uint MonitorDefaultToNearest = 2;
+
+    [DllImport("user32.dll")]
+    private static extern nint MonitorFromWindow(nint hwnd, uint dwFlags);
 
     public static nint RetainNativeReference(string[] options, string optionName)
     {

@@ -257,6 +257,38 @@ internal static class CloudShareRegressions
             "A Quark download cookie reaches the selected media only, never another API call or the account store");
         check(await Rejected(() => Task.FromResult(QuarkCloudProvider.SavedFileId(
             Json("""{"data":{"save_as":{"save_as_top_fids":["a","b"]}}}""")))), "A multi-file receipt cannot authorize playback");
+
+        // Auto-transfer preference skips repeated popups and raises lightweight toast, while still prompting on uncertain state.
+        var notices = new List<string>();
+        provider.ShareActions.AutoTransferNotified = notices.Add;
+        await database.SetSettingAsync(CloudShareActions.AutoTransferSettingKey, "true", token);
+        try
+        {
+            var autoFile = new CloudFile(provider.Kind, Guid.NewGuid().ToString("N"), "selected", "fromListing", "auto-next.mkv", 2_223_648_825,
+                ParentDirectoryId: "child");
+            var promptsBeforeAuto = prompts;
+            var autoMedia = await provider.PlayAsync(autoFile, "原画", token);
+            check(autoMedia.Url == "https://drive.quark.cn/test.mp4" && prompts == promptsBeforeAuto &&
+                  notices.Count == 1 && notices[0].Contains("auto-next.mkv", StringComparison.Ordinal),
+                "Enabling cloud.autoTransfer skips the modal dialog and emits a lightweight toast notice");
+
+            // Even with auto-transfer enabled, an uncertain prior transfer MUST still prompt explicitly.
+            route.Accept = false;
+            var uncertainFile = new CloudFile(provider.Kind, Guid.NewGuid().ToString("N"), "selected", "fromListing", "uncertain.mkv", 500,
+                ParentDirectoryId: "child");
+            check(await Rejected(() => provider.PlayAsync(uncertainFile, "原画", token)),
+                "Failed transfer during auto-transfer records an uncertain outcome");
+            approved = false;
+            var promptsBeforeUncertain = prompts;
+            check(await Rejected(() => provider.PlayAsync(uncertainFile, "原画", token)) &&
+                  prompts == promptsBeforeUncertain + 1 && uncertain,
+                "Auto-transfer still requires explicit manual confirmation when the previous transfer outcome was uncertain");
+        }
+        finally
+        {
+            await database.SetSettingAsync(CloudShareActions.AutoTransferSettingKey, "false", token);
+            provider.ShareActions.AutoTransferNotified = null;
+        }
     }
 
     private sealed class CopyRoute : HttpMessageHandler

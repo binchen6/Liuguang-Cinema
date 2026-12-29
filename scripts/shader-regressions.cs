@@ -101,6 +101,52 @@ internal static class ShaderRegressions
                   Render(hard, strength).SequenceEqual(hard),
                 $"WARP clarity {strength:0.00} increases soft edge contrast (56 -> {slope}) without lifting flat noise or ringing on hard edges");
         }
+
+        // Verify P010 HDR10 PQ -> SDR BT.2390 tone mapping lifts dark PQ mid-tones cleanly (vs raw washed-out SDR),
+        // and HLG -> SDR uses fixed ITU-R BT.2100 nominal 1000-nit OOTF independent of PeakNits.
+        byte[] MakeP010Y(ushort code10)
+        {
+            var val = (ushort)(code10 << 6);
+            var buf = new byte[64 * 2];
+            for (var i = 0; i < 64; i++) { buf[i * 2] = (byte)(val & 0xFF); buf[i * 2 + 1] = (byte)(val >> 8); }
+            return buf;
+        }
+        byte[] MakeP010UvNeutral()
+        {
+            var val = (ushort)(512 << 6);
+            var buf = new byte[16 * 4];
+            for (var i = 0; i < 32; i++) { buf[i * 2] = (byte)(val & 0xFF); buf[i * 2 + 1] = (byte)(val >> 8); }
+            return buf;
+        }
+        byte RenderP010Luma(ushort y10, int colorMode, float peakNits)
+        {
+            using var py = Texture(device, Format.R16_UNorm, 8, 8, MakeP010Y(y10), 16);
+            using var puv = Texture(device, Format.R16G16_UNorm, 4, 4, MakeP010UvNeutral(), 16);
+            using var pyView = new ShaderResourceView(device, py);
+            using var puvView = new ShaderResourceView(device, puv);
+            var pSettings = settings;
+            pSettings.InputMode = 3; // P010
+            pSettings.FullRange = 0;
+            pSettings.Clarity = 0;
+            pSettings.ColorMode = colorMode;
+            pSettings.OutputHdr = 0;
+            pSettings.PeakNits = peakNits;
+            pSettings.TargetNits = 203f;
+            context.UpdateSubresource(ref pSettings, constants);
+            context.PixelShader.SetShaderResources(0, pyView, puvView);
+            context.Draw(3, 0);
+            context.CopyResource(target, staging);
+            var read = context.MapSubresource(staging, 0, MapMode.Read, SharpDX.Direct3D11.MapFlags.None);
+            try { return Marshal.ReadByte(read.DataPointer, 2 * read.RowPitch + 2 * 4); }
+            finally { context.UnmapSubresource(staging, 0); }
+        }
+        var pqMidToneMapped = RenderP010Luma(512, colorMode: 1, peakNits: 1000f); // ~100 nits PQ -> bright sRGB mid-tone (~180-215)
+        var pqMidRawSdr = RenderP010Luma(512, colorMode: 0, peakNits: 1000f);     // raw PQ as SDR -> dark/flat (~128)
+        var hlgPeak400 = RenderP010Luma(540, colorMode: 2, peakNits: 400f);
+        var hlgPeak4000 = RenderP010Luma(540, colorMode: 2, peakNits: 4000f);
+        check(pqMidToneMapped > pqMidRawSdr + 35 && pqMidToneMapped is >= 165 and <= 235 &&
+              Math.Abs(hlgPeak400 - hlgPeak4000) <= 1,
+            $"WARP P010 HDR10 tone map lifts 100-nit PQ ({pqMidRawSdr} -> {pqMidToneMapped}) and HLG OOTF is invariant to PeakNits ({hlgPeak400}/{hlgPeak4000})");
     }
 
     private static Texture2D Texture(D3DDevice device, Format format, int width, int height, byte[] bytes, int pitch)

@@ -604,7 +604,7 @@ public sealed class SourceHttpClient : IDisposable
             if (_publicOnly && !IsPublicHttpAddress(target)) throw new HttpRequestException("目标地址未通过公网安全校验。");
             if (allowDestination is not null && !allowDestination(target))
                 throw new HttpRequestException("HTTP 请求跳转到了未受信任的地址。");
-            var sameOrigin = MediaRequestHeaders.SameOrigin(origin, target);
+            var sameOrigin = MediaRequestHeaders.SameOriginOrHttpsUpgrade(origin, target);
             var scoped = headers is null ? null : MediaRequestHeaders.ForTarget(headers, origin, target);
             var response = await SendWithSessionAsync(_client, method, target, scoped, content, token,
                 addDefaultReferer: !scopeReferer || sameOrigin, allowSession: allowDestination is null, range: range).ConfigureAwait(false);
@@ -616,7 +616,7 @@ public sealed class SourceHttpClient : IDisposable
                 var next = MediaRequestHeaders.RedirectTarget(target, location);
                 var nextMethod = MediaRequestHeaders.RedirectMethod(method, response.StatusCode);
                 if (nextMethod != method) content = null;
-                if (content is not null && !MediaRequestHeaders.SameOrigin(target, next))
+                if (content is not null && !MediaRequestHeaders.SameOriginOrHttpsUpgrade(target, next))
                     throw new HttpRequestException("HTTP 请求正文不能跨域重定向。");
                 method = nextMethod;
                 target = next;

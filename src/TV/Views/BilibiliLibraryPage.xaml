@@ -135,7 +135,7 @@
                     </controls:WrapPanel>
                     <Grid x:Name="BiliSearchGroup" Grid.Column="1" ColumnSpacing="10">
                         <Grid.ColumnDefinitions><ColumnDefinition Width="*" /><ColumnDefinition Width="Auto" /></Grid.ColumnDefinitions>
-                        <TextBox x:Name="BiliQuery" Width="270" Text="{Binding Query, Mode=TwoWay, UpdateSourceTrigger=PropertyChanged}"
+                        <controls:SearchTextBox x:Name="BiliQuery" Width="270" Text="{Binding Query, Mode=TwoWay, UpdateSourceTrigger=PropertyChanged}"
                             MinHeight="44" MaxLength="100" PlaceholderText="{Binding Placeholder}" KeyDown="OnBiliSearchKeyDown" AutomationProperties.Name="查找 B 站内容" />
                         <Button Grid.Column="1" Content="{Binding SearchLabel}" Style="{StaticResource PrimaryButtonStyle}" Command="{Binding SearchCommand}" />
                     </Grid>

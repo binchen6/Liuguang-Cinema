@@ -372,7 +372,7 @@ public sealed class SiteVerificationDialog
             else await RunAsync(false);
         };
         dialog.Closing += (_, _) => closed.Cancel();
-        try { return await DialogKit.ShowAsync(dialog); }
+        try { return await DialogKit.ShowAsync(dialog, CancellationToken.None); }
         finally
         {
             closed.Cancel();
@@ -674,7 +674,7 @@ public sealed class SiteVerificationDialog
             catch (Exception) { status.Text = "无法重新加载，请取消后重新验证。"; }
         };
         dialog.Closing += (_, _) => closed.Cancel();
-        try { await DialogKit.ShowAsync(dialog); }
+        try { await DialogKit.ShowAsync(dialog, CancellationToken.None); }
         finally
         {
             closed.Cancel();

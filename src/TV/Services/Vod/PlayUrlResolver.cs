@@ -59,7 +59,7 @@ public sealed class PlayUrlResolver
             }
             _parserCooldownUntil.TryRemove(parserAddress, out _);
             if (MagnetPlayback.TryParse(resolved, out _)) return resolved;
-            return Uri.TryCreate(resolved, UriKind.Absolute, out var address) && MediaRequestHeaders.IsHttpAddress(address)
+            return Uri.TryCreate(resolved, UriKind.Absolute, out var address) && IsSafePublicParserTarget(address)
                 ? address.AbsoluteUri : null;
         }
         catch (Exception ex) when (!token.IsCancellationRequested &&
@@ -77,14 +77,17 @@ public sealed class PlayUrlResolver
         _parserCooldownUntil[parserAddress] = Environment.TickCount64 + 60_000;
     }
 
+    internal static bool IsSafePublicParserTarget(Uri uri) =>
+        SourceHttpClient.IsPublicHttpAddress(uri) && !DnsResolverService.IsLocalOrLanHost(uri.IdnHost);
+
     internal static bool TryBuildParserRequest(string parser, string mediaAddress, out Uri uri)
     {
         uri = null!;
         var input = Uri.EscapeDataString(mediaAddress);
         if (parser.Contains("{url}", StringComparison.OrdinalIgnoreCase))
             return Uri.TryCreate(parser.Replace("{url}", input, StringComparison.OrdinalIgnoreCase), UriKind.Absolute, out uri!) &&
-                MediaRequestHeaders.IsHttpAddress(uri);
-        if (!Uri.TryCreate(parser, UriKind.Absolute, out var endpoint) || !MediaRequestHeaders.IsHttpAddress(endpoint)) return false;
+                IsSafePublicParserTarget(uri);
+        if (!Uri.TryCreate(parser, UriKind.Absolute, out var endpoint) || !IsSafePublicParserTarget(endpoint)) return false;
         var fields = endpoint.Query.TrimStart('?').Split('&', StringSplitOptions.RemoveEmptyEntries)
             .Where(field => !field.Split('=', 2)[0].Equals("url", StringComparison.OrdinalIgnoreCase));
         uri = new UriBuilder(endpoint) { Query = string.Join('&', fields.Append("url=" + input)), Fragment = "" }.Uri;

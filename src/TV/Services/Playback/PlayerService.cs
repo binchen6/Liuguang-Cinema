@@ -337,10 +337,14 @@ public sealed partial class PlayerService : IDisposable
 
     public async Task EnsureInitializedAsync(string[] swapChainOptions)
     {
-        if (_disposed || _swapChainOptions is not null && _swapChainOptions.SequenceEqual(swapChainOptions)) return;
+        if (_disposed) return;
+        var hdrDisplay = VideoDisplay.IsHdrActive(App.PlaybackWindow.AppWindow.Id);
+        var wantHdr = _allowHdrSurface && hdrDisplay;
+        if (_swapChainOptions is not null && _swapChainOptions.SequenceEqual(swapChainOptions) &&
+            (_videoOutputReady && HasHdrSurface == wantHdr))
+            return;
         _videoOutputReady = false;
-        Diagnostics.Log("Video core reinitialization: query display");
-        var hdrDisplay = VideoDisplay.IsHdrActive(App.Window.AppWindow.Id);
+        Diagnostics.Log($"Video core reinitialization: query display (hdrDisplay={hdrDisplay}, allowHdr={_allowHdrSurface})");
         var swapChain = VideoDisplay.RetainNativeReference(swapChainOptions, "winrt-swapchain");
         nint deviceContext = 0;
         Interlocked.Increment(ref _bindingVideo);
@@ -714,6 +718,16 @@ public sealed partial class PlayerService : IDisposable
     internal bool IsCurrentVideoOutput(MediaPlayer? player) =>
         _videoOutputReady && !BindingVideoOutput && player != null && ReferenceEquals(player, Volatile.Read(ref _mediaPlayer));
     internal void AllowHdrOutput() => _allowHdrSurface = true;
+
+    internal async Task EnsureHdrOutputStateAsync(CancellationToken token)
+    {
+        if (_disposed || _swapChainOptions is not { } options) return;
+        var hdrDisplay = VideoDisplay.IsHdrActive(App.PlaybackWindow.AppWindow.Id);
+        var wantHdr = _allowHdrSurface && hdrDisplay;
+        if (HasHdrSurface == wantHdr) return;
+        _swapChainOptions = null;
+        await EnsureInitializedAsync(options).ConfigureAwait(false);
+    }
 
     internal async Task DisableHdrOutputAsync(CancellationToken token)
     {
@@ -1251,7 +1265,7 @@ public sealed partial class PlayerService : IDisposable
         var handoff = Volatile.Read(ref _outputHandoff);
         if (handoff != null)
         {
-            handoff.Observe(_playbackGeneration, timeMs, !_desiredPaused && state == VLCState.Playing && clockReady && !positionPending, audioTrack);
+            handoff.Observe(_playbackGeneration, timeMs, !_desiredPaused && state == VLCState.Playing && clockReady, audioTrack, _audioDisabledByUser);
             if (handoff.Released) Interlocked.CompareExchange(ref _outputHandoff,null,handoff);
         }
         var volume = _mediaPlayer.Volume;
