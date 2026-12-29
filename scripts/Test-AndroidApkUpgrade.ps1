@@ -234,7 +234,8 @@ $code = 10000*$expected.Major + 100*$expected.Minor + $expected.Build
     Import-UpgradeFixture
 
     Select-UpgradeControl '^导入$'
-    Start-Sleep -Seconds 2
+    $null=Wait-UpgradeControl '^已导入 · 1$' 15
+    Start-Sleep -Milliseconds 500
 
     $null=Invoke-UpgradeDevice shell input keyevent BACK
     Start-Sleep -Milliseconds 750
