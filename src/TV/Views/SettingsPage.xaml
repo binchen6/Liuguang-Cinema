@@ -1149,6 +1149,51 @@
                                     <Border Height="1" Background="{ThemeResource DividerBrush}" />
                                     <Grid MinHeight="{StaticResource SettingsRowMinHeight}" ColumnSpacing="{StaticResource SpaceLarge}">
                                         <Grid.ColumnDefinitions><ColumnDefinition Width="*" /><ColumnDefinition Width="Auto" /></Grid.ColumnDefinitions>
+                                        <StackPanel Spacing="2" VerticalAlignment="Center">
+                                            <TextBlock x:Name="FindTmdb" Text="TMDB 详情增强" Style="{StaticResource LabelText}" />
+                                            <TextBlock Text="本地开关，补充评分、类型、简介与演员信息，不修改作品与剧集标识" Style="{StaticResource MetaText}" TextWrapping="Wrap" />
+                                        </StackPanel>
+                                        <ToggleSwitch Grid.Column="1" IsOn="{Binding TmdbEnabled, Mode=TwoWay}" OnContent="" OffContent="" MinWidth="0" HorizontalAlignment="Right" VerticalAlignment="Center" />
+                                    </Grid>
+                                    <Grid ColumnSpacing="{StaticResource SpaceLarge}" Padding="0,4,0,0">
+                                        <Grid.ColumnDefinitions><ColumnDefinition Width="Auto" /><ColumnDefinition Width="*" /></Grid.ColumnDefinitions>
+                                        <TextBlock Text="TMDB 密钥" Style="{StaticResource LabelText}" VerticalAlignment="Center" />
+                                        <StackPanel Grid.Column="1" Spacing="6" HorizontalAlignment="Stretch">
+                                            <PasswordBox MinWidth="240" MaxWidth="420" HorizontalAlignment="Left"
+                                                         PlaceholderText="粘贴 v3 API Key 或 v4 Read Access Token"
+                                                         Password="{Binding TmdbApiKeyInput, Mode=TwoWay, UpdateSourceTrigger=PropertyChanged}"
+                                                         AutomationProperties.Name="TMDB API Key" />
+                                            <Grid ColumnSpacing="{StaticResource SpaceLarge}">
+                                                <Grid.ColumnDefinitions><ColumnDefinition Width="*" /><ColumnDefinition Width="Auto" /></Grid.ColumnDefinitions>
+                                                <TextBlock Text="{Binding TmdbKeyStatus}" Style="{StaticResource MetaText}" TextWrapping="Wrap" VerticalAlignment="Center" />
+                                                <StackPanel Grid.Column="1" Orientation="Horizontal" Spacing="8">
+                                                    <Button Content="加密保存" Command="{Binding SaveTmdbKeyCommand}" Style="{StaticResource SecondaryButtonStyle}" />
+                                                    <Button Content="验证连通性" Command="{Binding VerifyTmdbKeyCommand}" Style="{StaticResource SecondaryButtonStyle}" />
+                                                    <Button Content="清除密钥" Command="{Binding ClearTmdbKeyCommand}" Style="{StaticResource GhostButtonStyle}" />
+                                                    <ProgressRing Width="20" Height="20" IsActive="{Binding IsTestingTmdb}" VerticalAlignment="Center"
+                                                                  Visibility="{Binding IsTestingTmdb, Converter={StaticResource BoolToVisibility}}" />
+                                                </StackPanel>
+                                            </Grid>
+                                        </StackPanel>
+                                    </Grid>
+                                    <Grid ColumnSpacing="{StaticResource SpaceLarge}" MinHeight="{StaticResource SettingsRowMinHeight}">
+                                        <Grid.ColumnDefinitions><ColumnDefinition Width="Auto" /><ColumnDefinition Width="*" /><ColumnDefinition Width="Auto" /></Grid.ColumnDefinitions>
+                                        <TextBlock Text="接口地址" Style="{StaticResource LabelText}" Width="{StaticResource SettingsFormLabelWidth}" VerticalAlignment="Center" />
+                                        <TextBox Grid.Column="1" MinWidth="200" MaxWidth="420" HorizontalAlignment="Left"
+                                                 Text="{Binding TmdbApiBase, Mode=TwoWay, UpdateSourceTrigger=PropertyChanged}"
+                                                 PlaceholderText="https://api.themoviedb.org/3" AutomationProperties.Name="TMDB 接口地址" />
+                                        <Button Grid.Column="2" Content="保存地址" Command="{Binding SaveTmdbBasesCommand}" Style="{StaticResource SecondaryButtonStyle}" VerticalAlignment="Center" />
+                                    </Grid>
+                                    <Grid ColumnSpacing="{StaticResource SpaceLarge}">
+                                        <Grid.ColumnDefinitions><ColumnDefinition Width="Auto" /><ColumnDefinition Width="*" /></Grid.ColumnDefinitions>
+                                        <TextBlock Text="图片地址" Style="{StaticResource LabelText}" Width="{StaticResource SettingsFormLabelWidth}" VerticalAlignment="Center" />
+                                        <TextBox Grid.Column="1" MinWidth="200" MaxWidth="420" HorizontalAlignment="Left"
+                                                 Text="{Binding TmdbImageBase, Mode=TwoWay, UpdateSourceTrigger=PropertyChanged}"
+                                                 PlaceholderText="https://image.tmdb.org/t/p/" AutomationProperties.Name="TMDB 图片地址" />
+                                    </Grid>
+                                    <Border Height="1" Background="{ThemeResource DividerBrush}" />
+                                    <Grid MinHeight="{StaticResource SettingsRowMinHeight}" ColumnSpacing="{StaticResource SpaceLarge}">
+                                        <Grid.ColumnDefinitions><ColumnDefinition Width="*" /><ColumnDefinition Width="Auto" /></Grid.ColumnDefinitions>
                                         <TextBlock x:Name="FindRecommend" Text="推荐内容" Style="{StaticResource LabelText}" VerticalAlignment="Center" />
                                         <controls:AnchoredChoice Grid.Column="1" Header="推荐来源" MinWidth="160"
                                                                  MinHeight="{StaticResource SecondaryButtonHeight}"

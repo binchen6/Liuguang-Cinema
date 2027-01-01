@@ -8,6 +8,7 @@ using TV.Services;
 using TV.Services.AI;
 using TV.Services.Cloud;
 using TV.Services.Http;
+using TV.Services.Metadata;
 using TV.Services.Packs;
 using TV.Services.Persistence;
 using TV.Services.Maintenance;
@@ -94,6 +95,12 @@ public sealed partial class SettingsViewModel : ObservableObject, IDisposable
     [ObservableProperty] private string _newSourceName = string.Empty;
     [ObservableProperty] private string _statusMessage = string.Empty;
     [ObservableProperty] private bool _doubanEnabled = true;
+    [ObservableProperty] private bool _tmdbEnabled;
+    [ObservableProperty] private string _tmdbApiKeyInput = string.Empty;
+    [ObservableProperty] private string _tmdbKeyStatus = "尚未配置，支持 v3 API Key 或 v4 Read Access Token";
+    [ObservableProperty] private string _tmdbApiBase = TmdbService.DefaultApiBase;
+    [ObservableProperty] private string _tmdbImageBase = TmdbService.DefaultImageBase;
+    [ObservableProperty] private bool _isTestingTmdb;
     [ObservableProperty] private int _recommendationSourceIndex;
     [ObservableProperty] private bool _isBusy;
     public ObservableCollection<SourceRepository> Repositories { get; } = [];
@@ -348,6 +355,7 @@ public sealed partial class SettingsViewModel : ObservableObject, IDisposable
         try
         {
             DoubanEnabled = Bool("douban.enabled", true);
+            TmdbEnabled = Bool(TmdbService.SettingEnabled, false);
             RecommendationSourceIndex = Int("vod.recommendations", 0) == 1 ? 1 : 0;
             HardwareDecoding = Bool("playback.hardware", true);
             AudioOutputIndex = Math.Clamp(Int("playback.audioOutput", 0), 0, 1);
@@ -440,6 +448,10 @@ public sealed partial class SettingsViewModel : ObservableObject, IDisposable
             DnsIndex = await Int("network.dns", 0);
             DownloadFolder = await _services.Database.GetSettingAsync("downloads.defaultFolder") ?? AppPaths.DefaultDownloads;
             await LoadAiAndDanmakuSettingsAsync();
+            TmdbApiBase = await _services.Tmdb.GetApiBaseAsync();
+            TmdbImageBase = await _services.Tmdb.GetImageBaseAsync();
+            TmdbApiKeyInput = string.Empty;
+            TmdbKeyStatus = TmdbKeyStatusText(await _services.Tmdb.GetApiKeyAsync());
         }
         finally
         {
@@ -548,6 +560,81 @@ public sealed partial class SettingsViewModel : ObservableObject, IDisposable
         BailianApiKeyInput = string.Empty;
         BailianKeyStatus = "尚未配置，点击右侧按钮前往阿里云百炼免费生成密钥";
         StatusMessage = "已清除本机保存的阿里云百炼 API Key。";
+    }
+
+    private static string TmdbKeyStatusText(string apiKey) => apiKey.Length > 0
+        ? $"已加密保存（尾号 {(apiKey.Length >= 4 ? apiKey[^4..] : "****")}）"
+        : "尚未配置，支持 v3 API Key 或 v4 Read Access Token";
+
+    [RelayCommand]
+    private async Task SaveTmdbKeyAsync()
+    {
+        var key = TmdbApiKeyInput.Trim();
+        if (key.Length == 0)
+        {
+            StatusMessage = "请先粘贴 TMDB API Key 或 Read Access Token。";
+            return;
+        }
+        try
+        {
+            await _services.Tmdb.SaveApiKeyAsync(key);
+            TmdbApiKeyInput = string.Empty;
+            TmdbKeyStatus = TmdbKeyStatusText(key);
+            StatusMessage = "TMDB 密钥已使用当前用户 DPAPI 加密保存，输入框已清空。";
+        }
+        catch (Exception ex) { StatusMessage = "保存 TMDB 密钥失败：" + ex.Message; }
+    }
+
+    [RelayCommand]
+    private async Task VerifyTmdbKeyAsync()
+    {
+        if (IsTestingTmdb) return;
+        IsTestingTmdb = true;
+        StatusMessage = "正在验证 TMDB 连通性…";
+        try
+        {
+            var (ok, message) = await _services.Tmdb.TestConnectionAsync(
+                string.IsNullOrWhiteSpace(TmdbApiKeyInput) ? null : TmdbApiKeyInput, TmdbApiBase);
+            StatusMessage = message;
+            if (ok && !string.IsNullOrWhiteSpace(TmdbApiKeyInput))
+                await SaveTmdbKeyAsync();
+        }
+        finally { IsTestingTmdb = false; }
+    }
+
+    [RelayCommand]
+    private async Task ClearTmdbKeyAsync()
+    {
+        try
+        {
+            await _services.Tmdb.ClearApiKeyAsync();
+            TmdbApiKeyInput = string.Empty;
+            TmdbKeyStatus = TmdbKeyStatusText(string.Empty);
+            StatusMessage = "已清除本机保存的 TMDB 密钥。";
+        }
+        catch (Exception ex) { StatusMessage = "清除 TMDB 密钥失败：" + ex.Message; }
+    }
+
+    [RelayCommand]
+    private async Task SaveTmdbBasesAsync()
+    {
+        var rawApi = string.IsNullOrWhiteSpace(TmdbApiBase) ? TmdbService.DefaultApiBase : TmdbApiBase.Trim();
+        var rawImage = string.IsNullOrWhiteSpace(TmdbImageBase) ? TmdbService.DefaultImageBase : TmdbImageBase.Trim();
+        if (!TmdbService.TryNormalizeBase(rawApi, out var apiBase) || !TmdbService.TryNormalizeBase(rawImage, out var imageBase))
+        {
+            StatusMessage = "TMDB 地址未通过校验：必须使用 HTTPS 公网地址，不支持 HTTP、localhost、内网 IP 或凭据内嵌。";
+            return;
+        }
+        try
+        {
+            await _services.Database.SetSettingsAsync(
+                [(TmdbService.SettingApiBase, apiBase), (TmdbService.SettingImageBase, imageBase)], CancellationToken.None);
+            TmdbApiBase = apiBase;
+            TmdbImageBase = imageBase;
+            _services.Tmdb.ClearMemoryCache();
+            StatusMessage = "TMDB 接口与图片地址已保存（仅接受 HTTPS 公网地址）。";
+        }
+        catch (Exception ex) { StatusMessage = "保存 TMDB 地址失败：" + ex.Message; }
     }
 
     [RelayCommand]
@@ -1663,6 +1750,7 @@ public sealed partial class SettingsViewModel : ObservableObject, IDisposable
     }
 
     partial void OnDoubanEnabledChanged(bool value) => Save("douban.enabled", value);
+    partial void OnTmdbEnabledChanged(bool value) => Save(TmdbService.SettingEnabled, value);
     partial void OnRecommendationSourceIndexChanged(int value)
     {
         if (!_loaded || value is not (0 or 1)) return;

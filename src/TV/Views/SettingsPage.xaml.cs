@@ -185,6 +185,7 @@ public sealed partial class SettingsPage : Page
             (5, FindTray, "托盘"),
             (5, FindExit, "退出"),
             (5, FindDouban, "评分"),
+            (5, FindTmdb, "TMDB tmdb 演员 类型 评分 元数据"),
             (5, FindRecommend, "推荐"),
             (6, FindSpace, "磁盘 占用"),
             (6, FindDownload, "文件夹"),

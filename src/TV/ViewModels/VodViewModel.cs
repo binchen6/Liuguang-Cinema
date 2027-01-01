@@ -7,6 +7,7 @@ using Microsoft.UI.Dispatching;
 using TV.Models;
 using TV.Services;
 using TV.Services.Http;
+using TV.Services.Metadata;
 using TV.Services.Persistence;
 using TV.Services.Playback;
 
@@ -115,12 +116,30 @@ public sealed partial class VodViewModel : ObservableObject, IDisposable
         ? sources : SelectedCard is { } selected ? [selected] : [];
     public bool HasAlternateSources => DetailSources.Count > 1;
     [ObservableProperty, NotifyPropertyChangedFor(nameof(HasOverview)),
-        NotifyPropertyChangedFor(nameof(DetailMetadata)), NotifyPropertyChangedFor(nameof(IsLocalDetail))]
+        NotifyPropertyChangedFor(nameof(DetailMetadata)), NotifyPropertyChangedFor(nameof(IsLocalDetail)),
+        NotifyPropertyChangedFor(nameof(DetailRating)), NotifyPropertyChangedFor(nameof(DetailOverview)),
+        NotifyPropertyChangedFor(nameof(DetailGenres))]
     private VodItem? _detail;
+    [ObservableProperty, NotifyPropertyChangedFor(nameof(HasOverview)),
+        NotifyPropertyChangedFor(nameof(DetailMetadata)), NotifyPropertyChangedFor(nameof(DetailRating)),
+        NotifyPropertyChangedFor(nameof(DetailOverview)), NotifyPropertyChangedFor(nameof(DetailGenres))]
+    private TmdbMetadata? _tmdbOverlay;
     public bool IsLocalDetail => Detail?.IsLocalSelection == true;
-    public string DetailMetadata => Detail is null ? "" : VodCardViewModel.MetadataLine(Detail);
+    public string DetailMetadata
+    {
+        get
+        {
+            var line = Detail is null ? "" : VodCardViewModel.MetadataLine(Detail);
+            var genres = DetailGenres;
+            return genres.Length == 0 ? line : line.Length == 0 ? genres : line + "  ·  " + genres;
+        }
+    }
+    public string DetailGenres => TmdbService.GenresText(TmdbOverlay);
+    public string DetailRating => TmdbService.DisplayRating(Detail, TmdbOverlay);
+    public string DetailOverview => TmdbService.DisplayOverview(Detail, TmdbOverlay);
     public bool HasOverview => !string.IsNullOrWhiteSpace(Detail?.Description) ||
-        !string.IsNullOrWhiteSpace(Detail?.Director) || !string.IsNullOrWhiteSpace(Detail?.Actor);
+        !string.IsNullOrWhiteSpace(Detail?.Director) || !string.IsNullOrWhiteSpace(Detail?.Actor) ||
+        TmdbOverlay is { } tmdb && (!string.IsNullOrWhiteSpace(tmdb.Overview) || tmdb.Cast.Count > 0 || tmdb.Genres.Count > 0);
     [ObservableProperty] private bool _reverseEpisodes;
     partial void OnReverseEpisodesChanged(bool value) => UpdateEpisodes();
 
@@ -1196,6 +1215,7 @@ public sealed partial class VodViewModel : ObservableObject, IDisposable
             IsFindingSources = false;
             HasAggregatedSources = false;
             AutoSourceStatus = string.Empty;
+            TmdbOverlay = null;
             Detail = null;
             return;
         }
@@ -1228,6 +1248,7 @@ public sealed partial class VodViewModel : ObservableObject, IDisposable
         IsDetailLoading = !canReuse;
         DetailStatus = string.Empty;
         if (!IsDownloading) DownloadStatus = string.Empty;
+        TmdbOverlay = null;
         Detail = card.Item.Copy();
         Lines.Clear();
         SelectedLine = null;
@@ -1354,6 +1375,8 @@ public sealed partial class VodViewModel : ObservableObject, IDisposable
             if (detail.SiteKey == "local") _ = card.LoadVisualAsync(true);
             Detail = detail;
             ApplyParsedLines(initialLines);
+            if (detail.TypeName != "音乐" && string.IsNullOrEmpty(detail.Lyrics))
+                _ = ApplyTmdbOverlayAsync(detail, card, token);
 
             var finalDbKey = DatabaseKey(detail);
             var historyEntry = finalDbKey == initialDbKey
@@ -1402,6 +1425,23 @@ public sealed partial class VodViewModel : ObservableObject, IDisposable
         {
             if (!token.IsCancellationRequested && ReferenceEquals(SelectedCard, card)) IsDetailLoading = false;
         }
+    }
+
+    private async Task ApplyTmdbOverlayAsync(VodItem source, VodCardViewModel card, CancellationToken token)
+    {
+        try
+        {
+            var result = await _services.Tmdb.GetDetailAsync(source, token).ConfigureAwait(false);
+            _dispatcher.TryEnqueue(() =>
+            {
+                if (result is null || token.IsCancellationRequested || _disposed || !ReferenceEquals(SelectedCard, card)) return;
+                if (!string.Equals(Detail?.Id, source.Id, StringComparison.Ordinal) ||
+                    !string.Equals(Detail?.SiteKey, source.SiteKey, StringComparison.Ordinal)) return;
+                TmdbOverlay = result;
+            });
+        }
+        catch (OperationCanceledException) { }
+        catch (Exception ex) { Diagnostics.Log($"TMDB 详情增强失败: {ex.GetType().Name}"); }
     }
 
     private static Task<List<PlaybackLine>> ParseDetailLinesAsync(VodItem detail, CancellationToken token)

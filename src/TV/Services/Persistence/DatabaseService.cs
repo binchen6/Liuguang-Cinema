@@ -148,7 +148,7 @@ public sealed partial class DatabaseService : IDisposable
     private static readonly string[] RetainedSettings =
     [
         "ai.bailian.apiKey", "danmaku.dandanplay.appId", "danmaku.dandanplay.appSecret",
-        "danmaku.dandanplay.relayUrl", "vod.bilibili.session", "local.folders", "search.history"
+        "danmaku.dandanplay.relayUrl", "vod.bilibili.session", "local.folders", "search.history", "tmdb.apiKey"
     ];
     private static readonly string[] SensitiveCredentialPrefixes =
     [
@@ -157,7 +157,7 @@ public sealed partial class DatabaseService : IDisposable
     private static readonly string[] SensitiveCredentialSettings =
     [
         "ai.bailian.apiKey", "danmaku.dandanplay.appId", "danmaku.dandanplay.appSecret",
-        "vod.bilibili.session"
+        "vod.bilibili.session", "tmdb.apiKey"
     ];
 
     internal static bool IsUserDataSetting(string key) =>

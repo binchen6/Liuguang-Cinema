@@ -138,16 +138,16 @@
                                        ToolTipService.ToolTip="{Binding Detail.Name}" FontWeight="Bold" TextWrapping="Wrap"
                                        MaxLines="3" TextTrimming="CharacterEllipsis" />
                             <StackPanel Orientation="Horizontal" Spacing="12">
-                                <StackPanel Orientation="Horizontal" Spacing="5" Visibility="{Binding Detail.Rating, Converter={StaticResource StringToVisibility}}">
+                                <StackPanel Orientation="Horizontal" Spacing="5" Visibility="{Binding DetailRating, Converter={StaticResource StringToVisibility}}">
                                     <controls:LineIcon PathData="{StaticResource IconStar}" IconSize="17" Foreground="#80F4CD" IsFilled="True" />
-                                    <TextBlock Text="{Binding Detail.Rating}" Foreground="#80F4CD" FontWeight="Bold" FontSize="{ThemeResource TypeSize17}" VerticalAlignment="Center" />
+                                    <TextBlock Text="{Binding DetailRating}" Foreground="#80F4CD" FontWeight="Bold" FontSize="{ThemeResource TypeSize17}" VerticalAlignment="Center" />
                                 </StackPanel>
                                 <TextBlock x:Name="Byline" Text="{Binding DetailMetadata}" ToolTipService.ToolTip="{Binding DetailMetadata}" Foreground="#D6E6FF" FontSize="{ThemeResource TypeSize16}" VerticalAlignment="Center"
                                            MaxLines="1" TextTrimming="CharacterEllipsis" Visibility="{Binding DetailMetadata, Converter={StaticResource StringToVisibility}}" />
                             </StackPanel>
-                            <TextBlock x:Name="Synopsis" Text="{Binding Detail.Description}" Foreground="#ECF4FF" MaxLines="3" FontSize="{ThemeResource TypeSize16}" LineHeight="25"
+                            <TextBlock x:Name="Synopsis" Text="{Binding DetailOverview}" Foreground="#ECF4FF" MaxLines="3" FontSize="{ThemeResource TypeSize16}" LineHeight="25"
                                        TextWrapping="Wrap" TextTrimming="CharacterEllipsis"
-                                       Visibility="{Binding Detail.Description, Converter={StaticResource StringToVisibility}}" />
+                                       Visibility="{Binding DetailOverview, Converter={StaticResource StringToVisibility}}" />
                             <Button x:Name="OverviewAction" Style="{StaticResource MediaTileStyle}" HorizontalAlignment="Left" Click="OnShowOverview"
                                     Visibility="{Binding HasOverview, Converter={StaticResource BoolToVisibility}}" AutomationProperties.Name="简介与演职员">
                                 <StackPanel Orientation="Horizontal" Spacing="6" Padding="0,4">

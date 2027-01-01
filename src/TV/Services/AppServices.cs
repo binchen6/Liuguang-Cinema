@@ -54,6 +54,7 @@ public sealed class AppServices : IDisposable
     private readonly Lazy<LiveService> _live;
     private readonly Lazy<EpgService> _epg;
     private readonly Lazy<DoubanService> _douban;
+    private readonly Lazy<TmdbService> _tmdb;
     private readonly Lazy<LocalMediaArtwork> _localArtwork;
     private readonly Lazy<ImageCacheService> _images;
     private readonly Lazy<AppUpdateService> _updates;
@@ -148,6 +149,7 @@ public sealed class AppServices : IDisposable
         _live = new Lazy<LiveService>(() => new LiveService(_http.Value));
         _epg = new Lazy<EpgService>(() => new EpgService(_http.Value));
         _douban = new Lazy<DoubanService>(() => new DoubanService(_http.Value, Database));
+        _tmdb = new Lazy<TmdbService>(() => new TmdbService(_http.Value, Database));
         _localArtwork = new Lazy<LocalMediaArtwork>(() => new LocalMediaArtwork(_douban.Value, _thumbnails));
         _localMedia = new Lazy<LocalMediaService>(() => new LocalMediaService(Database));
         _mediaServers = new Lazy<MediaServerService>(() => new MediaServerService(Database, _dns.Value, _cloud.Value));
@@ -233,6 +235,7 @@ public sealed class AppServices : IDisposable
     public LiveService Live => _live.Value;
     public EpgService Epg => _epg.Value;
     public DoubanService Douban => _douban.Value;
+    public TmdbService Tmdb => _tmdb.Value;
     public ImageCacheService Images => _images.Value;
     public AppUpdateService Updates => _updates.Value;
     public PlayUrlResolver Resolver => _resolver.Value;
@@ -310,6 +313,7 @@ public sealed class AppServices : IDisposable
         if (_spiderRuntime.IsValueCreated) DisposeStep("spiderRuntime", _spiderRuntime.Value.Dispose);
         if (_epg.IsValueCreated) DisposeStep("epg", _epg.Value.Dispose);
         if (_douban.IsValueCreated) DisposeStep("douban", _douban.Value.Dispose);
+        if (_tmdb.IsValueCreated) DisposeStep("tmdb", _tmdb.Value.Dispose);
         if (_sniffer.IsValueCreated) DisposeStep("sniffer", _sniffer.Value.Dispose);
         if (_bilibiliAccount.IsValueCreated) DisposeStep("bilibiliAccount", _bilibiliAccount.Value.Dispose);
         if (_linkedHttp.IsValueCreated) DisposeStep("linked-http", _linkedHttp.Value.Dispose);

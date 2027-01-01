@@ -1,13 +1,19 @@
 using System;
+using System.Collections.Concurrent;
 using System.Collections.Generic;
+using System.Diagnostics;
 using System.IO;
 using System.Linq;
+using System.Net;
+using System.Net.Http;
+using System.Text;
 using System.Text.Json;
 using TV.Models;
 using System.Threading;
 using System.Threading.Tasks;
 using TV.Services.Library;
 using TV.Services.Http;
+using TV.Services.Metadata;
 using TV.Services.Vod;
 using TV.Services.Persistence;
 using TV.Services.Playback;
@@ -513,5 +519,246 @@ internal static class DesktopRegressions
               clock.Observe(90000, 2400, false, false) == null && clock.Observe(127000, 2500, false, false) == null &&
               clock.Observe(127200, 2700, false, false) == 127200 && clock.Finish() == 127200 && clock.Finish() == null,
             "Seeking, discontinuities and switching episodes cannot manufacture progress or replay a drained timestamp");
+
+        RunTmdbRegressions(check).GetAwaiter().GetResult();
+    }
+
+    private static async Task RunTmdbRegressions(Action<bool, string> check)
+    {
+        check(TmdbService.TryNormalizeBase("https://mirror.example.com/tmdb/3/?x=1#frag", out var cleanBase) &&
+              cleanBase == "https://mirror.example.com/tmdb/3" &&
+              TmdbService.SanitizeBase("http://api.themoviedb.org/3", TmdbService.DefaultApiBase) == TmdbService.DefaultApiBase &&
+              TmdbService.SanitizeBase("https://127.0.0.1/3", TmdbService.DefaultApiBase) == TmdbService.DefaultApiBase &&
+              TmdbService.SanitizeBase("https://192.168.1.8/3", TmdbService.DefaultApiBase) == TmdbService.DefaultApiBase &&
+              TmdbService.SanitizeBase("https://localhost:8443/3", TmdbService.DefaultApiBase) == TmdbService.DefaultApiBase &&
+              TmdbService.SanitizeBase("https://nas/3", TmdbService.DefaultApiBase) == TmdbService.DefaultApiBase &&
+              TmdbService.SanitizeBase("https://user:pass@mirror.example.com/3", TmdbService.DefaultApiBase) == TmdbService.DefaultApiBase &&
+              TmdbService.SanitizeBase("https://tmdb.local/3", TmdbService.DefaultApiBase) == TmdbService.DefaultApiBase,
+            "TMDB base URLs normalize to public HTTPS without query/fragment and reject LAN, loopback and userinfo");
+        check(TmdbService.ImageUrl(TmdbService.DefaultImageBase, "/abc.jpg", "w185") == "https://image.tmdb.org/t/p/w185/abc.jpg" &&
+              TmdbService.ImageUrl(TmdbService.DefaultImageBase, "/abc.jpg", "bad") == "https://image.tmdb.org/t/p/w500/abc.jpg" &&
+              TmdbService.ImageUrl(TmdbService.DefaultImageBase, "/../secret", "w500").Length == 0 &&
+              TmdbService.ImageUrl(TmdbService.DefaultImageBase, "abc.jpg", "w500").Length == 0,
+            "TMDB image URLs whitelist size buckets and reject traversal or absolute URLs");
+
+        var parsedCn = TmdbService.ParseTitle("三体 第二季 4K 1080p 国语中字 (2023)", "2023");
+        var parsedEn = TmdbService.ParseTitle("Dune S03");
+        var parsedLongCn = TmdbService.ParseTitle("某剧 第二十五季");
+        check(parsedCn.Title == "三体" && parsedCn.Season == 2 && parsedCn.Year == "2023" &&
+              parsedEn.Season == 3 && parsedLongCn.Season == 25 &&
+              TmdbService.MatchConfidence("三体", "2023", "三体", "Three-Body", "2023", true, true) >= 80 &&
+              TmdbService.MatchConfidence("三体", "2006", "三体", "Three-Body", "2026", false, false) < 80,
+            "TMDB title parser strips season/quality/year noise and confidence scoring rejects year mismatches");
+
+        check(DatabaseService.IsSensitiveCredentialKey(TmdbService.SettingApiKey) &&
+              DatabaseService.IsUserDataSetting(TmdbService.SettingApiKey),
+            "TMDB API key setting is treated as a sensitive credential and retained across custom resets");
+
+        var db = new DatabaseService();
+        await db.InitializeAsync();
+        var fixture = new TmdbFixture();
+        using var http = new SourceHttpClient(fixture);
+        using var tmdb = new TmdbService(http, db, TimeSpan.FromSeconds(3), TimeSpan.FromSeconds(5));
+
+        const string v3Key = "0123456789abcdef0123456789abcdef";
+        await tmdb.SaveApiKeyAsync(v3Key);
+        var storedKey = await db.GetSettingAsync(TmdbService.SettingApiKey);
+        check(!string.IsNullOrWhiteSpace(storedKey) && storedKey != v3Key && !storedKey.Contains(v3Key, StringComparison.Ordinal) &&
+              SecretStore.Unprotect(storedKey) == v3Key && !await tmdb.IsEnabledAsync(),
+            "TMDB API key is stored only as a DPAPI ciphertext and stays disabled until the local toggle is on");
+
+        var item = new VodItem
+        {
+            Id = "vod-42", SiteKey = "siteA", Name = "流光示例 第一季", Year = "2024", TypeName = "电视剧",
+            SiteRating = "9.1", Content = "站点原简介", Director = "原导演", Actor = "原主演",
+            PlayFrom = "线路A", PlayUrl = "第1集$https://media.example.invalid/1.m3u8#第2集$https://media.example.invalid/2.m3u8"
+        };
+        check(await tmdb.GetDetailAsync(item) is null && fixture.TotalRequests == 0,
+            "Disabled TMDB switch performs zero network requests");
+
+        await db.SetSettingAsync(TmdbService.SettingEnabled, "true");
+        var detail = await tmdb.GetDetailAsync(item);
+        check(detail is not null && detail.TmdbId == 123 && detail.MediaType == "tv" &&
+              detail.Genres.SequenceEqual(new[] { "科幻", "剧情" }) && detail.Overview == "TMDB 完整简介" &&
+              detail.Rating == "8.6" && detail.Cast.Count == 2 && detail.Runtime == 45 &&
+              fixture.Requests.All(r => !r.Path.EndsWith("/search/multi", StringComparison.Ordinal) || r.Query.GetValueOrDefault("api_key") == v3Key) &&
+              fixture.Requests.All(r => r.Auth is null),
+            "TMDB v3 key uses query auth and fetches matched genres, rating, overview and cast");
+
+        var requestsAfterFirst = fixture.TotalRequests;
+        check(await tmdb.GetDetailAsync(item) is { TmdbId: 123 } && fixture.TotalRequests == requestsAfterFirst,
+            "Repeated TMDB detail requests hit memory cache without network traffic");
+
+        tmdb.ClearMemoryCache();
+        check(await tmdb.GetDetailAsync(item) is { TmdbId: 123 } && fixture.TotalRequests == requestsAfterFirst,
+            "TMDB detail survives memory eviction through the database metadata cache");
+
+        var missItem = new VodItem { Name = "无匹配样片XYZ", Year = "2024" };
+        var firstMiss = await tmdb.GetDetailAsync(missItem);
+        var searchesAfterMiss = fixture.Requests.Count(r => r.Path.EndsWith("/search/multi", StringComparison.Ordinal));
+        tmdb.ClearMemoryCache();
+        var secondMiss = await tmdb.GetDetailAsync(missItem);
+        var searchesAfterSecondMiss = fixture.Requests.Count(r => r.Path.EndsWith("/search/multi", StringComparison.Ordinal));
+        check(firstMiss is null && secondMiss is null && searchesAfterMiss == searchesAfterSecondMiss,
+            "Unmatched TMDB searches use negative caching instead of refetching on every detail open");
+
+        var beforeDedupe = fixture.Requests.Count(r => r.Path.EndsWith("/search/multi", StringComparison.Ordinal));
+        fixture.DelayMs = 60;
+        var parallel = await Task.WhenAll(
+            tmdb.GetDetailAsync(new VodItem { Name = "并发合并样片", Year = "2024" }),
+            tmdb.GetDetailAsync(new VodItem { Name = "并发合并样片", Year = "2024" }),
+            tmdb.GetDetailAsync(new VodItem { Name = "并发合并样片", Year = "2024" }));
+        fixture.DelayMs = 0;
+        var afterDedupe = fixture.Requests.Count(r => r.Path.EndsWith("/search/multi", StringComparison.Ordinal));
+        check(parallel.All(r => r is not null && r.TmdbId == 123) && afterDedupe == beforeDedupe + 1,
+            "Concurrent TMDB lookups for the same title coalesce into one upstream search");
+
+        var v4Token = new string('a', 24) + "." + new string('b', 36) + ".signature-part";
+        await tmdb.SaveApiKeyAsync(v4Token);
+        fixture.Clear();
+        var (ok, message) = await tmdb.TestConnectionAsync();
+        check(ok && message.Contains("成功", StringComparison.Ordinal) &&
+              fixture.Requests.Length > 0 && fixture.Requests.All(r => r.Auth == "Bearer " + v4Token && !r.Query.ContainsKey("api_key")),
+            "TMDB Read Access Token is sent as an Authorization Bearer header and never in the query string");
+
+        check((await tmdb.TestConnectionAsync(v3Key, "https://mirror-two.example.com/3")) is { Ok: true } &&
+              fixture.Requests.Any(r => r.Url.Host == "mirror-two.example.com"),
+            "TMDB connection test honors an explicit sanitized candidate base URL");
+
+        await tmdb.SaveApiKeyAsync(v3Key);
+        await db.SetSettingAsync(TmdbService.SettingApiBase, "https://tmdb-timeout.example.com/3");
+        fixture.HangNextSearches = 1;
+        using (var shortTimeoutSvc = new TmdbService(http, db, TimeSpan.FromMilliseconds(200), TimeSpan.FromSeconds(2)))
+        {
+            var timeoutItem = new VodItem { Name = "超时重试剧", Year = "2024", TypeName = "电视剧" };
+            var timedOut = await shortTimeoutSvc.GetDetailAsync(timeoutItem);
+            var cancelledHangs = fixture.HangCancellations;
+            var retried = await shortTimeoutSvc.GetDetailAsync(timeoutItem);
+            check(timedOut is null && cancelledHangs > 0 && retried is not null && retried.TmdbId == 123,
+                "TMDB request timeout cancels HTTP and returns null without writing a negative cache entry");
+        }
+
+        fixture.HangSearches = true;
+        using (var cancelSvc = new TmdbService(http, db, TimeSpan.FromSeconds(10), TimeSpan.FromSeconds(3)))
+        using (var cts = new CancellationTokenSource(TimeSpan.FromMilliseconds(150)))
+        {
+            var timer = Stopwatch.StartNew();
+            var callerCancelled = false;
+            try { await cancelSvc.GetDetailAsync(new VodItem { Name = "取消测试剧", Year = "2024" }, cts.Token); }
+            catch (OperationCanceledException) { callerCancelled = true; }
+            fixture.HangSearches = false;
+            check(callerCancelled && timer.Elapsed < TimeSpan.FromSeconds(1.5),
+                "Cancelling a TMDB detail session cancels the caller immediately instead of waiting on the shared request");
+        }
+        fixture.HangSearches = false;
+        await db.SetSettingAsync(TmdbService.SettingApiBase, TmdbService.DefaultApiBase);
+
+        var sparse = item.Copy();
+        sparse.SiteRating = string.Empty;
+        sparse.Content = string.Empty;
+        sparse.Blurb = string.Empty;
+        var tmdbDetail = detail!;
+        var ratingBefore = tmdbDetail.Rating;
+        var overviewBefore = tmdbDetail.Overview;
+        check(TmdbService.DisplayRating(item, tmdbDetail) == "9.1" && TmdbService.DisplayOverview(item, tmdbDetail) == "站点原简介" &&
+              TmdbService.DisplayRating(sparse, tmdbDetail) == "8.6" && TmdbService.DisplayOverview(sparse, tmdbDetail) == "TMDB 完整简介" &&
+              tmdbDetail.Rating == ratingBefore && tmdbDetail.Overview == overviewBefore &&
+              sparse.Id == item.Id && sparse.Name == item.Name && sparse.Year == item.Year && sparse.Area == item.Area &&
+              sparse.Director == item.Director && sparse.Actor == item.Actor && sparse.PlayUrl == item.PlayUrl &&
+              sparse.PlayFrom == item.PlayFrom && sparse.SiteKey == item.SiteKey && sparse.TypeName == item.TypeName &&
+              item.SiteRating == "9.1" && item.Content == "站点原简介" &&
+              TmdbService.GenresText(tmdbDetail) == "科幻 / 剧情" &&
+              TmdbService.CastRolesText(tmdbDetail).Contains("演员甲  饰  角色A", StringComparison.Ordinal),
+            "TMDB overlay only fills blank display fields without mutating work identity, episodes, site fields or source data");
+
+        await db.SetSettingAsync(TmdbService.SettingEnabled, "false");
+        fixture.Clear();
+        check(await tmdb.GetDetailAsync(item) is null && fixture.Requests.Length == 0,
+            "Turning off the local TMDB switch immediately stops enrichment even when cached data exists");
+        await tmdb.ClearApiKeyAsync();
+
+        var tvSrc = Path.Combine(Directory.GetCurrentDirectory(), "src", "TV");
+        if (Directory.Exists(tvSrc))
+        {
+            var settingsXaml = await File.ReadAllTextAsync(Path.Combine(tvSrc, "Views", "SettingsPage.xaml"));
+            var detailXaml = await File.ReadAllTextAsync(Path.Combine(tvSrc, "Views", "DetailPage.xaml"));
+            check(settingsXaml.Contains("IsOn=\"{Binding TmdbEnabled", StringComparison.Ordinal) &&
+                  settingsXaml.Contains("SaveTmdbKeyCommand", StringComparison.Ordinal) &&
+                  settingsXaml.Contains("VerifyTmdbKeyCommand", StringComparison.Ordinal) &&
+                  detailXaml.Contains("Text=\"{Binding DetailRating}\"", StringComparison.Ordinal) &&
+                  detailXaml.Contains("Text=\"{Binding DetailOverview}\"", StringComparison.Ordinal),
+                "Settings and detail XAML expose the TMDB toggle, encrypted key controls and overlay bindings");
+        }
+    }
+
+    private sealed record TmdbRequestRecord(Uri Url, Dictionary<string, string?> Query, string? Auth, string Path);
+
+    private sealed class TmdbFixture : HttpMessageHandler
+    {
+        private readonly ConcurrentQueue<TmdbRequestRecord> _requests = new();
+        private int _totalRequests;
+        private int _hangNextSearches;
+        private int _hangCancellations;
+        private int _delayMs;
+
+        public int TotalRequests => Volatile.Read(ref _totalRequests);
+        public int HangNextSearches { set => Volatile.Write(ref _hangNextSearches, value); }
+        public bool HangSearches { get; set; }
+        public int HangCancellations => Volatile.Read(ref _hangCancellations);
+        public int DelayMs { get => Volatile.Read(ref _delayMs); set => Volatile.Write(ref _delayMs, value); }
+        public TmdbRequestRecord[] Requests => _requests.ToArray();
+        public void Clear() => _requests.Clear();
+
+        protected override async Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, CancellationToken cancellationToken)
+        {
+            Interlocked.Increment(ref _totalRequests);
+            var uri = request.RequestUri!;
+            var query = new Dictionary<string, string?>(StringComparer.OrdinalIgnoreCase);
+            foreach (var part in uri.Query.TrimStart('?').Split('&', StringSplitOptions.RemoveEmptyEntries))
+            {
+                var pair = part.Split('=', 2);
+                query[Uri.UnescapeDataString(pair[0])] = pair.Length == 2 ? Uri.UnescapeDataString(pair[1]) : string.Empty;
+            }
+            var path = uri.AbsolutePath;
+            _requests.Enqueue(new TmdbRequestRecord(uri, query, request.Headers.Authorization?.ToString(), path));
+
+            if (path.EndsWith("/search/multi", StringComparison.Ordinal) &&
+                (HangSearches || Interlocked.CompareExchange(ref _hangNextSearches, 0, 1) == 1))
+            {
+                try { await Task.Delay(Timeout.Infinite, cancellationToken); }
+                catch (OperationCanceledException)
+                {
+                    Interlocked.Increment(ref _hangCancellations);
+                    throw;
+                }
+            }
+
+            var delay = DelayMs;
+            if (delay > 0) await Task.Delay(delay, cancellationToken);
+
+            string body;
+            var status = HttpStatusCode.OK;
+            if (path.EndsWith("/configuration", StringComparison.Ordinal)) body = "{\"images\":{}}";
+            else if (path.EndsWith("/search/multi", StringComparison.Ordinal))
+            {
+                var q = query.GetValueOrDefault("query") ?? string.Empty;
+                body = q.Contains("无匹配样片", StringComparison.Ordinal)
+                    ? "{\"results\":[]}"
+                    : "{\"results\":[{\"id\":124,\"media_type\":\"movie\",\"name\":\"" + JsonEscape(q + "外传") + "\",\"release_date\":\"1990-01-01\"}," +
+                      "{\"id\":123,\"media_type\":\"tv\",\"name\":\"" + JsonEscape(q) + "\",\"original_name\":\"Light Sample\"," +
+                      "\"first_air_date\":\"2024-01-01\",\"overview\":\"搜索简介\",\"vote_average\":7.5}]}";
+            }
+            else if (path.EndsWith("/tv/123", StringComparison.Ordinal))
+            {
+                body = "{\"genres\":[{\"name\":\"科幻\"},{\"name\":\"剧情\"}],\"overview\":\"TMDB 完整简介\",\"vote_average\":8.64," +
+                       "\"tagline\":\"标签语\",\"runtime\":45,\"credits\":{\"cast\":[" +
+                       "{\"name\":\"演员甲\",\"character\":\"角色A\"},{\"name\":\"演员乙\",\"character\":\"角色B\"}]}}";
+            }
+            else { status = HttpStatusCode.NotFound; body = "{}"; }
+
+            return new HttpResponseMessage(status) { Content = new StringContent(body, Encoding.UTF8, "application/json") };
+        }
+
+        private static string JsonEscape(string value) => value.Replace("\\", "\\\\").Replace("\"", "\\\"");
     }
 }

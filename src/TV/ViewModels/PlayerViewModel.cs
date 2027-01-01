@@ -342,7 +342,7 @@ public sealed partial class PlayerViewModel : ObservableObject, IDisposable
     internal string AdaptiveTelemetrySummary => _adaptiveTelemetrySummary;
     internal bool NeedsVideoOutput { get; private set; }
     internal event EventHandler<PlaybackRequest?>? MusicPresentationRequested;
-    [ObservableProperty] private bool _isMusicMode;
+    [ObservableProperty, NotifyPropertyChangedFor(nameof(AudioExtensionVideoActive))] private bool _isMusicMode;
     internal PlaybackRequest? MusicRequest { get; private set; }
     internal PlaybackRequest? CurrentMusicMedia => _resolvedMedia is { IsMusic: true } media ? media : null;
     internal IReadOnlyList<QualityOption> AudioQualityOptions =>
@@ -491,7 +491,7 @@ public sealed partial class PlayerViewModel : ObservableObject, IDisposable
         _audioClock.Reset();
         _endHandled = false;
         OnPropertyChanged(nameof(CanCastToDevice));
-        IsMusicMode = request.IsMusic || AudioMedia.IsAudio(request.Url);
+        IsMusicMode = !request.AudioExtensionVideo && (request.IsMusic || AudioMedia.IsAudio(request.Url));
         MusicRequest = null;
         if (IsMusicMode) MusicPresentationRequested?.Invoke(this, null);
         OnPropertyChanged(nameof(HasMedia));
@@ -1872,6 +1872,39 @@ public sealed partial class PlayerViewModel : ObservableObject, IDisposable
         return enabled;
     }
 
+    internal bool CanToggleAudioExtensionVideo =>
+        !IsCasting && !IsLivePlayback && _request is { Kind: PlaybackKind.Vod, IsIncomingCast: false } source &&
+        Mp3VideoOverride.IsMusicExtensionCandidate(source);
+
+    internal bool AudioExtensionVideoActive =>
+        !IsMusicMode && (_resolvedMedia ?? _request) is { AudioExtensionVideo: true };
+
+    internal async Task SetAudioExtensionVideoAsync(bool enabled, CancellationToken token = default)
+    {
+        if (!CanToggleAudioExtensionVideo || _request is not { } current) return;
+        await Mp3VideoOverride.SetEnabledAsync(_services.Database, current, enabled, token);
+        var position = Math.Max(SavedPositionMs(), CurrentTransportSnapshot().TimeMs);
+        var duration = _lastConfirmedDurationMs > 0 ? _lastConfirmedDurationMs : current.KnownDurationMs;
+        var retry = BuildAudioExtensionVideoReload(current, enabled, position, duration);
+        var paused = _seek.ManualPaused || CurrentTransportSnapshot().State == VLCState.Paused;
+        OnPropertyChanged(nameof(AudioExtensionVideoActive));
+        await LoadWithIntentAsync(retry, paused);
+    }
+
+    internal static PlaybackRequest BuildAudioExtensionVideoReload(PlaybackRequest current, bool enabled,
+        long positionMs, long durationMs)
+    {
+        var retry = current.Copy();
+        retry.AudioExtensionVideo = enabled;
+        retry.IsMusic = !enabled;
+        retry.HasFixedVideoTrack = false;
+        retry.StartPositionMs = Math.Max(0, positionMs);
+        retry.KnownDurationMs = durationMs > 0 ? durationMs : current.KnownDurationMs;
+        retry.PreserveRequestedPosition = true;
+        retry.Notice = null;
+        return retry;
+    }
+
     private async Task ReloadFromCurrentPositionAsync(string notice)
     {
         if (_request is null) return;
@@ -2637,7 +2670,9 @@ public sealed partial class PlayerViewModel : ObservableObject, IDisposable
 
             if (snapshot.AudioOnly && !IsMusicMode && !_isLive && _resolvedMedia is { } audio)
             {
+                if (Mp3VideoOverride.IsMusicExtensionCandidate(audio)) Mp3VideoOverride.MarkConfirmedAudio(audio);
                 audio.IsMusic = true;
+                audio.AudioExtensionVideo = false;
                 IsMusicMode = true;
                 MusicRequest = audio;
                 MusicPresentationRequested?.Invoke(this, audio);

@@ -197,6 +197,7 @@ public sealed class PlaybackRequest
     [JsonIgnore] internal IReadOnlyList<string> BiliAudioChoices { get; set; } = [];
     [JsonIgnore] internal bool OfficialBilibiliPage { get; set; }
     [JsonIgnore] internal bool UseAvformatDemuxer { get; set; }
+    [JsonIgnore] internal bool AudioExtensionVideo { get; set; }
     [JsonIgnore] internal bool ForceSoftwareDecoding { get; set; }
     [JsonIgnore] internal bool IsDiscImage { get; set; }
     [JsonIgnore] internal bool Has48KhzSbr { get; set; }
@@ -236,6 +237,7 @@ public sealed class PlaybackRequest
         BiliAudioChoices = BiliAudioChoices,
         OfficialBilibiliPage = OfficialBilibiliPage,
         SeekOnAudioTrackChange = SeekOnAudioTrackChange, UseAvformatDemuxer = UseAvformatDemuxer, IsDiscImage = IsDiscImage,
+        AudioExtensionVideo = AudioExtensionVideo,
         ForceSoftwareDecoding = ForceSoftwareDecoding,
         Has48KhzSbr = Has48KhzSbr,
         UnwrapPngHlsSegments = UnwrapPngHlsSegments,
@@ -284,4 +286,25 @@ public sealed class DoubanMetadata
     public string Picture { get; set; } = string.Empty;
     public string Rating { get; set; } = string.Empty;
     public string Summary { get; set; } = string.Empty;
+}
+
+public sealed class TmdbCastMember
+{
+    public string Name { get; set; } = string.Empty;
+    public string Character { get; set; } = string.Empty;
+}
+
+public sealed class TmdbMetadata
+{
+    public long TmdbId { get; set; }
+    public string MediaType { get; set; } = string.Empty;
+    public string Title { get; set; } = string.Empty;
+    public string OriginalTitle { get; set; } = string.Empty;
+    public string Year { get; set; } = string.Empty;
+    public string Rating { get; set; } = string.Empty;
+    public List<string> Genres { get; set; } = [];
+    public string Overview { get; set; } = string.Empty;
+    public string Tagline { get; set; } = string.Empty;
+    public int Runtime { get; set; }
+    public List<TmdbCastMember> Cast { get; set; } = [];
 }

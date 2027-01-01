@@ -80,8 +80,10 @@ public sealed class PlaybackResolver(AppServices services)
             }
         }
         request.Has48KhzSbr = false;
+        await Mp3VideoOverride.ApplyAsync(services.Database, request, token);
         var episodeName = request.Lines.ElementAtOrDefault(request.LineIndex)?.Episodes.ElementAtOrDefault(request.EpisodeIndex)?.Name ?? "";
-        request.IsMusic |= AudioMedia.IsAudio(request.Url) || AudioMedia.IsAudio(episodeName);
+        if (!request.AudioExtensionVideo)
+            request.IsMusic |= AudioMedia.IsAudio(request.Url) || AudioMedia.IsAudio(episodeName);
         request.IsDiscImage |= !linked && (IsoMediaReader.IsIsoPath(request.Url) || IsoMediaReader.IsIsoPath(episodeName) || IsoMediaReader.IsIsoPath(request.Title));
         request.MusicLyrics ??= request.Item?.Lyrics;
         if (MagnetPlayback.IsMagnet(request.Url)) return ResolveMagnet(request);
@@ -90,6 +92,16 @@ public sealed class PlaybackResolver(AppServices services)
             if (services.PlayerOnly || services.MediaServers is null)
                 throw new InvalidOperationException("自建影视库服务未初始化。");
             var resolved = await services.MediaServers.ResolveMediaServerUriAsync(request, token);
+            if (request.AudioExtensionVideo)
+            {
+                resolved.AudioExtensionVideo = true;
+                resolved.IsMusic = false;
+                resolved.HasFixedVideoTrack = false;
+            }
+            else if (Mp3VideoOverride.IsMusicExtensionCandidate(request) && request.IsMusic)
+            {
+                resolved.IsMusic = true;
+            }
             if (!resolved.IsMusic && !forDownload && !resolved.IsDiscImage)
             {
                 if (resolved.Url.StartsWith("file://", StringComparison.OrdinalIgnoreCase) &&
@@ -104,6 +116,7 @@ public sealed class PlaybackResolver(AppServices services)
                     await TryProbeLoopbackMediaInfoAsync(resolved, getHdrOutput, token);
                 }
             }
+            NormalizeAudioExtensionDemuxer(resolved);
             return resolved;
         }
         if (Uri.TryCreate(request.Url, UriKind.Absolute, out var input) && input.IsFile)
@@ -114,7 +127,7 @@ public sealed class PlaybackResolver(AppServices services)
                 await services.MediaServers.IsAllowedNasPathAsync(request, token);
             if (!allowedLocal && !allowedNas)
                 throw new InvalidDataException("远程站点不能打开本地文件。");
-            request.HasFixedVideoTrack = !request.IsMusic;
+            request.HasFixedVideoTrack = !request.IsMusic && !request.AudioExtensionVideo;
             request.IsDiscImage |= IsoMediaReader.IsIsoPath(input.LocalPath);
             if (!request.IsMusic && !forDownload && !request.IsDiscImage)
             {
@@ -129,7 +142,9 @@ public sealed class PlaybackResolver(AppServices services)
         {
             if (services.PlayerOnly || services.MediaServers is null)
                 throw new InvalidOperationException("自建影视库服务未初始化。");
-            return await services.MediaServers.ResolveSavedFileAsync(request, token);
+            var recovered = await services.MediaServers.ResolveSavedFileAsync(request, token);
+            await Mp3VideoOverride.ApplyAsync(services.Database, recovered, token);
+            return recovered;
         }
         if (!linked && request.IsIncomingCast && input?.Scheme is "http" or "https") return request;
         var config = services.Config.Current;
@@ -157,7 +172,7 @@ public sealed class PlaybackResolver(AppServices services)
         {
             var file = await services.Cloud.SelectShareFileAsync(request.Url, token,
                 episode: request.Lines.ElementAtOrDefault(request.LineIndex)?.Episodes.ElementAtOrDefault(request.EpisodeIndex));
-            request.IsMusic |= AudioMedia.IsAudio(file.Name);
+            if (!request.AudioExtensionVideo) request.IsMusic |= AudioMedia.IsAudio(file.Name);
             request.IsDiscImage |= IsoMediaReader.IsIsoPath(file.Name);
             request.Url = CloudDriveService.GetPlaybackId(file);
             input = new Uri(request.Url);
@@ -180,17 +195,19 @@ public sealed class PlaybackResolver(AppServices services)
                 cloud = await services.Cloud.ResolveForPlaybackAsync(request, site, cloudQuality, false, token);
             }
             request.Url = cloud.Url;
-            request.IsMusic |= AudioMedia.IsAudio(cloud.Url) || AudioMedia.IsAudioType(cloud.ContentType);
+            if (!request.AudioExtensionVideo)
+                request.IsMusic |= AudioMedia.IsAudio(cloud.Url) || AudioMedia.IsAudioType(cloud.ContentType);
             request.IsDiscImage |= IsoMediaReader.IsIsoPath(cloud.Url) ||
                 string.Equals(cloud.ContentType, "application/x-iso9660-image", StringComparison.OrdinalIgnoreCase);
             request.CloudSubtitles = cloud.SubtitleTracks ?? [];
             request.AvailableQualities = cloud.AvailableQualities;
             request.ResolvedQuality = cloud.ResolvedQuality;
             request.Notice = cloud.Notice;
-            request.HasFixedVideoTrack = request.IsDiscImage || (cloud.ResolvedQuality?.RequestsOriginal == true ||
-                cloudQuality.RequestsOriginal && cloud.AvailableVideoHeights is not { Count: > 0 } &&
-                cloud.ResolvedQuality is null)
-                || input?.Host is "ali" or "baidu";
+            request.HasFixedVideoTrack = !request.AudioExtensionVideo &&
+                (request.IsDiscImage || (cloud.ResolvedQuality?.RequestsOriginal == true ||
+                    cloudQuality.RequestsOriginal && cloud.AvailableVideoHeights is not { Count: > 0 } &&
+                    cloud.ResolvedQuality is null)
+                    || input?.Host is "ali" or "baidu");
             if (cloud.AvailableVideoHeights is { Count: > 0 } heights)
             {
                 request.AvailableVideoHeights = heights;
@@ -202,6 +219,7 @@ public sealed class PlaybackResolver(AppServices services)
             var isOriginalFile = cloudQuality.RequestsOriginal || cloud.ResolvedQuality?.RequestsOriginal == true;
             request.UseAvformatDemuxer = input?.Host is "quark" or "uc" && !isOriginalFile &&
                 (cloud.ContentType == "video/mp4" || HlsManifest.IsPlaylist(cloud.Url, cloud.ContentType));
+            NormalizeAudioExtensionDemuxer(request, cloud.ContentType);
             if (input?.Host == "ali") request.AvailableVideoHeights = new HashSet<int>();
             request.Headers.Clear();
             // Probe cloud single-file containers (MKV/MP4/TS) via our own loopback CloudMediaProxy so
@@ -294,8 +312,9 @@ public sealed class PlaybackResolver(AppServices services)
             request.MusicTitle = result.MusicTitle ?? request.MusicTitle;
             request.MusicArtist = result.MusicArtist ?? request.MusicArtist;
             request.MusicAlbum = result.MusicAlbum ?? request.MusicAlbum;
+            if (result.BrowserAudioPlayback || result.AudioVariants.Count > 0) request.AudioExtensionVideo = false;
             request.IsMusic |= result.BrowserAudioPlayback || result.AudioVariants.Count > 0 ||
-                AudioMedia.IsAudioType(contentType) || AudioMedia.IsAudio(request.Url);
+                !request.AudioExtensionVideo && (AudioMedia.IsAudioType(contentType) || AudioMedia.IsAudio(request.Url));
             useHttpProxy = result.UseHttpProxy || AndroidHostMedia.TryGetHlsTarget(result.Url, out _);
             unwrapPngHlsSegments = result.UnwrapPngHlsSegments;
             request.UnwrapPngHlsSegments = unwrapPngHlsSegments;
@@ -335,7 +354,7 @@ public sealed class PlaybackResolver(AppServices services)
             {
                 contentType = await TransportFor(request).ProbeMediaTypeAsync(candidate, request.Headers, token);
                 directMedia = contentType is not null;
-                request.IsMusic |= AudioMedia.IsAudioType(contentType);
+                if (!request.AudioExtensionVideo) request.IsMusic |= AudioMedia.IsAudioType(contentType);
             }
             if (variant is null && (result.Parse == 1 || result.Jx == 1) && !directMedia)
             {
@@ -390,7 +409,7 @@ public sealed class PlaybackResolver(AppServices services)
                 !PlayUrlResolver.IsDirectMediaUrl(request.Url) &&
                 Uri.TryCreate(request.Url, UriKind.Absolute, out var probe) && probe.Scheme is "http" or "https")
                 contentType = await TransportFor(request).ProbeMediaTypeAsync(probe, request.Headers, token);
-            request.IsMusic |= AudioMedia.IsAudioType(contentType);
+            if (!request.AudioExtensionVideo) request.IsMusic |= AudioMedia.IsAudioType(contentType);
             if (HlsManifest.IsPlaylist(request.Url, contentType))
             {
                 var payload = await ReadPlaylistAsync(request, !quality.IsSpecific && !quality.RequestsOriginal, token);
@@ -409,7 +428,11 @@ public sealed class PlaybackResolver(AppServices services)
                     if (HlsManifest.SelectQualities(master, variantQuality, hdrOutput, colorRestoration, request.TargetMaxBandwidthBps,
                         expectAudio: request.IsMusic) is { } selection)
                     {
-                        if (selection.AudioOnly && request.Kind == PlaybackKind.Vod) request.IsMusic = true;
+                        if (selection.AudioOnly && request.Kind == PlaybackKind.Vod)
+                        {
+                            request.IsMusic = true;
+                            request.AudioExtensionVideo = false;
+                        }
                         if (selection.RequiresDolbyVision)
                             throw new NotSupportedException(VideoColorCompatibility.DolbyOnlyMessage);
                         request.Notice ??= selection.ColorNotice;
@@ -450,7 +473,10 @@ public sealed class PlaybackResolver(AppServices services)
                         if (!forDownload && !request.IsMusic && !unwrapPngHlsSegments && request.Kind == PlaybackKind.Vod &&
                             site != null && ModuAnimeProvider.Supports(site) && !PreserveHlsTimeline(request, forDownload) &&
                             await TryBindModuPlaylistAsync(request, payload.FinalUri, master, selection, needsHlsProbe, getHdrOutput, token))
+                        {
+                            NormalizeAudioExtensionDemuxer(request, contentType);
                             return request;
+                        }
                         if (!forDownload && !request.IsMusic && request.Kind == PlaybackKind.Vod && needsHlsProbe)
                         {
                             await TryProbeHlsMediaInfoAsync(request, selection.Playlist ?? master, payload.FinalUri, getHdrOutput, token);
@@ -483,12 +509,13 @@ public sealed class PlaybackResolver(AppServices services)
                             if (request.Kind == PlaybackKind.Vod && !forDownload)
                                 AttachProxiedHlsTimeline(request);
                             request.Headers.Clear();
+                            NormalizeAudioExtensionDemuxer(request, contentType);
                             return request;
                         }
                     }
                     else if (request.Kind == PlaybackKind.Vod && HlsManifest.IsMediaPlaylist(master))
                     {
-                        request.HasFixedVideoTrack = !request.IsMusic;
+                        request.HasFixedVideoTrack = !request.IsMusic && !request.AudioExtensionVideo;
                         var probeAudio = site != null && GiriVodProvider.Supports(site) && GiriVodProvider.IsMediaOrigin(payload.FinalUri);
                         var probeColor = request.ColorKind == VideoColorKind.Unknown && (colorRestoration || nativeAdvanced || clarityEnhancement);
                         if (!forDownload && !request.IsMusic && probeAudio && useHttpProxy && HlsPlaylistCleaner.IsClosedVod(master) &&
@@ -542,6 +569,7 @@ public sealed class PlaybackResolver(AppServices services)
                         request.Url = services.Cloud.ProxyMedia(new CloudPlayResult(payload.FinalUri.AbsoluteUri, headers,
                             DashManifest.ContentType), selected);
                         request.Headers.Clear();
+                        NormalizeAudioExtensionDemuxer(request, DashManifest.ContentType);
                         return request;
                     }
                 }
@@ -550,7 +578,8 @@ public sealed class PlaybackResolver(AppServices services)
                 throw new NotSupportedException($"该线路未提供 {quality.Name}。");
         }
 
-        request.IsMusic |= AudioMedia.IsAudio(request.Url) || AudioMedia.IsAudioType(contentType);
+        if (!request.AudioExtensionVideo)
+            request.IsMusic |= AudioMedia.IsAudio(request.Url) || AudioMedia.IsAudioType(contentType);
         request.IsDiscImage |= IsoMediaReader.IsIsoPath(request.Url) ||
             string.Equals(contentType, "application/x-iso9660-image", StringComparison.OrdinalIgnoreCase);
         if (!forDownload && request.Kind == PlaybackKind.Vod && !request.IsMusic && !request.IsDiscImage &&
@@ -562,7 +591,8 @@ public sealed class PlaybackResolver(AppServices services)
         }
         if (Uri.TryCreate(request.Url, UriKind.Absolute, out var mediaUri) && mediaUri.Scheme is "https" or "http")
         {
-            request.HasFixedVideoTrack |= !request.UsesProviderVideoHeights && IsSingleVideoFile(mediaUri, contentType);
+            if (!request.AudioExtensionVideo)
+                request.HasFixedVideoTrack |= !request.UsesProviderVideoHeights && IsSingleVideoFile(mediaUri, contentType);
             ProxyTracks(request, mediaUri);
             // Use Windows' HTTPS transport for live feeds as well as providers that require it.
             var liveHttps = request.Kind == PlaybackKind.Live && mediaUri.Scheme == "https" && !mediaUri.IsLoopback;
@@ -575,13 +605,14 @@ public sealed class PlaybackResolver(AppServices services)
             {
                 AttachProxiedHlsTimeline(request);
                 request.Headers.Clear();
+                NormalizeAudioExtensionDemuxer(request, contentType);
                 return request;
             }
             var cleanHls = isHls && !forDownload && !string.Equals(
                 await services.Database.GetSettingAsync(HlsPlaylistCleaner.SettingKey, token), "false", StringComparison.OrdinalIgnoreCase);
             if (closedHls != null && !unwrapPngHlsSegments && !PreserveHlsTimeline(request, forDownload))
                 AdjustHlsResume(request, mediaUri, closedHls, cleanHls);
-            var needsAudioType = AudioMedia.IsAudioType(contentType) && !AudioMedia.IsAudio(request.Url);
+            var needsAudioType = !request.AudioExtensionVideo && AudioMedia.IsAudioType(contentType) && !AudioMedia.IsAudio(request.Url);
             var prefetchVideo = !forDownload && request.Kind == PlaybackKind.Vod && !request.IsMusic && !request.IsDiscImage &&
                 !mediaUri.IsLoopback && !isHls && !DashManifest.IsPlaylist(request.Url, contentType) &&
                 IsSingleVideoFile(mediaUri, contentType) && SourceHttpClient.IsPublicHttpAddress(mediaUri) &&
@@ -592,7 +623,7 @@ public sealed class PlaybackResolver(AppServices services)
                 request.Url = services.Cloud.ProxyMedia(new CloudPlayResult(request.Url, new Dictionary<string, string>(request.Headers), contentType)
                 {
                     UnwrapPngHlsSegments = unwrapPngHlsSegments,
-                    UseBoundedRanges = prefetchVideo || AudioMedia.IsAudioType(contentType) && request.Kind == PlaybackKind.Vod
+                    UseBoundedRanges = prefetchVideo || !request.AudioExtensionVideo && AudioMedia.IsAudioType(contentType) && request.Kind == PlaybackKind.Vod
                 }, closedHls, isLive: request.Kind == PlaybackKind.Live && request.LiveReplayFrom is null,
                     preserveTimeline: PreserveHlsTimeline(request, forDownload));
                 if (probePrefetchedAudio && closedHls != null)
@@ -616,7 +647,14 @@ public sealed class PlaybackResolver(AppServices services)
                 HlsVodTimeline.Read(closedHls) is { } timeline)
                 request.HlsVodTimelineProvider = () => timeline;
         }
+        NormalizeAudioExtensionDemuxer(request, contentType);
         return request;
+    }
+
+    internal static void NormalizeAudioExtensionDemuxer(PlaybackRequest request, string? contentType = null)
+    {
+        if (request.AudioExtensionVideo && PlayerService.IsAdaptivePlaylistStream(request, contentType))
+            request.UseAvformatDemuxer = false;
     }
 
     // A one-rendition VOD is sometimes reissued with the intermissions at different

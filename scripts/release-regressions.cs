@@ -98,6 +98,12 @@ if (args.Contains("--preferences-only",StringComparer.Ordinal))
     Console.WriteLine($"{checks} preference, comment and search checks passed");
     return;
 }
+if (args.Contains("--audio-extension-video-only", StringComparer.Ordinal))
+{
+    await AudioExtensionVideoRegressions.RunAsync(Check);
+    Console.WriteLine($"{checks} audio-extension video checks passed");
+    return;
+}
 var database = new DatabaseService();
 if (args.Contains("--shader-only", StringComparer.Ordinal))
 {

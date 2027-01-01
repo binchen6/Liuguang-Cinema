@@ -66,7 +66,7 @@ public sealed partial class PlayerService : IDisposable
     internal static int DecoderThreads(PlaybackRequest request, bool hardware, int processors, double rate)
     {
         processors = Math.Max(1, processors);
-        if (request.IsMusic) return 1;
+        if (request.IsMusic && !request.AudioExtensionVideo) return 1;
         // Avoid queuing a second frame-thread behind a D3D11VA surface
         // on a high-rate, independently clocked video track.
         if (hardware && PreferSplitClock(request)) return 1;
@@ -1049,7 +1049,7 @@ public sealed partial class PlayerService : IDisposable
         _videoHeight = 0;
         _nextVideoInfoCheckMs = 0;
         _videoInfoTrackId = -1;
-        _audioOnly = request.IsMusic;
+        _audioOnly = request.IsMusic && !request.AudioExtensionVideo;
         _audioOnlyReads = 0;
         _audioDisabledByUser = noOutput || tracks?.Audio?.Id < 0;
         _lastStableAudioTrack = tracks?.Audio?.Id >= 0 ? tracks.Audio : null;
@@ -1098,7 +1098,7 @@ public sealed partial class PlayerService : IDisposable
             if (_startTimeOptionSet)
                 media.AddOption(FormattableString.Invariant($":start-time={request.StartPositionMs / 1000d:F3}"));
             if (tracks?.Paused == true) media.AddOption(":start-paused");
-            if (request.IsMusic) media.AddOption(":no-video");
+            if (request.IsMusic && !request.AudioExtensionVideo) media.AddOption(":no-video");
             if (noOutput) media.AddOption(":no-audio");
             else if (request.Has48KhzSbr) media.AddOption(":avcodec-options={ar=48000}");
             var hardware = HardwareDecoding && !request.ForceSoftwareDecoding;
@@ -1152,8 +1152,10 @@ public sealed partial class PlayerService : IDisposable
             }
             // Use the same demuxer before and after a supported split-track
             // recovery. Preserve native metadata on HDR, DV and other sources.
-            if (!isIso && (request.UseAvformatDemuxer || PreferSplitClock(request) ||
-                _startTimeOptionSet && PreferMp4ResumeDemuxer(request)))
+            var candidateAvformat = ShouldUseAudioExtensionAvformat(request);
+            var allowAvformat = !request.AudioExtensionVideo || candidateAvformat;
+            if (!isIso && (allowAvformat && (request.UseAvformatDemuxer || request.AudioExtensionVideo) ||
+                PreferSplitClock(request) || _startTimeOptionSet && PreferMp4ResumeDemuxer(request)))
                 media.AddOption(":demux=avformat");
             // The local library already matched the stem and language tags.
             // VLC directory guessing can select a neighboring episode.
@@ -1175,7 +1177,7 @@ public sealed partial class PlayerService : IDisposable
                 if (key.Equals("User-Agent", StringComparison.OrdinalIgnoreCase)) media.AddOption($":http-user-agent={value}");
                 else if (key.Equals("Referer", StringComparison.OrdinalIgnoreCase) || key.Equals("Referrer", StringComparison.OrdinalIgnoreCase)) media.AddOption($":http-referrer={value}");
             }
-            if (prepared.NeedsAvformat) media.AddOption(":demux=avformat");
+            if (prepared.NeedsAvformat && !request.AudioExtensionVideo) media.AddOption(":demux=avformat");
             player.Buffering += OnBuffering;
             ApplyGeometryCore(player);
             if (!noOutput)
@@ -1387,12 +1389,13 @@ public sealed partial class PlayerService : IDisposable
             }
             else
             {
-                var hasDeclaredVideo = CurrentRequest?.Kind != PlaybackKind.Vod ||
+                var hasDeclaredVideo = CurrentRequest?.AudioExtensionVideo != true &&
+                    (CurrentRequest?.Kind != PlaybackKind.Vod ||
                     CurrentRequest?.AudioTracks.Count > 0 ||
                     CurrentRequest?.AvailableVideoHeights is { Count: > 0 } ||
                     CurrentRequest?.AvailableQualities?.Any(q => q.Height > 0) == true ||
                     CurrentRequest?.ColorKind is not (null or VideoColorKind.Unknown) ||
-                    _mediaPlayer.VideoTrack >= 0;
+                    _mediaPlayer.VideoTrack >= 0);
                 if (ShouldConfirmAudioOnly(hasDeclaredVideo,
                     allTracks.Any(track => track.TrackType == TrackType.Audio),
                     allTracks.Any(track => track.TrackType == TrackType.Video), _mediaPlayer.Time, ++_audioOnlyReads))
@@ -2217,13 +2220,22 @@ public sealed partial class PlayerService : IDisposable
         return disabledByUser ? new PlaybackTrack(-1, null) : lastStable;
     }
 
+    internal static bool IsAdaptivePlaylistStream(PlaybackRequest request, string? contentType = null) =>
+        request.UsesNativeAdaptiveBitrate ||
+        HlsManifest.IsPlaylist(request.Url, contentType) ||
+        DashManifest.IsPlaylist(request.Url, contentType);
+
+    internal static bool ShouldUseAudioExtensionAvformat(PlaybackRequest request, string? contentType = null) =>
+        request.AudioExtensionVideo && request.Kind == PlaybackKind.Vod && !request.IsDiscImage &&
+        request.Magnet is null && !IsAdaptivePlaylistStream(request, contentType);
+
     internal static bool ShouldProbeTracklessVideo(PlaybackRequest request, bool isLoopbackProxy)
     {
-        if (request.Kind != PlaybackKind.Vod || request.IsMusic || request.IsDiscImage ||
+        if (request.Kind != PlaybackKind.Vod || (request.IsMusic && !request.AudioExtensionVideo) || request.IsDiscImage ||
             IsoMediaReader.IsIsoPath(request.Url) || request.Magnet is not null ||
-            request.IsIncomingCast || request.AudioTracks.Count > 0 || isLoopbackProxy)
+            request.IsIncomingCast || request.AudioTracks.Count > 0 || isLoopbackProxy && !request.AudioExtensionVideo)
             return false;
-        if (request.UsesNativeAdaptiveBitrate ||
+        if (IsAdaptivePlaylistStream(request) ||
             request.Url.Contains(".m3u8", StringComparison.OrdinalIgnoreCase) ||
             request.Url.Contains(".mpd", StringComparison.OrdinalIgnoreCase))
             return false;

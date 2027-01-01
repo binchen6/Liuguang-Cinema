@@ -336,30 +336,7 @@ internal sealed class LinkSession(Stream stream, CancellationToken lifetime, Lin
             if (op == "play" && response.String("error") == "episode-expired")
                 throw new SiteUnavailableException("手机上的分集已过期，请重新打开详情。","link-episode-expired");
             if (response.String("error").Length != 0)
-                throw Unavailable(response.String("error") switch
-                {
-                    "bili-verification" => "请在手机的「站点解析深度联动」中完成 B 站验证，再回来重试。若提示已过期，请重新发起原操作。",
-                    "bili-local" => "请在手机上打开原站点，核对本站的 B 站授权并完成人工验证后重试。",
-                    "bili-expired" => "手机上的 B 站登录已失效，请在手机重新登录并核对本站授权后重试。",
-                    "bili-denied" => "手机当前的 B 站账号没有这项权限，请在手机核对账号和内容权限，或更换可用的线路。",
-                    "unsupported" => "手机暂时无法读取这个站点，请在手机上检查仓库和目录权限。",
-                    "timeout" => "手机读取超时，请检查站点网络后重试。",
-                    "network" => "手机访问站点时网络异常，请检查手机网络或稍后重试。",
-                    "expired" => op == "action" ? "菜单或授权已过期，请重新打开本站。" : "站点或分集已过期，请刷新当前页面。",
-                    "media" when Bluetooth => "这条线路依赖手机取流。请改用数据线或局域网，并在手机为本站允许媒体转发。",
-                    "media" when !SupportsRange(hash) => "请在手机仓库管理中为本站允许媒体转发，或改选公开线路。",
-                    "media" => "当前媒体无法按分段文件转发，请在手机播放或更换线路。",
-                    "interaction" => "请在手机首页点顶部站点名，选同一仓库和站点，完成扫码或确认后回电脑刷新本站。",
-                    "interaction-permission" => "请在手机「片源管理」展开仓库，核对本站的「允许电脑交互」。没有该选项时请在手机本站操作。",
-                    "confirmation" => "此操作需要先勾选确认，不能自动执行。",
-                    "phone" => "请在手机首页点顶部站点名，选同一仓库和站点，完成账号输入或原生窗口操作。核对结果后回电脑刷新本站，避免重复提交。",
-                    "large" => "站点单页数据过大，请换一个分类或缩小搜索范围。",
-                    "permission" => "手机未授予读取权限，请在手机上允许后重试。",
-                    "debug" => "手机数据线调试未授权或已断开，请核对 USB 调试授权。",
-                    "bluetooth" => "手机蓝牙未就绪，请重新配对或切换连接方式。",
-                    "certificate" => "证书校验失败，请重新核对绑定关系。",
-                    _ => "手机未能读取目录，请先在手机上检查该站点。"
-                });
+                throw Unavailable(ErrorMessage(response.String("error"), op, Bluetooth, SupportsRange(hash)));
             if (!response.TryGetProperty("data",out var payload) || payload.ValueKind != JsonValueKind.Object)
                 throw Unavailable("手机未返回有效数据，请重新打开本站。");
             return payload;
@@ -378,6 +355,68 @@ internal sealed class LinkSession(Stream stream, CancellationToken lifetime, Lin
             if (held) _capacity.Release();
         }
     }
+
+    internal static string ErrorMessage(string code, string op = "home", bool bluetooth = false, bool supportsRange = false) => code switch
+    {
+        "bili-verification" => "请在手机的「站点解析深度联动」中完成 B 站验证，再回来重试。若提示已过期，请重新发起原操作。",
+        "bili-local" => "请在手机上打开原站点，核对本站的 B 站授权并完成人工验证后重试。",
+        "bili-expired" => "手机上的 B 站登录已失效，请在手机重新登录并核对本站授权后重试。",
+        "bili-denied" => "手机当前的 B 站账号没有这项权限，请在手机核对账号和内容权限，或更换可用的线路。",
+        "unsupported" => "该站点不支持电脑端的这项操作，请在手机上打开本站完成操作，或换用支持该功能的站点。",
+        "site-read-failed" => "手机读取本站内容失败，请在手机上打开本站查看具体提示，检查目录、登录状态或刷新页面。",
+        "read-failed" => "手机处理本次请求时出现异常，请在手机上打开本站重试；若持续出现请检查目录组件版本。",
+        "not-shared" => "手机尚未允许共享本站，或共享已关闭，请在手机「站点解析深度联动」中开启本站共享。",
+        "untrusted" => "手机上的目录组件尚未核对授权或已变更，请先在手机上核对并启用该组件后重试。",
+        "changed" => "手机上的站点、组件或账号状态已变化，请刷新当前页面或重新打开本站后重试。",
+        "missing-search" => "此组件没有实现搜索，请在手机上使用分类浏览，或换用支持搜索的站点。",
+        "empty-search" => "站点搜索没有返回数据，请在手机上重试、调整关键词或更换站点。",
+        "missing-player" => "此组件没有实现播放解析，当前分集也没有可用直链，请在手机上检查线路或更换来源。",
+        "proxy-only" => "此组件只提供内置代理，没有可供电脑直接播放的地址，请在手机播放或更换支持直链的线路。",
+        "empty-player" => "站点播放接口未返回内容，请在手机上检查线路或原站授权状态。",
+        "guarded-player" => "站点未返回播放信息，请在手机上核对原站授权后再重试。",
+        "dir-pipe-empty" => "手机目录进程未返回内容，请重新打开本站或检查组件版本。",
+        "dir-process" => "手机目录组件进程已中断，请稍后重试或检查组件版本。",
+        "dir-init-interrupted" => "手机组件初始化时进程中断，已停止自动重试，请在手机上刷新仓库或检查组件版本。",
+        "dir-transport" => "手机目录网络会话已结束，请重新打开本站或刷新当前页面。",
+        "dir-starting" => "手机站点组件仍在初始化，请稍后刷新本站。",
+        "dir-update" => "手机站点组件加载失败，请在手机上检查网络或刷新仓库。",
+        "dir-verification" => "手机站点尚未完成验证，请在手机上检查网络后刷新。",
+        "dir-provider-dependency" => "手机站点调用的组件缺失，请在手机上刷新仓库或更新组件。",
+        "dir-archive" => "手机组件文件不完整，或没有可用的 Android 目录，请在手机上重新核对组件。",
+        "dir-native" => "手机目录原生库加载失败，请在手机诊断信息中核对当前组件。",
+        "dir-native-abi" => "手机组件原生库与当前手机架构不一致，需要对应 ABI 的组件版本。",
+        "dir-native-conflict" => "手机原生库被另一目录加载器占用，请在手机上重新打开本站建立目录会话。",
+        "dir-native-version" => "手机组件包含多个无法区分的同名原生库，请在手机上核对组件版本与依赖。",
+        "dir-native-missing" => "手机组件未提供所需的原生库，请在手机上核对完整组件及依赖。",
+        "dir-native-dependency" => "手机原生库缺少依赖库或符号，请在手机上更新完整组件。",
+        "dir-native-jni" => "手机原生库与组件接口不一致，请在手机上核对配套组件版本。",
+        "dir-native-namespace" => "手机原生库请求了系统不允许访问的依赖，无法在手机上加载此组件。",
+        "dir-native-format" => "手机原生库格式不受当前手机系统支持，需要适配当前系统的组件版本。",
+        "dir-storage" => "手机目录需要单独的文件缓存空间，请在手机上允许文件访问权限后重试。",
+        "dir-permission" => "手机组件依赖的权限在当前环境不可用，请在手机上检查权限设置或更换站点。",
+        "dir-missing" => "手机此版本组件没有匹配的站点入口，请在手机上刷新仓库。",
+        "dir-dependency" => "手机目录依赖的类不完整，请在手机上检查或更新组件版本。",
+        "dir-contract" => "手机站点接口与当前手机应用版本不匹配，请更新手机应用或目录组件。",
+        "dir-network" => "手机站点未返回数据，请检查手机网络或在手机上更换线路后重试。",
+        "dir-init" => "手机目录组件初始化失败，请在手机上核对组件版本或切换站点。",
+        "dir-parameter" => "手机站点初始化参数不可用，请在手机上刷新仓库后重试。",
+        "timeout" => "手机读取超时，请检查站点网络后重试。",
+        "network" => "手机访问站点时网络异常，请检查手机网络或稍后重试。",
+        "expired" => op == "action" ? "菜单或授权已过期，请重新打开本站。" : "站点或分集已过期，请刷新当前页面。",
+        "media" when bluetooth => "这条线路依赖手机取流。请改用数据线或局域网，并在手机为本站允许媒体转发。",
+        "media" when !supportsRange => "请在手机「站点解析深度联动」或「片源管理」为本站允许媒体转发，或改选公开线路。",
+        "media" => "当前媒体无法按分段文件转发，请在手机播放或更换线路。",
+        "interaction" => "请在手机首页点顶部站点名，选同一仓库和站点，完成扫码或确认后回电脑刷新本站。",
+        "interaction-permission" => "请在手机「站点解析深度联动」统一允许电脑交互，或在「片源管理」核对本站的「允许电脑交互」。没有该选项时请在手机本站操作。",
+        "confirmation" => "此操作需要先勾选确认，不能自动执行。",
+        "phone" => "请在手机首页点顶部站点名，选同一仓库和站点，完成账号输入或原生窗口操作。核对结果后回电脑刷新本站，避免重复提交。",
+        "large" => "站点单页数据过大，请换一个分类或缩小搜索范围。",
+        "permission" => "手机未授予读取权限，请在手机上允许后重试。",
+        "debug" => "手机数据线调试未授权或已断开，请核对 USB 调试授权。",
+        "bluetooth" => "手机蓝牙未就绪，请重新配对或切换连接方式。",
+        "certificate" => "证书校验失败，请重新核对绑定关系。",
+        _ => "手机未能完成本次读取，请在手机上打开该站点核对状态后重试。"
+    };
 
     private async Task CancelAsync(long id)
     {

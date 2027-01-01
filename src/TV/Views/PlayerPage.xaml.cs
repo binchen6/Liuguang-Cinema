@@ -1444,6 +1444,8 @@ public sealed partial class PlayerPage : Page, IDisposable
         var sidecars = ViewModel.Sidecars;
         BuildTracks(SubtitleTracks, ViewModel.SubtitleTracks, player.SubtitleTrack, id => _ = ViewModel.SelectTrackAsync(true, id),
             selectedCloud is not null || ViewModel.SelectedSidecar != null, cloudTracks.Count > 0 || sidecars.Count>0);
+        AudioExtensionVideoItem.Visibility = ViewModel.CanToggleAudioExtensionVideo ? Visibility.Visible : Visibility.Collapsed;
+        AudioExtensionVideoItem.IsChecked = ViewModel.AudioExtensionVideoActive;
         BuildSidecars(sidecars);
         if (cloudTracks.Count > 0)
         {
@@ -1555,6 +1557,22 @@ public sealed partial class PlayerPage : Page, IDisposable
         PlayerOnlySeparator.Visibility = playerOnlyVis;
         PlayerOnlySettingsItem.Visibility = playerOnlyVis;
         OpenMainAppItem.Visibility = playerOnlyVis;
+    }
+
+    private async void OnAudioExtensionVideoClick(object sender, RoutedEventArgs e)
+    {
+        if (sender is not ToggleMenuFlyoutItem item) return;
+        PlaybackOptionsFlyout.Hide();
+        var enabled = item.IsChecked;
+        try
+        {
+            await ViewModel.SetAudioExtensionVideoAsync(enabled);
+            if (IsLoaded) ShowOsd(enabled ? "本剧集按视频解析" : "本剧集按音频播放");
+        }
+        catch (Exception ex) when (ex is not OperationCanceledException)
+        {
+            if (IsLoaded) ShowOsd("切换音视频模式失败：" + ex.Message);
+        }
     }
 
     private void AdjustAudioSync(long deltaMs)

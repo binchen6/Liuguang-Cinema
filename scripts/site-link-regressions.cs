@@ -1323,6 +1323,38 @@ internal static class SiteLinkRegressions
         return unused;
     }
 
+    private static void CheckPhoneErrorMessages(Action<bool,string> check)
+    {
+        const string legacy = "手机暂时无法读取这个站点，请在手机上检查仓库和目录权限。";
+        var dirCodes = new[] { "dir-pipe-empty","dir-process","dir-init-interrupted","dir-transport","dir-starting","dir-update",
+            "dir-verification","dir-provider-dependency","dir-archive","dir-native","dir-native-abi","dir-native-conflict",
+            "dir-native-version","dir-native-missing","dir-native-dependency","dir-native-jni","dir-native-namespace","dir-native-format",
+            "dir-storage","dir-permission","dir-missing","dir-dependency","dir-contract","dir-network","dir-init","dir-parameter","dir-query" };
+        var gapCodes = new[] { "missing-search","empty-search","missing-player","proxy-only","empty-player","guarded-player" };
+        var genericCodes = new[] { "site-read-failed","read-failed","not-shared","untrusted","changed" };
+        var mapped = dirCodes.Concat(gapCodes).Concat(genericCodes).Concat(new[] { "unsupported" })
+            .Select(code => LinkSession.ErrorMessage(code)).ToList();
+        check(dirCodes.Length == 27 && mapped.Distinct(StringComparer.Ordinal).Count() == mapped.Count &&
+            mapped.All(text => text.Length >= 12 && text != legacy && !text.Contains("手机暂时无法读取这个站点")),
+            "Each directory fault, gap and generic read failure has distinct non-misleading desktop guidance");
+        check(LinkSession.ErrorMessage("unsupported").Contains("不支持电脑端的这项操作") &&
+            LinkSession.ErrorMessage("not-shared").Contains("尚未允许共享本站") &&
+            LinkSession.ErrorMessage("untrusted").Contains("目录组件尚未核对授权") &&
+            LinkSession.ErrorMessage("site-read-failed").Contains("打开本站查看具体提示") &&
+            LinkSession.ErrorMessage("read-failed").Contains("目录组件版本") &&
+            LinkSession.ErrorMessage("dir-storage").Contains("文件访问权限") &&
+            LinkSession.ErrorMessage("dir-native-abi").Contains("架构不一致") &&
+            LinkSession.ErrorMessage("proxy-only").Contains("内置代理"),
+            "Specific phone codes map to actionable Chinese explanations");
+        var secretCode = "token=secret /storage/秘密";
+        var fallback = LinkSession.ErrorMessage(secretCode);
+        check(!fallback.Contains("token=secret") && !fallback.Contains("storage") &&
+            LinkSession.ErrorMessage("expired","action") != LinkSession.ErrorMessage("expired","home") &&
+            LinkSession.ErrorMessage("media","play",bluetooth:true) != LinkSession.ErrorMessage("media","play",false,false) &&
+            LinkSession.ErrorMessage("media","play",false,false) != LinkSession.ErrorMessage("media","play",false,true),
+            "Unknown or malicious codes never echo wire text and context variants remain intact");
+    }
+
     public static async Task RunAsync(Action<bool,string> check)
     {
         var peerDirectory = Environment.GetEnvironmentVariable("CINEMA_LINK_TEST_DIR");
@@ -1388,6 +1420,7 @@ internal static class SiteLinkRegressions
         if (device) link.SetScopes(LinkScope.All);
         else if (peerDirectory != null) link.SetScopes(LinkScope.History);
         check(!link.Enabled && !link.Connected && !router.CanSearch(Site), "Link is opt-in and desktop limits remain intact");
+        CheckPhoneErrorMessages(check);
         check(!LinkIdentity.Eligible(new SiteUnavailableException("", "external-code-disabled")) &&
             !LinkIdentity.Eligible(new SiteUnavailableException("", "missing-site-api")), "A disabled local runtime and a missing API never enable local external code");
         check(LinkCatalog.PublicUrl("http://localhost/a.mp4") == "" && LinkCatalog.PublicUrl("http://10.0.0.8/a.mp4") == "" &&
@@ -1861,6 +1894,35 @@ internal static class SiteLinkRegressions
                     throw new InvalidOperationException("Invalid accompanying audio reached playback");
                 }
                 catch (SiteUnavailableException) { }
+            }
+            var wireErrors = new Dictionary<string,string>
+            {
+                ["dir-network"] = LinkSession.ErrorMessage("dir-network"),
+                ["dir-permission"] = LinkSession.ErrorMessage("dir-permission"),
+                ["dir-storage"] = LinkSession.ErrorMessage("dir-storage"),
+                ["missing-search"] = LinkSession.ErrorMessage("missing-search"),
+                ["empty-search"] = LinkSession.ErrorMessage("empty-search"),
+                ["site-read-failed"] = LinkSession.ErrorMessage("site-read-failed"),
+                ["read-failed"] = LinkSession.ErrorMessage("read-failed"),
+                ["not-shared"] = LinkSession.ErrorMessage("not-shared"),
+                ["untrusted"] = LinkSession.ErrorMessage("untrusted"),
+                ["changed"] = LinkSession.ErrorMessage("changed"),
+                ["unsupported"] = LinkSession.ErrorMessage("unsupported")
+            };
+            foreach (var pair in wireErrors)
+            {
+                var attempt = router.GetHomeAsync(Site, token);
+                var question = await LinkWire.ReadAsync(tls, token);
+                check(question.String("op") == "home", "Error mapping query uses the linked home operation");
+                await LinkWire.WriteAsync(tls, new { kind = "result", id = question.GetProperty("id").GetInt64(),
+                    hash = Hash, error = pair.Key }, token);
+                try { await attempt; check(false, "Phone error code must fail home read: " + pair.Key); }
+                catch (SiteUnavailableException failure)
+                {
+                    check(failure.Message == pair.Value && failure.Cause == pair.Value &&
+                        failure.Reason == "android-link-unavailable" && !failure.Message.Contains(pair.Key),
+                        "Phone wire error surfaces accurate desktop guidance without raw code: " + pair.Key);
+                }
             }
             var unfinished = router.GetHomeAsync(Site, token);
             _ = await LinkWire.ReadAsync(tls, token);

@@ -6,6 +6,7 @@ param(
     [switch]$RepositoryAdaptationOnly,
     [switch]$DesktopOnly,
     [switch]$PreferencesOnly,
+    [switch]$AudioExtensionVideoOnly,
     [switch]$WidgetsOnly,
     [switch]$VerifyWidgetNetwork,
     [switch]$VerifyCastDiscovery,
@@ -30,7 +31,7 @@ if ($WidgetModule -and !$WidgetPath) { throw '-WidgetModule requires -WidgetPath
 if ($WidgetPath) {
     if ($VerifyDefaultService -or $RepositoryAdaptationOnly -or $PreferencesOnly -or $DesktopOnly -or $WidgetsOnly -or
         $VerifyWidgetNetwork -or $VerifyCastDiscovery -or $VerifyPublishedWidgets -or $ShaderOnly -or $VerifyPython -or
-        $VerifyBundledRuntimes -or $PlaybackStressMedia -or $DecodeToMemory) {
+        $VerifyBundledRuntimes -or $PlaybackStressMedia -or $DecodeToMemory -or $AudioExtensionVideoOnly) {
         throw 'Run -WidgetPath separately from regression checks.'
     }
     $source = Get-Item -LiteralPath $WidgetPath
@@ -67,28 +68,23 @@ try {
     $assembly = Join-Path $app ('TV.ReleaseRegression.' + [Guid]::NewGuid().ToString('N') + '.dll')
     $responseFile = Join-Path $profile 'compile.rsp'
     $regressionExitCode = 1
+    $regressionSources = @(
+        'release-regressions.cs', 'playback-stability-regressions.cs', 'av-clock-regressions.cs',
+        'repository-adaptation-regressions.cs', 'site-link-regressions.cs', 'progress-sync-regressions.cs',
+        'cloud-share-regressions.cs', 'cloud-directory-paging-regressions.cs', 'webdav-range-regressions.cs',
+        'uz-video-regressions.cs', 'comment-regressions.cs', 'search-regressions.cs', 'desktop-regressions.cs',
+        'widget-regressions.cs', 'casting-regressions.cs', 'debug-regressions.cs', 'amns-native-regressions.cs',
+        'shader-regressions.cs', 'audio-extension-video-regressions.cs')
+    if ($AudioExtensionVideoOnly) {
+        $regressionSources = @(
+            'audio-extension-video-entry.cs', 'audio-extension-video-regressions.cs', 'playback-stability-regressions.cs')
+    }
     @('/nologo', '/target:exe', '/nullable:enable', '/langversion:latest',
         ('/out:"{0}"' -f $testBuild), ('/reference:"{0}/TV.dll"' -f $app), ('/reference:"{0}/LibVLCSharp.dll"' -f $app),
         ('/reference:"{0}/Microsoft.Windows.SDK.NET.dll"' -f $app), ('/reference:"{0}/WinRT.Runtime.dll"' -f $app),
         ('/reference:"{0}/CommunityToolkit.Mvvm.dll"' -f $app)) +
-        $references + $torrentReferences + $shaderReferences + ('"{0}/release-regressions.cs"' -f $PSScriptRoot) +
-        ('"{0}/playback-stability-regressions.cs"' -f $PSScriptRoot) +
-        ('"{0}/av-clock-regressions.cs"' -f $PSScriptRoot) +
-        ('"{0}/repository-adaptation-regressions.cs"' -f $PSScriptRoot) +
-        ('"{0}/site-link-regressions.cs"' -f $PSScriptRoot) +
-        ('"{0}/progress-sync-regressions.cs"' -f $PSScriptRoot) +
-        ('"{0}/cloud-share-regressions.cs"' -f $PSScriptRoot) +
-        ('"{0}/cloud-directory-paging-regressions.cs"' -f $PSScriptRoot) +
-        ('"{0}/webdav-range-regressions.cs"' -f $PSScriptRoot) +
-        ('"{0}/uz-video-regressions.cs"' -f $PSScriptRoot) +
-        ('"{0}/comment-regressions.cs"' -f $PSScriptRoot) +
-        ('"{0}/search-regressions.cs"' -f $PSScriptRoot) +
-        ('"{0}/desktop-regressions.cs"' -f $PSScriptRoot) +
-        ('"{0}/widget-regressions.cs"' -f $PSScriptRoot) +
-        ('"{0}/casting-regressions.cs"' -f $PSScriptRoot) +
-        ('"{0}/debug-regressions.cs"' -f $PSScriptRoot) +
-        ('"{0}/amns-native-regressions.cs"' -f $PSScriptRoot) +
-        ('"{0}/shader-regressions.cs"' -f $PSScriptRoot) |
+        $references + $torrentReferences + $shaderReferences +
+        ($regressionSources | ForEach-Object { '"{0}"' -f (Join-Path $PSScriptRoot $_) }) |
         Set-Content -LiteralPath $responseFile -Encoding utf8
     & "$PSScriptRoot/Build-RegressionTool.ps1" -Tool release -Dotnet $dotnet -Compiler (Join-Path $dotnetHome "sdk/$sdk/Roslyn/bincore/csc.dll") -ResponseFile $responseFile -OutputFile $testBuild
     [IO.File]::Copy($testBuild, $assembly, $false)
@@ -107,6 +103,7 @@ try {
         if ($RepositoryAdaptationOnly) { $launchArgs += '--repository-adaptation-only' }
         if ($DesktopOnly) { $launchArgs += '--desktop-only' }
         if ($PreferencesOnly) { $launchArgs += '--preferences-only' }
+        if ($AudioExtensionVideoOnly) { $launchArgs += '--audio-extension-video-only' }
         if ($WidgetsOnly) { $launchArgs += '--widgets-only' }
         if ($VerifyCastDiscovery) { $launchArgs += '--verify-cast-discovery' }
         if ($VerifyWidgetNetwork) { $launchArgs += '--widget-network' }

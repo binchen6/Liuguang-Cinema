@@ -325,6 +325,8 @@
                                     <MenuFlyoutSeparator />
                                     <MenuFlyoutSubItem x:Name="AudioTracks" Text="音轨" />
                                     <MenuFlyoutSubItem x:Name="SubtitleTracks" Text="字幕轨道" />
+                                    <ToggleMenuFlyoutItem x:Name="AudioExtensionVideoItem" Text="音乐后缀按视频解析（本剧集）"
+                                                          Visibility="Collapsed" Click="OnAudioExtensionVideoClick" />
                                     <MenuFlyoutItem Text="字幕设置与时间轴…" Click="OnSubtitleSettingsClick" />
                                     <MenuFlyoutSubItem Text="AI 智能字幕">
                                         <MenuFlyoutItem Text="AI 自动生成字幕" Click="OnAiGenerateSubtitleClick"

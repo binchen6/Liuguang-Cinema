@@ -1,6 +1,7 @@
 using TV.Controls;
 using TV.Models;
 using TV.Services;
+using TV.Services.Metadata;
 using TV.Services.Vod.Native;
 using TV.Services.Link;
 using Microsoft.UI.Xaml.Automation;
@@ -128,7 +129,7 @@ public sealed partial class DetailPage : Page
         FilmTitle.FontSize = AppTypography.Scale * (width switch { < 500 => 26, < 680 => 30, < 960 => 36, _ => 42 });
         Synopsis.MaxLines = width < 550 ? 2 : 3;
         Synopsis.LineHeight = Math.Max(24, 24 * AppTypography.Scale);
-        Byline.MaxWidth = Math.Max(50, DetailInfo.MaxWidth - (string.IsNullOrWhiteSpace(_observed?.Detail?.Rating) ? 0 : 95));
+        Byline.MaxWidth = Math.Max(50, DetailInfo.MaxWidth - (string.IsNullOrWhiteSpace(_observed?.DetailRating) ? 0 : 95));
     }
 
     private void OnPlaylistResize(object sender, SizeChangedEventArgs args) => ResizeChapters();
@@ -620,10 +621,21 @@ public sealed partial class DetailPage : Page
             panel.Children.Add(block);
         }
         var labels = OverviewLabels(_observed.SelectedCard?.SourceSite, item);
-        Add(labels.Description, item.Description);
+        var tmdb = _observed.TmdbOverlay;
+        Add("类型", TmdbService.GenresText(tmdb, 8));
+        if (string.IsNullOrWhiteSpace(item.Description))
+            Add(labels.Description, tmdb?.Overview ?? string.Empty);
+        else
+        {
+            Add(labels.Description, item.Description);
+            if (!string.IsNullOrWhiteSpace(tmdb?.Overview) &&
+                !string.Equals(item.Description.Trim(), tmdb.Overview.Trim(), StringComparison.Ordinal))
+                Add("TMDB 简介", tmdb.Overview);
+        }
         Add(labels.Director, item.Director);
         if (labels.Actor != labels.Director || item.Actor != item.Director)
             Add(labels.Actor, item.Actor);
+        Add("TMDB 演员", TmdbService.CastRolesText(tmdb));
         var dialog = new ContentDialog { Title = item.Name, CloseButtonText = "关闭",
             Content = new ScrollViewer { MaxHeight = Math.Max(120, ActualHeight * .61), Padding = new Thickness(0, 0, 16, 0), Content = panel } };
         try { await DialogKit.ShowAsync(DialogKit.Configure(dialog, XamlRoot, ActualTheme, maxWidth: 700)); }
