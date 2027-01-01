@@ -150,7 +150,7 @@
 ### 保留边界（按用户决定不阻塞本次发版）
 
 - `MANAGE_EXTERNAL_STORAGE` 测试遇到仓库上游 NPE，未形成完整权限闭环，用户要求跳过有上游问题的站点，权限已恢复 allow。
-- 内置扫码 `t0/t1/t2` 延时分段未测；搜索预测默认开关与 TV 拼音预测增强留到下一版。
+- 内置扫码 `t0/t1/t2` 延时分段未测；搜索预测默认开启与 TV 拼音/九键优化已在 3.3.1 实现并回归，见 [3.3.1 发版说明](../../releases/release-3.3.1.md)。
 - 小米 15 Pro 已断开，真实双手机同步与 OEM 物理超级岛由用户发布后自测；HyperOS 的 `PT72H` 默认超时和 `promotedAllowed=false` 如实保留，不宣称物理 Live Update 已验证。
 - 仓库 7 SELinux `Runtime.exec` / 缺 `Douban2`、仓库 8 `Connection reset`、仓库 3 个别 `dir-permission`、仓库 5/6 上游 JSON 异常继续作为外部限制记录。
 
