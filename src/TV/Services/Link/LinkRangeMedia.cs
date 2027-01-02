@@ -207,11 +207,14 @@ internal sealed class LinkRangeInput : MediaInput
 
     private bool Active => !_disposed && !_stop.IsCancellationRequested && _source.Active;
 
-    private static long Align(long position) => position / LinkRangeMedia.Window * LinkRangeMedia.Window;
+    private static long Align(long position)
+    {
+        if (position < LinkRangeMedia.Opening) return 0;
+        return LinkRangeMedia.Opening + ((position - LinkRangeMedia.Opening) / LinkRangeMedia.Window) * LinkRangeMedia.Window;
+    }
 
     public override bool Open(out ulong size)
     {
-        List<PendingFetch> launch;
         lock (_sync)
         {
             size = (ulong)_source.Size;
@@ -219,10 +222,7 @@ internal sealed class LinkRangeInput : MediaInput
             _cache.Clear();
             _cache.Add(new CacheEntry { Start = 0, Data = _source.First });
             _opened = Active;
-            launch = new List<PendingFetch>();
-            if (_opened) CollectPrefetchLocked(0, launch);
         }
-        Launch(launch);
         return _opened;
     }
 
@@ -249,7 +249,11 @@ internal sealed class LinkRangeInput : MediaInput
 
     private PendingFetch GetOrCreatePendingLocked(long key, bool lowPriority, List<PendingFetch> launch)
     {
-        if (_inflight.TryGetValue(key, out var existing)) return existing;
+        if (_inflight.TryGetValue(key, out var existing))
+        {
+            if (!lowPriority) existing.LowPriority = false;
+            return existing;
+        }
         var pending = new PendingFetch(key, lowPriority, _stop.Token);
         _inflight[key] = pending;
         launch.Add(pending);
@@ -258,10 +262,12 @@ internal sealed class LinkRangeInput : MediaInput
 
     private void CollectPrefetchLocked(long position, List<PendingFetch> launch)
     {
-        var current = Align(position);
-        for (var i = 1; i <= LookaheadCount; i++)
+        var firstTarget = position < LinkRangeMedia.Opening
+            ? LinkRangeMedia.Opening
+            : Align(position) + LinkRangeMedia.Window;
+        for (var i = 0; i < LookaheadCount; i++)
         {
-            var target = current + (long)i * LinkRangeMedia.Window;
+            var target = firstTarget + (long)i * LinkRangeMedia.Window;
             if (target >= _source.Size || _inflight.Count >= MaxInflight) break;
             if (FindCacheIndex(target) >= 0) continue;
             GetOrCreatePendingLocked(target, true, launch);
@@ -386,6 +392,10 @@ internal sealed class LinkRangeInput : MediaInput
                 if (ready >= 0) return ready;
             }
         }
+        catch (OperationCanceledException)
+        {
+            return -1;
+        }
         catch (Exception)
         {
             lock (_sync) DropPendingLocked();
@@ -413,12 +423,22 @@ internal sealed class LinkRangeInput : MediaInput
             _position = (long)offset;
             var minKeep = _position - LinkRangeMedia.Window;
             var maxKeep = _position + 4L * LinkRangeMedia.Window;
-            foreach (var pending in _inflight.Values)
+            List<long>? removeKeys = null;
+            foreach (var pair in _inflight)
             {
-                if (!pending.LowPriority) continue;
-                if (pending.Key + LinkRangeMedia.Window > minKeep && pending.Key < maxKeep) continue;
-                if (abandon == null) abandon = new List<CancellationTokenSource>();
+                var pending = pair.Value;
+                var containsTarget = _position >= pending.Key && _position < pending.Key + LinkRangeMedia.Window;
+                var keepPrefetch = pending.LowPriority &&
+                    pending.Key + LinkRangeMedia.Window > minKeep && pending.Key < maxKeep;
+                if (containsTarget || keepPrefetch) continue;
+                abandon ??= new List<CancellationTokenSource>();
                 abandon.Add(pending.Cancellation);
+                removeKeys ??= new List<long>();
+                removeKeys.Add(pair.Key);
+            }
+            if (removeKeys != null)
+            {
+                foreach (var k in removeKeys) _inflight.Remove(k);
             }
         }
         if (abandon != null) foreach (var cancellation in abandon) CancelQuietly(cancellation);

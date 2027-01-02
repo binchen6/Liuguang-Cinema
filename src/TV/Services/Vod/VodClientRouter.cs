@@ -44,7 +44,21 @@ public sealed class VodClientRouter : IDisposable
     private static readonly TimeSpan DetailCacheLifetime = TimeSpan.FromMinutes(4);
     private static readonly TimeSpan LinkedDetailCacheLifetime = TimeSpan.FromMinutes(3);
 
-    private sealed record CapabilityKey(object? Session, int SitesVersion, bool? ExternalCatalogs, int Generation);
+    private sealed record CapabilityKey(
+        object? Session,
+        int SitesVersion,
+        bool? ExternalCatalogs,
+        int Generation,
+        int Type,
+        int? Searchable,
+        SourceTool Tool,
+        string Key,
+        string Api,
+        string Jar,
+        string? DesktopApi,
+        string RepositoryUrl,
+        string LocalLinkIdentity,
+        string? ExtRaw);
     private sealed class CapabilityEntry
     {
         internal readonly object Sync = new();
@@ -180,7 +194,22 @@ public sealed class VodClientRouter : IDisposable
     private CapabilityKey CurrentCapabilityKey(SourceSite site)
     {
         var session = Phone?.CurrentSession is { Ready: true } active ? active : null;
-        return new CapabilityKey(session, session?.SitesVersion ?? 0, ExternalCatalogsEnabled?.Invoke(), CatalogRevision(site));
+        var extRaw = site.Ext.ValueKind == JsonValueKind.Undefined ? null : site.Ext.GetRawText();
+        return new CapabilityKey(
+            session,
+            session?.SitesVersion ?? 0,
+            ExternalCatalogsEnabled?.Invoke(),
+            CatalogRevision(site),
+            site.Type,
+            site.Searchable,
+            site.Tool,
+            site.Key,
+            site.Api,
+            site.EffectiveJar,
+            site.DesktopApi,
+            site.RepositoryUrl,
+            site.LocalLinkIdentity,
+            extRaw);
     }
 
     private string DescribeCatalog(SourceSite site, out SiteUnavailableException? notice)
@@ -836,15 +865,19 @@ public sealed class VodClientRouter : IDisposable
         if (Phone?.CurrentSession is not { Ready: true } session) throw LinkSession.Unavailable();
         var siteDigest = LinkIdentity.Digest(site);
         var linkedCard = card?.LinkedCard;
-        var key = new LinkedDetailKey(session.CatalogStamp, siteDigest, id, linkedCard);
-        if (TryGetLinkedDetail(key, session, site, siteDigest, linkedCard, out var hit)) return hit!;
+        // Interactive/folder browse cards carry ephemeral handles and can return live auth/QR challenges;
+        // never serve them from cache. Only cache regular movie details with playable routes.
+        var cacheable = linkedCard is null;
+        var key = cacheable ? new LinkedDetailKey(session.CatalogStamp, siteDigest, id, null) : null;
+        if (key is not null && TryGetLinkedDetail(key, session, site, siteDigest, null, out var hit)) return hit!;
 
         var pending = _detailReads.GetOrCreateValue(site);
         var pendingKey = $"linked|{RuntimeHelpers.GetHashCode(session.CatalogStamp).ToString("x", System.Globalization.CultureInfo.InvariantCulture)}|{id}|{linkedCard}";
         var raw = await SharedRequests.ReadAsync(pending, pendingKey, async ct =>
             (await Phone!.ReadAsync(site, "detail", id, 1, null, ct, card).ConfigureAwait(false)).List.Single(), token).ConfigureAwait(false);
         token.ThrowIfCancellationRequested();
-        if (ReferenceEquals(Phone.CurrentSession, session) && ReferenceEquals(raw.LinkedCatalogSession, session.CatalogStamp) &&
+        if (key is not null && !raw.LinkedAction && !string.IsNullOrWhiteSpace(raw.PlayUrl) &&
+            ReferenceEquals(Phone.CurrentSession, session) && ReferenceEquals(raw.LinkedCatalogSession, session.CatalogStamp) &&
             raw.LinkedSiteDigest == siteDigest)
         {
             var now = DateTimeOffset.UtcNow;

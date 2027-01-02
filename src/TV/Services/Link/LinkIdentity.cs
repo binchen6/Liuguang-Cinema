@@ -16,10 +16,47 @@ internal static class LinkIdentity
         or "native-crypto-unverified" or "desktop-adapter-unavailable" or "pack-unadaptable" or "pack-info-only"
         or "amns-tsty-signature" or "amns-hxq-signature" or "amns-hema-session" or "android-link-unavailable";
 
-    private static readonly ConditionalWeakTable<SourceSite, string> Digests = new();
+    private sealed record DigestCacheEntry(
+        SourceTool Tool,
+        string Key,
+        string Api,
+        string RepositoryUrl,
+        string LocalLinkIdentity,
+        string RepositoryKey,
+        int Type,
+        string EffectiveJar,
+        string? PlayUrl,
+        string? ExtRaw,
+        string? HeaderRaw,
+        string Digest);
 
-    public static string Digest(SourceSite site) =>
-        Digests.GetValue(site, static s => ComputeDigest(s));
+    private static readonly ConditionalWeakTable<SourceSite, DigestCacheEntry> Digests = new();
+
+    public static string Digest(SourceSite site)
+    {
+        var extRaw = site.Ext.ValueKind == JsonValueKind.Undefined ? null : site.Ext.GetRawText();
+        var headerRaw = site.Header.ValueKind == JsonValueKind.Undefined ? null : site.Header.GetRawText();
+        var jar = site.EffectiveJar;
+        if (Digests.TryGetValue(site, out var cached) &&
+            cached.Tool == site.Tool &&
+            cached.Type == site.Type &&
+            string.Equals(cached.Key, site.Key, StringComparison.Ordinal) &&
+            string.Equals(cached.Api, site.Api, StringComparison.Ordinal) &&
+            string.Equals(cached.RepositoryUrl, site.RepositoryUrl, StringComparison.Ordinal) &&
+            string.Equals(cached.LocalLinkIdentity, site.LocalLinkIdentity, StringComparison.Ordinal) &&
+            string.Equals(cached.RepositoryKey, site.RepositoryKey, StringComparison.Ordinal) &&
+            string.Equals(cached.EffectiveJar, jar, StringComparison.Ordinal) &&
+            string.Equals(cached.PlayUrl, site.PlayUrl, StringComparison.Ordinal) &&
+            string.Equals(cached.ExtRaw, extRaw, StringComparison.Ordinal) &&
+            string.Equals(cached.HeaderRaw, headerRaw, StringComparison.Ordinal))
+            return cached.Digest;
+
+        var computed = ComputeDigest(site);
+        Digests.AddOrUpdate(site, new DigestCacheEntry(
+            site.Tool, site.Key, site.Api, site.RepositoryUrl, site.LocalLinkIdentity,
+            site.RepositoryKey, site.Type, jar, site.PlayUrl, extRaw, headerRaw, computed));
+        return computed;
+    }
 
     private static string ComputeDigest(SourceSite site)
     {
