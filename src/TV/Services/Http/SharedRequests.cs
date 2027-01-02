@@ -7,29 +7,35 @@ internal static class SharedRequests
     private sealed class Slot : IDisposable
     {
         internal readonly CancellationTokenSource Cancellation = new();
+        internal readonly bool Cancellable;
         internal int Readers;
         internal int Attached;
         internal bool Completed;
         internal bool Cancelling;
+
+        internal Slot(bool cancellable) => Cancellable = cancellable;
 
         public void Dispose() => Cancellation.Dispose();
     }
 
     private static readonly ConcurrentDictionary<object, Slot> Active = new();
 
-    // The entry lives until the work completes or its last waiter stops reading.
     // Start the factory only after GetOrAdd publishes the Lazy value.
     internal static Task<T> ReadAsync<T>(ConcurrentDictionary<string, Lazy<Task<T>>> pending,
         string key, Func<Task<T>> factory, CancellationToken token = default) =>
-        ReadAsync(pending, key, _ => factory(), token);
+        ReadAsync(pending, key, _ => factory(), false, token);
 
-    internal static async Task<T> ReadAsync<T>(ConcurrentDictionary<string, Lazy<Task<T>>> pending,
-        string key, Func<CancellationToken, Task<T>> factory, CancellationToken token = default)
+    internal static Task<T> ReadAsync<T>(ConcurrentDictionary<string, Lazy<Task<T>>> pending,
+        string key, Func<CancellationToken, Task<T>> factory, CancellationToken token = default) =>
+        ReadAsync(pending, key, factory, true, token);
+
+    private static async Task<T> ReadAsync<T>(ConcurrentDictionary<string, Lazy<Task<T>>> pending,
+        string key, Func<CancellationToken, Task<T>> factory, bool cancellableFactory, CancellationToken token)
     {
         while (true)
         {
             token.ThrowIfCancellationRequested();
-            var slot = new Slot();
+            var slot = new Slot(cancellableFactory);
             var candidate = new Lazy<Task<T>>(() => RunAsync(factory, slot.Cancellation.Token),
                 LazyThreadSafetyMode.ExecutionAndPublication);
             Active[candidate] = slot;
@@ -72,8 +78,10 @@ internal static class SharedRequests
                 lock (readers)
                 {
                     readers.Readers--;
-                    if (readers.Readers == 0 && !readers.Completed && !readers.Cancelling)
+                    if (readers.Readers == 0 && !readers.Completed && !readers.Cancelling && readers.Cancellable)
                     {
+                        // Only cancellable factories release their pending slot on last-reader exit;
+                        // non-cancellable work stays joinable until it finishes naturally.
                         readers.Cancelling = true;
                         last = true;
                     }

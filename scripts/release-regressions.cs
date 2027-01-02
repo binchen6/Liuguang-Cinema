@@ -6522,6 +6522,117 @@ await RepositoryAdaptationRegressions.RunAsync(args[0], Check);
     Check(SubtitleFileCodec.Decode(gbBytes).Contains("流光影院中文字幕", StringComparison.Ordinal) &&
           SubtitleFileCodec.Decode(utf32Be) == "字幕OK",
         "SubtitleFileCodec decodes GB18030 and UTF-32BE BOM subtitles cleanly");
+    // 9. VodCardViewModel.HedgeFirstNonNullAsync must never spin on 1-URL or multi-URL cover completion
+    {
+        var singleHit = await TV.ViewModels.VodCardViewModel.HedgeFirstNonNullAsync(
+            ["https://example.invalid/one.jpg"],
+            (_, _) => Task.FromResult<string?>("bmp-1"),
+            TimeSpan.FromMilliseconds(50),
+            CancellationToken.None).WaitAsync(TimeSpan.FromSeconds(2));
+        Check(singleHit == "bmp-1", "HedgeFirstNonNullAsync returns immediately on single-URL cover hit");
+
+        var singleMiss = await TV.ViewModels.VodCardViewModel.HedgeFirstNonNullAsync(
+            ["https://example.invalid/miss.jpg"],
+            (_, _) => Task.FromResult<string?>(null),
+            TimeSpan.FromMilliseconds(50),
+            CancellationToken.None).WaitAsync(TimeSpan.FromSeconds(2));
+        Check(singleMiss is null, "HedgeFirstNonNullAsync terminates cleanly on single-URL null result");
+
+        var primaryCancelled = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
+        var hedged = await TV.ViewModels.VodCardViewModel.HedgeFirstNonNullAsync(
+            ["https://example.invalid/slow.jpg", "https://example.invalid/fast.jpg"],
+            async (url, ct) =>
+            {
+                if (url.Contains("slow"))
+                {
+                    try { await Task.Delay(Timeout.InfiniteTimeSpan, ct); }
+                    catch (OperationCanceledException) { primaryCancelled.TrySetResult(true); throw; }
+                }
+                return "bmp-fast";
+            },
+            TimeSpan.FromMilliseconds(40),
+            CancellationToken.None).WaitAsync(TimeSpan.FromSeconds(2));
+        Check(hedged == "bmp-fast" && await primaryCancelled.Task.WaitAsync(TimeSpan.FromSeconds(2)),
+            "HedgeFirstNonNullAsync hedges slow primary with fast secondary and cancels loser");
+
+        var fallbackAfterNull = await TV.ViewModels.VodCardViewModel.HedgeFirstNonNullAsync(
+            ["https://example.invalid/null.jpg", "https://example.invalid/ok.jpg"],
+            (url, _) => Task.FromResult<string?>(url.Contains("ok") ? "bmp-ok" : null),
+            TimeSpan.FromMilliseconds(50),
+            CancellationToken.None).WaitAsync(TimeSpan.FromSeconds(2));
+        Check(fallbackAfterNull == "bmp-ok",
+            "HedgeFirstNonNullAsync advances cleanly when primary returns null and all URLs finish");
+    }
+}
+
+// --- Precise rework regressions: BGRA channel order, non-cancellable shared requests, scope key matching ---
+{
+    var backdropType = Type.GetType("TV.Controls.LiquidBackdrop, TV", throwOnError: true)!;
+    var packMethod = backdropType.GetMethod("WritePremultipliedBgra", BindingFlags.Static | BindingFlags.Public | BindingFlags.NonPublic)!;
+    var rgbaFloats = new[] { 1f, 0.5f, 0f, 1f, 0.25f, 0.5f, 0.75f, 0.25f };
+    var bgraBytes = new byte[rgbaFloats.Length];
+    packMethod.Invoke(null, [rgbaFloats, bgraBytes]);
+    Check(bgraBytes[0] == 0 && bgraBytes[1] == 128 && bgraBytes[2] == 255 && bgraBytes[3] == 255 &&
+          bgraBytes[4] == 191 && bgraBytes[5] == 128 && bgraBytes[6] == 64 && bgraBytes[7] == 64,
+        "LiquidBackdrop writes premultiplied floats into WriteableBitmap BGRA byte order without swapping R/B");
+    var cacheField = backdropType.GetField("StaticGlowCache", BindingFlags.Static | BindingFlags.NonPublic);
+    Check(cacheField is not null && cacheField.FieldType.GetGenericArguments()[0].GetGenericArguments().Length == 3,
+        "LiquidBackdrop static glow cache key includes Light, Summer and HighContrast flags");
+}
+{
+    var ncPending = new ConcurrentDictionary<string, Lazy<Task<int>>>(StringComparer.Ordinal);
+    var ncSource = new TaskCompletionSource<int>(TaskCreationOptions.RunContinuationsAsynchronously);
+    var ncCalls = 0;
+    Task<int> NonCancellableFetch() { Interlocked.Increment(ref ncCalls); return ncSource.Task; }
+    using var ncCancel = new CancellationTokenSource();
+    var ncFirst = SharedRequests.ReadAsync(ncPending, "epg", NonCancellableFetch, ncCancel.Token);
+    ncCancel.Cancel();
+    await CheckThrows<OperationCanceledException>(() => ncFirst, "Non-cancellable SharedRequests overload still cancels the leaving reader wait");
+    var ncSecond = SharedRequests.ReadAsync(ncPending, "epg", NonCancellableFetch);
+    Check(ncCalls == 1 && ncPending.Count == 1,
+        "SharedRequests non-cancellable factory keeps its pending entry after last reader cancellation");
+    ncSource.SetResult(42);
+    Check(await ncSecond == 42 && ncCalls == 1,
+        "SharedRequests non-cancellable overload reuses the in-flight download for new readers");
+    var ncCleanDeadline = Environment.TickCount64 + 2000;
+    while (ncPending.Count > 0 && Environment.TickCount64 < ncCleanDeadline) await Task.Delay(10);
+    Check(ncPending.Count == 0, "SharedRequests non-cancellable pending entry is cleaned on natural completion");
+
+    var cPending = new ConcurrentDictionary<string, Lazy<Task<int>>>(StringComparer.Ordinal);
+    var cEntered = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
+    var cUnderlyingCancelled = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
+    using var cCancel = new CancellationTokenSource();
+    async Task<int> CancellableFetch(CancellationToken ct)
+    {
+        cEntered.TrySetResult(true);
+        try { await Task.Delay(Timeout.InfiniteTimeSpan, ct); }
+        catch (OperationCanceledException) { cUnderlyingCancelled.TrySetResult(true); throw; }
+        return 1;
+    }
+    var cReader = SharedRequests.ReadAsync(cPending, "search", CancellableFetch, cCancel.Token);
+    await cEntered.Task.WaitAsync(TimeSpan.FromSeconds(2));
+    cCancel.Cancel();
+    await CheckThrows<OperationCanceledException>(() => cReader, "Cancellable SharedRequests last reader wait is cancelled");
+    await cUnderlyingCancelled.Task.WaitAsync(TimeSpan.FromSeconds(2));
+    var cCleanDeadline = Environment.TickCount64 + 2000;
+    while (cPending.Count > 0 && Environment.TickCount64 < cCleanDeadline) await Task.Delay(10);
+    Check(cPending.Count == 0 && cUnderlyingCancelled.Task.IsCompletedSuccessfully,
+        "SharedRequests cancellable overload cancels underlying factory and removes pending slot on last reader exit");
+}
+{
+    var siteBefore = new SourceSite { Key = "scope-key", Name = "站点甲", Api = "https://example.invalid/api" };
+    var siteAfter = new SourceSite { Key = "scope-key", Name = "站点乙", Api = "https://example.invalid/api" };
+    var otherSite = new SourceSite { Key = "other-key", Name = "站点甲", Api = "https://example.invalid/api" };
+    Check(!ReferenceEquals(siteBefore, siteAfter) &&
+          TV.ViewModels.SearchViewModel.ScopeMatchesSite(siteBefore, siteAfter) &&
+          !TV.ViewModels.SearchViewModel.ScopeMatchesSite(siteAfter, otherSite) &&
+          TV.ViewModels.SearchViewModel.ScopeMatchesSite(null, siteAfter),
+        "SearchViewModel scope filtering matches SourceSite by ordinal Key across replaced instances");
+    var reusedScope = new TV.ViewModels.SearchScope(siteBefore.Name, siteBefore);
+    reusedScope.UpdateSite(siteAfter);
+    Check(ReferenceEquals(reusedScope.Site, siteAfter) && reusedScope.Name == "站点乙" &&
+          TV.ViewModels.SearchViewModel.ScopeMatchesSite(reusedScope.Site, siteAfter),
+        "SearchScope instance is reusable across same-Key SourceSite refreshes without resetting selection");
 }
 
 await DebugRegressions.RunAsync(args[0], Check);

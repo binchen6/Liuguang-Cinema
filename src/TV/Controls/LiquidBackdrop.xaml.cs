@@ -16,7 +16,7 @@ namespace TV.Controls;
 
 public sealed partial class LiquidBackdrop : UserControl
 {
-    private static readonly Dictionary<(bool Light, bool Summer), WriteableBitmap> StaticGlowCache = new();
+    private static readonly Dictionary<(bool Light, bool Summer, bool HighContrast), WriteableBitmap> StaticGlowCache = new();
     private readonly PointerEventHandler _moved;
     private readonly PointerEventHandler _exited;
     private FrameworkElement? _host;
@@ -53,7 +53,7 @@ public sealed partial class LiquidBackdrop : UserControl
     {
         try
         {
-            var key = (ActualTheme == ElementTheme.Light, ThemeResources.IsSummer);
+            var key = (ActualTheme == ElementTheme.Light, ThemeResources.IsSummer, ThemeResources.IsHighContrast);
             if (!StaticGlowCache.TryGetValue(key, out var bitmap))
             {
                 bitmap = BakeStaticGlow(key.Item1);
@@ -115,19 +115,25 @@ public sealed partial class LiquidBackdrop : UserControl
         }
 
         // Write premultiplied BGRA directly (WriteableBitmap pixel contract).
-        for (var i = 0; i < pixels.Length; i += 4)
-        {
-            srgbByte[i] = (byte)Math.Clamp(MathF.Round(pixels[i] * 255f), 0f, 255f);
-            srgbByte[i + 1] = (byte)Math.Clamp(MathF.Round(pixels[i + 1] * 255f), 0f, 255f);
-            srgbByte[i + 2] = (byte)Math.Clamp(MathF.Round(pixels[i + 2] * 255f), 0f, 255f);
-            srgbByte[i + 3] = (byte)Math.Clamp(MathF.Round(Math.Clamp(pixels[i + 3], 0f, 1f) * 255f), 0f, 255f);
-        }
+        WritePremultipliedBgra(pixels, srgbByte);
 
         var bitmap = new WriteableBitmap(size, size);
         using (var stream = bitmap.PixelBuffer.AsStream())
             stream.Write(srgbByte, 0, srgbByte.Length);
         bitmap.Invalidate();
         return bitmap;
+    }
+
+    internal static void WritePremultipliedBgra(float[] pixels, byte[] srgbByte)
+    {
+        // Input is R,G,B,A floats; WriteableBitmap expects premultiplied B,G,R,A bytes.
+        for (var i = 0; i < pixels.Length; i += 4)
+        {
+            srgbByte[i] = (byte)Math.Clamp(MathF.Round(pixels[i + 2] * 255f), 0f, 255f);
+            srgbByte[i + 1] = (byte)Math.Clamp(MathF.Round(pixels[i + 1] * 255f), 0f, 255f);
+            srgbByte[i + 2] = (byte)Math.Clamp(MathF.Round(pixels[i] * 255f), 0f, 255f);
+            srgbByte[i + 3] = (byte)Math.Clamp(MathF.Round(Math.Clamp(pixels[i + 3], 0f, 1f) * 255f), 0f, 255f);
+        }
     }
 
     private Color ResolveColor(string key)

@@ -13,11 +13,17 @@ $ErrorActionPreference = 'Stop'
 $root = (New-Item -ItemType Directory -Force -Path (Join-Path $OutputDirectory ([guid]::NewGuid().ToString('N')))).FullName
 $setup = (Resolve-Path -LiteralPath $InstallerPath).Path
 $baseSetup = (Resolve-Path -LiteralPath $BaseInstallerPath).Path
+Add-Type -AssemblyName System.IO.Compression.FileSystem
+function Get-FastSha256([string]$FilePath) {
+    $stream = [IO.File]::OpenRead($FilePath)
+    try { return [Convert]::ToHexString([Security.Cryptography.SHA256]::HashData($stream)) }
+    finally { $stream.Dispose() }
+}
 $expected = Join-Path $root 'expected'
-Expand-Archive -LiteralPath (Resolve-Path -LiteralPath $TargetPortableZip).Path -DestinationPath $expected
+[IO.Compression.ZipFile]::ExtractToDirectory((Resolve-Path -LiteralPath $TargetPortableZip).Path, $expected)
 $expectedHashes = @{}
 Get-ChildItem -LiteralPath $expected -Recurse -File | ForEach-Object {
-    $expectedHashes[$_.FullName.Substring($expected.Length + 1)] = (Get-FileHash -LiteralPath $_.FullName).Hash
+    $expectedHashes[$_.FullName.Substring($expected.Length + 1)] = Get-FastSha256 $_.FullName
 }
 if (-not $expectedHashes.ContainsKey('libvlc\win-x64\hrtfs\dodeca_and_7channel_3DSL_HRTF.sofa')) {
     throw 'The target portable package is missing the LibVLC HRTF data file.'
@@ -61,7 +67,7 @@ function Assert-Target([string]$Destination, [bool]$Installed) {
     foreach ($relative in $expectedHashes.Keys) {
         $path = Join-Path $Destination $relative
         if (-not (Test-Path -LiteralPath $path -PathType Leaf)) { throw "Missing installed file: $relative" }
-        if ((Get-FileHash -LiteralPath $path).Hash -ne $expectedHashes[$relative]) { throw "Installed file differs: $relative" }
+        if ((Get-FastSha256 $path) -ne $expectedHashes[$relative]) { throw "Installed file differs: $relative" }
     }
     if ((Test-Path -LiteralPath (Join-Path $Destination 'unins000.exe')) -ne ($Installed -and -not $PortableOnly)) {
         throw "Unexpected installation type at $Destination"

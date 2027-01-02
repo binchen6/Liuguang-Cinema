@@ -313,7 +313,7 @@ internal sealed class LinkSession(Stream stream, CancellationToken lifetime, Lin
 
     internal async Task<JsonElement> QueryAsync(string hash, string op, string value, int page,
         IReadOnlyDictionary<string, string>? filters, CancellationToken token, string? card = null, bool phoneEntry = false,
-        bool lowPriority = false)
+        bool lowPriority = false, Action? onRangeSent = null)
     {
         bool Available() => Supports(hash, op == "search") &&
             (op != "range" || SupportsRange(hash)) &&
@@ -339,16 +339,24 @@ internal sealed class LinkSession(Stream stream, CancellationToken lifetime, Lin
         if (phoneEntry && (page != 1 || filters is not { Count: 1 } || !LinkForm.CanSend(filters)))
             throw Unavailable("接力只允许发送本次确认，请重新打开本站。");
         using var timeout = CancellationTokenSource.CreateLinkedTokenSource(token, _stop.Token);
-        timeout.CancelAfter(TimeSpan.FromSeconds(phoneEntry ? 130 : op == "range" ? (Bluetooth ? 12 : 7) : Bluetooth ? 40 : 24));
+        var rangeOp = op == "range";
+        // Queue wait and wire transfer have separate clocks: range requests only start
+        // their 24s (LAN/USB/Wi-Fi) / 40s (BT) transfer budget once a gate slot is held.
+        if (!rangeOp)
+            timeout.CancelAfter(TimeSpan.FromSeconds(phoneEntry ? 130 : Bluetooth ? 40 : 24));
         var id = Interlocked.Increment(ref _sequence);
         var reply = new TaskCompletionSource<JsonElement>(TaskCreationOptions.RunContinuationsAsynchronously);
-        var rangeOp = op == "range";
         var held = false;
         try
         {
             if (rangeOp) await _rangeGate.AcquireAsync(lowPriority, timeout.Token).ConfigureAwait(false);
             else await _capacity.WaitAsync(timeout.Token).ConfigureAwait(false);
             held = true;
+            if (rangeOp)
+            {
+                timeout.CancelAfter(TimeSpan.FromSeconds(Bluetooth ? 40 : 24));
+                onRangeSent?.Invoke();
+            }
             _pending[id] = reply;
             object query = phoneEntry ? new { kind = "query", id, hash, op, value, page, filters, phoneEntry = true }
                 : card == null ? new { kind = "query", id, hash, op, value, page, filters }
@@ -545,7 +553,16 @@ internal sealed class LinkSession(Stream stream, CancellationToken lifetime, Lin
     internal void ReleaseResources()
     {
         Dispose();
-        // Like DatabaseService.Dispose, leave the semaphores and _stop undisposed for GC.
-        // They hold no WaitHandle, and in-flight SignalSync/QueryAsync/SendAsync must never see ODE.
+        // Dispose _stop asynchronously after in-flight continuations have stopped touching
+        // Lifetime tokens, so the parent lifetime source does not retain child registrations.
+        _ = Task.Run(async () =>
+        {
+            try
+            {
+                await Task.Delay(TimeSpan.FromSeconds(2)).ConfigureAwait(false);
+                _stop.Dispose();
+            }
+            catch (ObjectDisposedException) { }
+        });
     }
 }

@@ -22,6 +22,7 @@ internal sealed class LinkRangeMedia
     internal byte[] First { get; }
     internal long Size { get; }
     internal bool Active => _session.SupportsRange(_digest);
+    internal bool Bluetooth => _session.Bluetooth;
     internal CancellationToken Lifetime => _session.Lifetime;
 
     internal bool CanReconnect(PlaybackRequest request, LinkSession? next)
@@ -129,7 +130,7 @@ internal sealed class LinkRangeMedia
         return new LinkRangeInput(this);
     }
 
-    internal async Task<byte[]> ReadAsync(long offset, CancellationToken cancellation, bool lowPriority = false)
+    internal async Task<byte[]> ReadAsync(long offset, CancellationToken cancellation, bool lowPriority = false, Action? onSent = null)
     {
         var count = (int)Math.Min(Window, Size - offset);
         var fields = new Dictionary<string, string>
@@ -145,7 +146,7 @@ internal sealed class LinkRangeMedia
             try
             {
                 data = await _session.QueryAsync(_digest, "range", _handle, 1, fields, cancellation,
-                    lowPriority: lowPriority).ConfigureAwait(false);
+                    lowPriority: lowPriority, onRangeSent: onSent).ConfigureAwait(false);
             }
             catch (Exception ex) when (attempt == 0 && !cancellation.IsCancellationRequested && Active &&
                 (ex is SiteUnavailableException || ex is TimeoutException || ex is OperationCanceledException))
@@ -165,7 +166,6 @@ internal sealed class LinkRangeInput : MediaInput
 {
     private const int CacheCapacity = 12;
     private const int LookaheadCount = 3;
-    private const int MaxInflight = 4;
 
     private sealed class CacheEntry
     {
@@ -178,6 +178,7 @@ internal sealed class LinkRangeInput : MediaInput
     {
         internal long Key;
         internal bool LowPriority;
+        internal volatile bool Sent;
         internal readonly CancellationTokenSource Cancellation;
         internal readonly TaskCompletionSource<byte[]> Completion = new(TaskCreationOptions.RunContinuationsAsynchronously);
 
@@ -251,8 +252,16 @@ internal sealed class LinkRangeInput : MediaInput
     {
         if (_inflight.TryGetValue(key, out var existing))
         {
-            if (!lowPriority) existing.LowPriority = false;
-            return existing;
+            if (lowPriority || !existing.LowPriority) return existing;
+            if (existing.Sent)
+            {
+                // Already handed to the phone: join the in-flight request instead of duplicating it.
+                return existing;
+            }
+            // Still queued for a gate slot: retire the low-priority wait and requeue at demand priority.
+            existing.LowPriority = false;
+            CancelQuietly(existing.Cancellation);
+            _inflight.Remove(key);
         }
         var pending = new PendingFetch(key, lowPriority, _stop.Token);
         _inflight[key] = pending;
@@ -265,11 +274,13 @@ internal sealed class LinkRangeInput : MediaInput
         var firstTarget = position < LinkRangeMedia.Opening
             ? LinkRangeMedia.Opening
             : Align(position) + LinkRangeMedia.Window;
+        var maxPrefetch = _source.Bluetooth ? 1 : 2;
         for (var i = 0; i < LookaheadCount; i++)
         {
             var target = firstTarget + (long)i * LinkRangeMedia.Window;
-            if (target >= _source.Size || _inflight.Count >= MaxInflight) break;
-            if (FindCacheIndex(target) >= 0) continue;
+            if (target >= _source.Size) break;
+            if (FindCacheIndex(target) >= 0 || _inflight.ContainsKey(target)) continue;
+            if (_inflight.Values.Count(p => p.LowPriority) >= maxPrefetch) break;
             GetOrCreatePendingLocked(target, true, launch);
         }
     }
@@ -284,7 +295,8 @@ internal sealed class LinkRangeInput : MediaInput
         var key = pending.Key;
         try
         {
-            var data = await _source.ReadAsync(key, pending.Cancellation.Token, pending.LowPriority).ConfigureAwait(false);
+            var data = await _source.ReadAsync(key, pending.Cancellation.Token, pending.LowPriority,
+                () => pending.Sent = true).ConfigureAwait(false);
             lock (_sync)
             {
                 if (_inflight.TryGetValue(key, out var current) && ReferenceEquals(current, pending))
@@ -398,7 +410,8 @@ internal sealed class LinkRangeInput : MediaInput
         }
         catch (Exception)
         {
-            lock (_sync) DropPendingLocked();
+            // A single failed block already removed its own _inflight entry. Keep cached
+            // blocks and unrelated in-flight fetches alive instead of aborting the pool.
             return -1;
         }
     }

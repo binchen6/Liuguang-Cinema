@@ -575,6 +575,9 @@ public sealed partial class DanmakuOverlay : Canvas
         node.ScrollMotion = new(now, x, end, remaining);
         node.ScrollRunning = true;
         node.ScrollCompleted = false;
+        // Park the base value at the offscreen endpoint so the node never snaps back
+        // to its origin between animation completion and the next 50ms recycle tick.
+        node.Visual.Properties.InsertVector3("Translation", new((float)end, y, 0));
         node.Visual.StartAnimation("Translation", animation);
     }
 
@@ -642,6 +645,7 @@ public sealed partial class DanmakuOverlay : Canvas
     private void Recycle(int index)
     {
         var node = _active[index];
+        node.Root.Opacity = 0;
         if (node.Row<0)
         {
             _specialCount--;

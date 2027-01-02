@@ -1702,6 +1702,8 @@ public sealed partial class PlayerService : IDisposable
                     // Keep target and generation together until the seek can be issued.
                     if (pendingSeek is { } seek && _currentMedia is not null && _mediaPlayer is { } seekPlayer)
                     {
+                        var playbackGen = Volatile.Read(ref _playbackGeneration);
+                        var req = CurrentRequest;
                         // Let the old video queue drain before libvlc resets its clock.
                         // Never resume a user pause, even if it arrived during this wait.
                         // DrainForSeekAsync runs outside _nativeGate so UI ReadSnapshotAsync,
@@ -1725,6 +1727,8 @@ public sealed partial class PlayerService : IDisposable
                             }
                             if (!IsStopping && !_disposed && _currentMedia is not null &&
                                 ReferenceEquals(_mediaPlayer, seekPlayer) &&
+                                _playbackGeneration == playbackGen && ReferenceEquals(CurrentRequest, req) &&
+                                (_pendingSeek is not { } otherPending || otherPending.Generation == seek.Generation) &&
                                 seek.Generation == Volatile.Read(ref _seekGeneration))
                             {
                                 _pendingStartPosition = 0;
@@ -1747,7 +1751,8 @@ public sealed partial class PlayerService : IDisposable
                                     nativeGateHeld = true;
                                 }
                                 if (!_desiredPaused && !IsStopping && !_disposed &&
-                                    ReferenceEquals(_mediaPlayer, seekPlayer))
+                                    ReferenceEquals(_mediaPlayer, seekPlayer) &&
+                                    _playbackGeneration == playbackGen && ReferenceEquals(CurrentRequest, req))
                                 {
                                     try { seekPlayer.SetPause(false); }
                                     catch (Exception ex) when (ex is ObjectDisposedException or VLCException) { }

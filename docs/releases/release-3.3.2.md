@@ -1,5 +1,8 @@
 # 流光影院 Windows 3.3.2
 
+> [!WARNING]
+> **本版本已撤回为草稿，请改用 [Windows 3.3.3](release-3.3.3.md)**。3.3.2 在点播首页加载已导入仓库的海报卡片时，`VodCardViewModel.FetchCoverWithHedgeAsync` 单地址完成分支存在 `winner != any` 判定缺陷，会导致 UI 线程同步自旋未响应。已在 [Windows 3.3.3](release-3.3.3.md) 彻底修复并补齐自动化与实窗回归测试。
+
 本版将电脑端与安卓端版本号继续对齐到 **3.3.2**（Windows `Version` / `InformationalVersion` 为 `3.3.2`，程序集与文件版本为 `3.3.2.0`；Android `versionName` 为 `3.3.2`、`versionCode` 为 `30302`）。本版围绕双端深度代码审计缺陷清零、UI 质感与高帧率渲染管线降耗、仓库/搜索/详情/起播链路提速、跨端深度联动加固，以及 Android 全链路修复、三端布局与分形态动效、超级岛下载/更新通知与桌面双小部件一键添加全面升级。
 
 ## 电脑端更新

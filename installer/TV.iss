@@ -45,6 +45,7 @@ Compression=lzma2/fast
 LZMADictionarySize=4096
 LZMANumFastBytes=32
 LZMAUseSeparateProcess=yes
+LZMANumBlockThreads=4
 WizardStyle=modern
 ArchitecturesAllowed=x64compatible
 ArchitecturesInstallIn64BitMode=x64compatible

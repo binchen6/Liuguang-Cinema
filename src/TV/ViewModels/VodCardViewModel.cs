@@ -288,16 +288,30 @@ public sealed partial class VodCardViewModel : ObservableObject
 
     // Start primary immediately; if it hasn't answered in 1.2s (or fails early), start the next
     // candidate concurrently. First non-null bitmap wins and releases the remaining reader slots.
-    private async Task<BitmapImage?> FetchCoverWithHedgeAsync(List<string> urls, bool large, CancellationToken token)
+    private Task<BitmapImage?> FetchCoverWithHedgeAsync(List<string> urls, bool large, CancellationToken token) =>
+        HedgeFirstNonNullAsync(urls, (url, ct) => _services.Images.GetImageAsync(url, large, ct), TimeSpan.FromMilliseconds(1200), token);
+
+    internal static async Task<T?> HedgeFirstNonNullAsync<T>(
+        IReadOnlyList<string> urls,
+        Func<string, CancellationToken, Task<T?>> fetch,
+        TimeSpan hedgeDelay,
+        CancellationToken token) where T : class
     {
         if (urls.Count == 0) return null;
+        if (urls.Count == 1)
+        {
+            token.ThrowIfCancellationRequested();
+            try { return await fetch(urls[0], token); }
+            catch (OperationCanceledException) when (token.IsCancellationRequested) { throw; }
+            catch { return null; }
+        }
         using var linked = CancellationTokenSource.CreateLinkedTokenSource(token);
-        var pending = new List<Task<BitmapImage?>>(urls.Count);
+        var pending = new List<Task<T?>>(urls.Count);
         var started = 0;
         void LaunchNext()
         {
             if (started >= urls.Count) return;
-            pending.Add(_services.Images.GetImageAsync(urls[started++], large, linked.Token));
+            pending.Add(fetch(urls[started++], linked.Token));
         }
         LaunchNext();
         try
@@ -307,17 +321,26 @@ public sealed partial class VodCardViewModel : ObservableObject
                 token.ThrowIfCancellationRequested();
                 if (pending.Count == 0) { LaunchNext(); continue; }
                 var any = Task.WhenAny(pending);
-                Task winner = started < urls.Count
-                    ? await Task.WhenAny(any, Task.Delay(1200, token))
-                    : await any;
-                if (winner != any)
+                Task<T?> completed;
+                if (started < urls.Count)
                 {
-                    LaunchNext();
-                    continue;
+                    using var delayCts = CancellationTokenSource.CreateLinkedTokenSource(token);
+                    var delay = Task.Delay(hedgeDelay, delayCts.Token);
+                    var raced = await Task.WhenAny(any, delay);
+                    if (!ReferenceEquals(raced, any))
+                    {
+                        LaunchNext();
+                        continue;
+                    }
+                    delayCts.Cancel();
+                    completed = await any;
                 }
-                var completed = (Task<BitmapImage?>)await any;
+                else
+                {
+                    completed = await any;
+                }
                 pending.Remove(completed);
-                BitmapImage? image;
+                T? image;
                 try { image = await completed; }
                 catch (OperationCanceledException) when (token.IsCancellationRequested) { throw; }
                 catch { image = null; }

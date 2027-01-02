@@ -251,7 +251,6 @@ public sealed partial class ImageCacheService : IDisposable
             if (IsCoolingDown(url) || RecentlyFetched(url) != null || _pendingBytes.Contains(RequestKey(Interlocked.Read(ref _generation), url))) continue;
             next.Add(item);
         }
-        CancellationToken batchToken;
         lock (_memoryLock)
         {
             if (_disposed) return;
@@ -260,12 +259,18 @@ public sealed partial class ImageCacheService : IDisposable
             // New batch replaces the previous one and cancels its in-flight/queued prefetch readers.
             _prefetchBatchCts.Cancel();
             _prefetchBatchCts = new CancellationTokenSource();
-            batchToken = _prefetchBatchCts.Token;
-            while (_warming < Math.Min(4, _lookahead.Count))
-            {
-                _warming++;
-                _ = Task.Run(() => WarmAsync(batchToken));
-            }
+            EnsureWarmWorkersLocked();
+        }
+    }
+
+    private void EnsureWarmWorkersLocked()
+    {
+        if (_disposed || _lookahead.Count == 0) return;
+        var batchToken = _prefetchBatchCts.Token;
+        while (_warming < Math.Min(4, _lookahead.Count))
+        {
+            _warming++;
+            _ = Task.Run(() => WarmAsync(batchToken));
         }
     }
 
@@ -288,7 +293,11 @@ public sealed partial class ImageCacheService : IDisposable
         }
         finally
         {
-            lock (_memoryLock) _warming--;
+            lock (_memoryLock)
+            {
+                _warming--;
+                EnsureWarmWorkersLocked();
+            }
         }
     }
 

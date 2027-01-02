@@ -118,50 +118,75 @@ public sealed class SourceRecoveryService(AppServices services)
                             !ReferenceEquals(session,services.Vod.PhoneSession(site,search:true))) return;
                         var candidates = result.List
                             .Where(item => !item.LinkedTemporary && services.Vod.CurrentItem(site, item) && Matches(source, item, wanted))
-                            .Take(2).ToList();
+                            .Take(8).ToList();
                         using var detailRace = CancellationTokenSource.CreateLinkedTokenSource(deadline.Token);
+                        var queue = new Queue<VodItem>(candidates);
                         var pending = new List<Task<(VodItem Card, VodItem Detail)>>();
-                        foreach (var item in candidates)
+                        void FillWindow()
                         {
-                            if (services.Vod.HasSearchPlayback(site, item, revision))
+                            while (queue.Count > 0 && pending.Count < 2)
                             {
-                                pending.Add(Task.FromResult((item, item.Copy())));
-                                continue;
+                                var nextItem = queue.Dequeue();
+                                pending.Add(services.Vod.HasSearchPlayback(site, nextItem, revision)
+                                    ? Task.FromResult((nextItem, nextItem.Copy()))
+                                    : FetchCandidateDetailAsync(nextItem));
                             }
-                            pending.Add(FetchCandidateDetailAsync(item));
                         }
-                        while (pending.Count > 0)
+                        try
                         {
-                            var next = (await Task.WhenAny(pending).ConfigureAwait(false))!;
-                            pending.Remove(next);
-                            VodItem detail;
-                            try { (_, detail) = await next.ConfigureAwait(false); }
-                            catch (OperationCanceledException) when (detailRace.IsCancellationRequested) { continue; }
-                            catch (Exception ex) when (!cancellationToken.IsCancellationRequested &&
-                                ex is not SiteUnavailableException { IsPermanent: true }) { continue; }
-                            deadline.Token.ThrowIfCancellationRequested();
-                            if (revision != services.Vod.CatalogRevision(site) || !services.Vod.CurrentItem(site,detail) ||
-                                !ReferenceEquals(session,services.Vod.PhoneSession(site,search:true)))
+                            FillWindow();
+                            while (pending.Count > 0)
                             {
+                                var next = (await Task.WhenAny(pending).ConfigureAwait(false))!;
+                                pending.Remove(next);
+                                VodItem detail;
+                                try { (_, detail) = await next.ConfigureAwait(false); }
+                                catch (OperationCanceledException) when (detailRace.IsCancellationRequested && !cancellationToken.IsCancellationRequested)
+                                {
+                                    continue;
+                                }
+                                catch (Exception) when (!cancellationToken.IsCancellationRequested)
+                                {
+                                    FillWindow();
+                                    continue;
+                                }
+                                deadline.Token.ThrowIfCancellationRequested();
+                                if (revision != services.Vod.CatalogRevision(site) || !services.Vod.CurrentItem(site,detail) ||
+                                    !ReferenceEquals(session,services.Vod.PhoneSession(site,search:true)))
+                                    return;
+                                if (detail.LinkedAction || string.IsNullOrWhiteSpace(detail.PlayUrl))
+                                {
+                                    FillWindow();
+                                    continue;
+                                }
                                 detailRace.Cancel();
-                                return;
+                                detail.SiteKey = site.Key;
+                                detail.SiteName = site.Name;
+                                Link.LinkSync.BindLibraryItem(services,site,detail);
+                                if (string.IsNullOrWhiteSpace(detail.Picture)) detail.Picture = source.BestPicture;
+                                if (string.IsNullOrWhiteSpace(detail.Content)) detail.Content = source.Description;
+                                services.Vod.SeedDetailCache(site, detail);
+                                found.Add((detail, SearchScoring.Score(wanted, detail)));
+                                if (emittedSites.TryAdd(site.Key, 0))
+                                {
+                                    onCandidateFound?.Invoke(detail);
+                                    if (Interlocked.Increment(ref emittedCount) >= limit)
+                                        await earlyStop.CancelAsync().ConfigureAwait(false);
+                                }
+                                break;
                             }
-                            if (detail.LinkedAction || string.IsNullOrWhiteSpace(detail.PlayUrl)) continue;
-                            detailRace.Cancel();
-                            detail.SiteKey = site.Key;
-                            detail.SiteName = site.Name;
-                            Link.LinkSync.BindLibraryItem(services,site,detail);
-                            if (string.IsNullOrWhiteSpace(detail.Picture)) detail.Picture = source.BestPicture;
-                            if (string.IsNullOrWhiteSpace(detail.Content)) detail.Content = source.Description;
-                            services.Vod.SeedDetailCache(site, detail);
-                            found.Add((detail, SearchScoring.Score(wanted, detail)));
-                            if (emittedSites.TryAdd(site.Key, 0))
+                        }
+                        finally
+                        {
+                            // Cancel on every exit path (including IsPermanent/boundary exceptions)
+                            // and observe loser tasks so none faults unobserved.
+                            try { detailRace.Cancel(); } catch (ObjectDisposedException) { }
+                            if (pending.Count > 0)
                             {
-                                onCandidateFound?.Invoke(detail);
-                                if (Interlocked.Increment(ref emittedCount) >= limit)
-                                    await earlyStop.CancelAsync().ConfigureAwait(false);
+                                _ = Task.WhenAll(pending.ToArray()).ContinueWith(completed => { _ = completed.Exception; },
+                                    CancellationToken.None, TaskContinuationOptions.ExecuteSynchronously | TaskContinuationOptions.OnlyOnFaulted,
+                                    TaskScheduler.Default);
                             }
-                            break;
                         }
 
                         async Task<(VodItem, VodItem)> FetchCandidateDetailAsync(VodItem item) =>

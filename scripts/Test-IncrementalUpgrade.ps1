@@ -32,14 +32,21 @@ function Invoke-SilentInstaller($path, $directory, $log) {
     }
 }
 
+Add-Type -AssemblyName System.IO.Compression.FileSystem
+function Get-FastSha256([string]$FilePath) {
+    $stream = [IO.File]::OpenRead($FilePath)
+    try { return [Convert]::ToHexString([Security.Cryptography.SHA256]::HashData($stream)) }
+    finally { $stream.Dispose() }
+}
+
 $passed = $false
 try {
     $expected = Join-Path $output 'target'
-    Expand-Archive -LiteralPath $TargetPortableZip -DestinationPath $expected
+    [IO.Compression.ZipFile]::ExtractToDirectory((Resolve-Path -LiteralPath $TargetPortableZip).Path, $expected)
     $expectedPaths = @(Get-ChildItem -LiteralPath $expected -Recurse -File)
     $expectedHashes = @{}
     foreach ($file in $expectedPaths) {
-        $expectedHashes[$file.FullName.Substring($expected.Length + 1)] = (Get-FileHash -LiteralPath $file.FullName).Hash
+        $expectedHashes[$file.FullName.Substring($expected.Length + 1)] = Get-FastSha256 $file.FullName
     }
 
     $modes = @('portable')
@@ -49,19 +56,19 @@ try {
         if ($mode -eq 'installed') {
             Invoke-SilentInstaller $BaseInstallerPath $destination (Join-Path $output 'base-installed.log')
         } else {
-            Expand-Archive -LiteralPath $BasePortableZip -DestinationPath $destination
+            [IO.Compression.ZipFile]::ExtractToDirectory((Resolve-Path -LiteralPath $BasePortableZip).Path, $destination)
         }
         $baselineFiles = @(Get-ChildItem -LiteralPath $destination -Recurse -File)
         $userFile = Join-Path $destination 'user-created.txt'
         [IO.File]::WriteAllText($userFile,'保留用户文件')
-        $userHash = (Get-FileHash -LiteralPath $userFile).Hash
+        $userHash = Get-FastSha256 $userFile
         Invoke-SilentInstaller $InstallerPath $destination (Join-Path $output "incremental-$mode.log")
-        if ((Get-FileHash -LiteralPath $userFile).Hash -ne $userHash) { throw "$mode upgrade modified an unmanaged file." }
+        if ((Get-FastSha256 $userFile) -ne $userHash) { throw "$mode upgrade modified an unmanaged file." }
         $hasUninstaller = Test-Path -LiteralPath (Join-Path $destination 'unins000.exe')
         if ($hasUninstaller -ne ($mode -eq 'installed')) { throw "$mode upgrade changed installation type." }
         foreach ($relative in $expectedHashes.Keys) {
             $path = Join-Path $destination $relative
-            if ((Get-FileHash -LiteralPath $path).Hash -ne $expectedHashes[$relative]) {
+            if ((Get-FastSha256 $path) -ne $expectedHashes[$relative]) {
                 throw "$mode upgrade installed a different copy of $relative."
             }
         }

@@ -475,6 +475,7 @@ public sealed partial class PlayerViewModel : ObservableObject, IDisposable
         var previousIsLive = _isLive;
         var previousIsLocalFile = _isLocalFile;
         var previousIsMusicMode = IsMusicMode;
+        var previousRate = Rate;
         var previousMusicRequest = MusicRequest;
         var previousSelectedLine = SelectedLine;
         var previousSelectedEpisode = SelectedEpisode;
@@ -690,8 +691,8 @@ public sealed partial class PlayerViewModel : ObservableObject, IDisposable
                 // Commit point: new media is resolved and color choice confirmed. Only now
                 // release the previous playback in the canonical stop-before-release order.
                 if (!IsCurrentLoad(generation, token)) return;
-                committed = true;
                 await _services.StopPlayerAsync();
+                committed = true;
                 CustomVideoOutputDetached?.Invoke();
                 ReleaseMedia(previousResolved, media);
                 _resolvedMedia = null;
@@ -844,7 +845,7 @@ public sealed partial class PlayerViewModel : ObservableObject, IDisposable
         }
         finally
         {
-            if (deferPreviousStop && !committed && previousRequest is not null)
+            if (deferPreviousStop && !committed && previousRequest is not null && generation == _loadGeneration)
             {
                 // Never committed: the previous media was never stopped, so keep it playing
                 // and restore its timeline/playlist context for history and controls.
@@ -865,6 +866,7 @@ public sealed partial class PlayerViewModel : ObservableObject, IDisposable
                 IsPlaying = previousIsPlaying;
                 PlayPauseGlyph = previousIsPlaying ? "\uE769" : "\uE768";
                 IsMusicMode = previousIsMusicMode;
+                Rate = previousRate;
                 MusicRequest = previousMusicRequest;
                 HasPlaylist = previousRequest.Kind == PlaybackKind.Vod && previousRequest.Lines.Count > 0;
                 _suppressSelection = true;

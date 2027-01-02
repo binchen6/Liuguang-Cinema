@@ -493,7 +493,7 @@ public sealed class PlaybackResolver(AppServices services)
                         {
                             var snap = request.Copy();
                             var task = TryProbeHlsMediaInfoAsync(snap, selection.Playlist ?? master, payload.FinalUri,
-                                getHdrOutput, token, maxBudgetMs: 2500);
+                                getHdrOutput, token, maxBudgetMs: 2000);
                             await RunOptionalProbesAsync([(task, () => MergeProbeResult(request, snap))], token);
                         }
                         if (!forDownload && !request.IsMusic && request.Kind == PlaybackKind.Vod &&
@@ -543,7 +543,7 @@ public sealed class PlaybackResolver(AppServices services)
                         {
                             var snap = request.Copy();
                             var task = TryProbeHlsMediaInfoAsync(snap, master, payload.FinalUri, getHdrOutput, token,
-                                probeAudio, probeColor, maxBudgetMs: 2500);
+                                probeAudio, probeColor, maxBudgetMs: 2000);
                             await RunOptionalProbesAsync([(task, () => MergeProbeResult(request, snap))], token);
                         }
                         if (HlsPlaylistCleaner.IsClosedVod(master))
@@ -601,79 +601,91 @@ public sealed class PlaybackResolver(AppServices services)
         request.IsDiscImage |= IsoMediaReader.IsIsoPath(request.Url) ||
             string.Equals(contentType, "application/x-iso9660-image", StringComparison.OrdinalIgnoreCase);
         var alreadyProxiedSingleFile = false;
-        if (!forDownload && request.Kind == PlaybackKind.Vod && !request.IsMusic && !request.IsDiscImage &&
-            !request.UsesProviderVideoHeights && (request.MainVideoHeight <= 0 || request.ColorKind == VideoColorKind.Unknown) &&
-            Uri.TryCreate(request.Url, UriKind.Absolute, out var remoteMedia) && remoteMedia.Scheme is "http" or "https" &&
-            !remoteMedia.IsLoopback && IsSingleVideoFile(remoteMedia, contentType))
+        var createdProxyUrls = new List<string>();
+        try
         {
-            // Register the loopback proxy first, then probe through ProbeProxiedRangeAsync so head/tail
-            // ranges warm the same CloudBlockCache that playback will read from (no double download).
-            ProxyTracks(request, remoteMedia);
-            var boundedRanges = !request.AudioExtensionVideo && AudioMedia.IsAudioType(contentType) && request.Kind == PlaybackKind.Vod ||
-                SourceHttpClient.IsPublicHttpAddress(remoteMedia) &&
-                await PlaybackFeatures.IsEnabledAsync(services.Database, PlaybackFeatures.SmartPrefetchKey, token);
-            request.Url = services.Cloud.ProxyMedia(new CloudPlayResult(request.Url, new Dictionary<string, string>(request.Headers), contentType)
+            if (!forDownload && request.Kind == PlaybackKind.Vod && !request.IsMusic && !request.IsDiscImage &&
+                !request.UsesProviderVideoHeights && (request.MainVideoHeight <= 0 || request.ColorKind == VideoColorKind.Unknown) &&
+                Uri.TryCreate(request.Url, UriKind.Absolute, out var remoteMedia) && remoteMedia.Scheme is "http" or "https" &&
+                !remoteMedia.IsLoopback && IsSingleVideoFile(remoteMedia, contentType))
             {
-                UnwrapPngHlsSegments = unwrapPngHlsSegments,
-                UseBoundedRanges = boundedRanges
-            }, null, isLive: false, preserveTimeline: false);
-            request.Headers.Clear();
-            alreadyProxiedSingleFile = true;
-            var snap = request.Copy();
-            var probe = TryProbeLoopbackMediaInfoAsync(snap, getHdrOutput, token, maxBudgetMs: 1600);
-            await RunOptionalProbesAsync([(probe, () => MergeProbeResult(request, snap))], token);
-        }
-        if (Uri.TryCreate(request.Url, UriKind.Absolute, out var mediaUri) && mediaUri.Scheme is "https" or "http")
-        {
-            if (!request.AudioExtensionVideo)
-                request.HasFixedVideoTrack |= !request.UsesProviderVideoHeights && IsSingleVideoFile(mediaUri, contentType);
-            if (!alreadyProxiedSingleFile) ProxyTracks(request, mediaUri);
-            // Use Windows' HTTPS transport for live feeds as well as providers that require it.
-            var liveHttps = request.Kind == PlaybackKind.Live && mediaUri.Scheme == "https" && !mediaUri.IsLoopback;
-            var isHls = HlsManifest.IsPlaylist(request.Url, contentType);
-            // A closed playlist already served by this proxy owns its own resources,
-            // cancellation scope and seek timeline. Re-wrapping it would let
-            // lookahead and thumbnails compete with the decoder for a second cursor.
-            if (isHls && !forDownload && request.Kind == PlaybackKind.Vod && closedHls != null &&
-                mediaUri.IsLoopback && services.Cloud.OwnsMediaAddress(mediaUri))
-            {
-                AttachProxiedHlsTimeline(request);
-                request.Headers.Clear();
-                NormalizeAudioExtensionDemuxer(request, contentType);
-                return request;
-            }
-            var cleanHls = isHls && !forDownload && !string.Equals(
-                await services.Database.GetSettingAsync(HlsPlaylistCleaner.SettingKey, token), "false", StringComparison.OrdinalIgnoreCase);
-            if (closedHls != null && !unwrapPngHlsSegments && !PreserveHlsTimeline(request, forDownload))
-                AdjustHlsResume(request, mediaUri, closedHls, cleanHls);
-            var needsAudioType = !request.AudioExtensionVideo && AudioMedia.IsAudioType(contentType) && !AudioMedia.IsAudio(request.Url);
-            var prefetchVideo = !forDownload && request.Kind == PlaybackKind.Vod && !request.IsMusic && !request.IsDiscImage &&
-                !mediaUri.IsLoopback && !isHls && !DashManifest.IsPlaylist(request.Url, contentType) &&
-                IsSingleVideoFile(mediaUri, contentType) && SourceHttpClient.IsPublicHttpAddress(mediaUri) &&
-                await PlaybackFeatures.IsEnabledAsync(services.Database, PlaybackFeatures.SmartPrefetchKey, token);
-            if (!alreadyProxiedSingleFile && (useHttpProxy || prefetchVideo || liveHttps || MediaRequestHeaders.RequiresProxy(request.Headers) ||
-                cleanHls || needsAudioType || isHls && !HlsManifest.IsPlaylist(request.Url, null)))
-            {
+                // Register the loopback proxy first, then probe through ProbeProxiedRangeAsync so head/tail
+                // ranges warm the same CloudBlockCache that playback will read from (no double download).
+                ProxyTracks(request, remoteMedia);
+                var boundedRanges = !request.AudioExtensionVideo && AudioMedia.IsAudioType(contentType) && request.Kind == PlaybackKind.Vod ||
+                    SourceHttpClient.IsPublicHttpAddress(remoteMedia) &&
+                    await PlaybackFeatures.IsEnabledAsync(services.Database, PlaybackFeatures.SmartPrefetchKey, token);
                 request.Url = services.Cloud.ProxyMedia(new CloudPlayResult(request.Url, new Dictionary<string, string>(request.Headers), contentType)
                 {
                     UnwrapPngHlsSegments = unwrapPngHlsSegments,
-                    UseBoundedRanges = prefetchVideo || !request.AudioExtensionVideo && AudioMedia.IsAudioType(contentType) && request.Kind == PlaybackKind.Vod
-                }, closedHls, isLive: request.Kind == PlaybackKind.Live && request.LiveReplayFrom is null,
-                    preserveTimeline: PreserveHlsTimeline(request, forDownload));
-                if (probePrefetchedAudio && closedHls != null)
-                {
-                    var snap = request.Copy();
-                    var probe = ProbePrefetchedAudioAsync(snap, mediaUri, closedHls, probePrefetchedColor, getHdrOutput, token);
-                    await RunOptionalProbesAsync([(probe, () => MergeProbeResult(request, snap))], token);
-                    token.ThrowIfCancellationRequested();
-                }
+                    UseBoundedRanges = boundedRanges
+                }, null, isLive: false, preserveTimeline: false);
+                createdProxyUrls.Add(request.Url);
                 request.Headers.Clear();
-                if (isHls && request.Kind == PlaybackKind.Vod && !forDownload)
-                    AttachProxiedHlsTimeline(request);
+                alreadyProxiedSingleFile = true;
+                var snap = request.Copy();
+                var probe = TryProbeLoopbackMediaInfoAsync(snap, getHdrOutput, token, maxBudgetMs: 2000);
+                await RunOptionalProbesAsync([(probe, () => MergeProbeResult(request, snap))], token);
+                token.ThrowIfCancellationRequested();
             }
-            else if (isHls && request.Kind == PlaybackKind.Vod && !forDownload && closedHls is not null &&
-                HlsVodTimeline.Read(closedHls) is { } timeline)
-                request.HlsVodTimelineProvider = () => timeline;
+            if (Uri.TryCreate(request.Url, UriKind.Absolute, out var mediaUri) && mediaUri.Scheme is "https" or "http")
+            {
+                if (!request.AudioExtensionVideo)
+                    request.HasFixedVideoTrack |= !request.UsesProviderVideoHeights && IsSingleVideoFile(mediaUri, contentType);
+                if (!alreadyProxiedSingleFile) ProxyTracks(request, mediaUri);
+                // Use Windows' HTTPS transport for live feeds as well as providers that require it.
+                var liveHttps = request.Kind == PlaybackKind.Live && mediaUri.Scheme == "https" && !mediaUri.IsLoopback;
+                var isHls = HlsManifest.IsPlaylist(request.Url, contentType);
+                // A closed playlist already served by this proxy owns its own resources,
+                // cancellation scope and seek timeline. Re-wrapping it would let
+                // lookahead and thumbnails compete with the decoder for a second cursor.
+                if (isHls && !forDownload && request.Kind == PlaybackKind.Vod && closedHls != null &&
+                    mediaUri.IsLoopback && services.Cloud.OwnsMediaAddress(mediaUri))
+                {
+                    AttachProxiedHlsTimeline(request);
+                    request.Headers.Clear();
+                    NormalizeAudioExtensionDemuxer(request, contentType);
+                    return request;
+                }
+                var cleanHls = isHls && !forDownload && !string.Equals(
+                    await services.Database.GetSettingAsync(HlsPlaylistCleaner.SettingKey, token), "false", StringComparison.OrdinalIgnoreCase);
+                if (closedHls != null && !unwrapPngHlsSegments && !PreserveHlsTimeline(request, forDownload))
+                    AdjustHlsResume(request, mediaUri, closedHls, cleanHls);
+                var needsAudioType = !request.AudioExtensionVideo && AudioMedia.IsAudioType(contentType) && !AudioMedia.IsAudio(request.Url);
+                var prefetchVideo = !forDownload && request.Kind == PlaybackKind.Vod && !request.IsMusic && !request.IsDiscImage &&
+                    !mediaUri.IsLoopback && !isHls && !DashManifest.IsPlaylist(request.Url, contentType) &&
+                    IsSingleVideoFile(mediaUri, contentType) && SourceHttpClient.IsPublicHttpAddress(mediaUri) &&
+                    await PlaybackFeatures.IsEnabledAsync(services.Database, PlaybackFeatures.SmartPrefetchKey, token);
+                if (!alreadyProxiedSingleFile && (useHttpProxy || prefetchVideo || liveHttps || MediaRequestHeaders.RequiresProxy(request.Headers) ||
+                    cleanHls || needsAudioType || isHls && !HlsManifest.IsPlaylist(request.Url, null)))
+                {
+                    request.Url = services.Cloud.ProxyMedia(new CloudPlayResult(request.Url, new Dictionary<string, string>(request.Headers), contentType)
+                    {
+                        UnwrapPngHlsSegments = unwrapPngHlsSegments,
+                        UseBoundedRanges = prefetchVideo || !request.AudioExtensionVideo && AudioMedia.IsAudioType(contentType) && request.Kind == PlaybackKind.Vod
+                    }, closedHls, isLive: request.Kind == PlaybackKind.Live && request.LiveReplayFrom is null,
+                        preserveTimeline: PreserveHlsTimeline(request, forDownload));
+                    createdProxyUrls.Add(request.Url);
+                    if (probePrefetchedAudio && closedHls != null)
+                    {
+                        var snap = request.Copy();
+                        var probe = ProbePrefetchedAudioAsync(snap, mediaUri, closedHls, probePrefetchedColor, getHdrOutput, token);
+                        await RunOptionalProbesAsync([(probe, () => MergeProbeResult(request, snap))], token);
+                        token.ThrowIfCancellationRequested();
+                    }
+                    request.Headers.Clear();
+                    if (isHls && request.Kind == PlaybackKind.Vod && !forDownload)
+                        AttachProxiedHlsTimeline(request);
+                }
+                else if (isHls && request.Kind == PlaybackKind.Vod && !forDownload && closedHls is not null &&
+                    HlsVodTimeline.Read(closedHls) is { } timeline)
+                    request.HlsVodTimelineProvider = () => timeline;
+            }
+        }
+        catch
+        {
+            foreach (var proxyUrl in createdProxyUrls) services.Cloud.ReleaseMedia(proxyUrl);
+            throw;
         }
         NormalizeAudioExtensionDemuxer(request, contentType);
         return request;
@@ -991,11 +1003,11 @@ public sealed class PlaybackResolver(AppServices services)
         Func<CancellationToken, Task<bool>>? getHdrOutput, CancellationToken token)
     {
         using var budget = CancellationTokenSource.CreateLinkedTokenSource(token);
-        budget.CancelAfter(TimeSpan.FromMilliseconds(2500));
+        budget.CancelAfter(TimeSpan.FromMilliseconds(2000));
         try
         {
             using var warm = CancellationTokenSource.CreateLinkedTokenSource(budget.Token);
-            warm.CancelAfter(TimeSpan.FromMilliseconds(1500));
+            warm.CancelAfter(TimeSpan.FromMilliseconds(1200));
             var head = await services.Cloud.ReadHlsStartAsync(request.Url, warm.Token);
             if (head.HasValue)
             {

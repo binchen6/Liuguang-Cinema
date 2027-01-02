@@ -116,11 +116,10 @@ if ($LASTEXITCODE -ne 0) { throw "Maven build failed with exit code $LASTEXITCOD
 
 $restoreOptions = @()
 if ($NoRestore) { $restoreOptions += '--no-restore' }
-& $dotnet build (Join-Path $root "src/TV/TV.csproj") --configuration $Configuration -p:Platform=x64 @restoreOptions
-if ($LASTEXITCODE -ne 0) { throw "Current build failed with exit code $LASTEXITCODE" }
-
+$publishDirProp = $publish.TrimEnd('\') + '\'
 & $dotnet publish (Join-Path $root "src/TV/TV.csproj") `
-    --configuration $Configuration -p:Platform=x64 --runtime win-x64 --self-contained true --output $publish @restoreOptions `
+    --configuration $Configuration -p:Platform=x64 --runtime win-x64 --self-contained true @restoreOptions `
+    "-p:PublishDir=$publishDirProp" `
     -p:WindowsPackageType=None -p:WindowsAppSDKSelfContained=true -p:PublishSingleFile=false -p:PublishTrimmed=false
 if ($LASTEXITCODE -ne 0) { throw "dotnet publish failed with exit code $LASTEXITCODE" }
 $currentOutput = Join-Path $root "src/TV/bin/x64/$Configuration/net10.0-windows10.0.19041.0/win-x64"
@@ -415,19 +414,82 @@ foreach ($packagePath in ($packagePaths | Sort-Object -Unique)) {
     }
 }
 
+function Get-FastSha256Lower([string]$FilePath) {
+    $stream = [IO.File]::OpenRead($FilePath)
+    try {
+        return [Convert]::ToHexString([Security.Cryptography.SHA256]::HashData($stream)).ToLowerInvariant()
+    } finally {
+        $stream.Dispose()
+    }
+}
+
 $manifestPath = Join-Path $publish "install-manifest.txt"
 $manifestLines = [Collections.Generic.List[string]]::new()
 $manifestLines.Add("# version=$version")
+$publishHashes = [Collections.Generic.Dictionary[string, string]]::new([StringComparer]::OrdinalIgnoreCase)
 Get-ChildItem -LiteralPath $publish -Recurse -File |
     Where-Object { $_.FullName -ne $manifestPath } |
     Sort-Object { $_.FullName.Substring($publish.Length + 1).ToLowerInvariant() } |
     ForEach-Object {
         $rel = $_.FullName.Substring($publish.Length + 1).Replace('/', '\')
-        $fileSha = (Get-FileHash -LiteralPath $_.FullName -Algorithm SHA256).Hash.ToLowerInvariant()
+        $fileSha = Get-FastSha256Lower $_.FullName
+        $publishHashes[$rel] = $fileSha
         $manifestLines.Add("$fileSha|$($_.Length)|$rel")
     }
 [IO.File]::WriteAllLines($manifestPath, $manifestLines, [Text.UTF8Encoding]::new($false))
+$publishHashes['install-manifest.txt'] = Get-FastSha256Lower $manifestPath
 Write-Host ("Generated install-manifest.txt ({0} tracked files)" -f ($manifestLines.Count - 1)) -ForegroundColor Cyan
+
+if (-not ('TV.InstallerBuild.ZipAsync' -as [type])) {
+    Add-Type -ReferencedAssemblies 'System.IO.Compression', 'System.IO.Compression.FileSystem', 'System.IO.Compression.ZipFile' -TypeDefinition @'
+using System.IO.Compression;
+using System.Threading.Tasks;
+namespace TV.InstallerBuild
+{
+    public static class ZipAsync
+    {
+        public static Task CreateOptimal(string sourceDir, string destinationZip) =>
+            Task.Run(() => ZipFile.CreateFromDirectory(sourceDir, destinationZip, CompressionLevel.Optimal, false));
+
+        public static Task Extract(string sourceZip, string destinationDir) =>
+            Task.Run(() => ZipFile.ExtractToDirectory(sourceZip, destinationDir));
+    }
+}
+'@
+}
+
+# Overlap read-only Portable ZIP creation and incremental baseline extraction with full ISCC compilation.
+$portableZipTask = $null
+if (-not $SkipPortableZip) {
+    if (Test-Path -LiteralPath $portableZip) { Remove-Item -LiteralPath $portableZip -Force }
+    $portableZipTask = [TV.InstallerBuild.ZipAsync]::CreateOptimal($publish, $portableZip)
+}
+
+$tempBaseExtract = $null
+$baseExtractTask = $null
+if (-not $ForceFullUpdate -and -not $IncrementalBaseDir) {
+    if (-not $IncrementalBaseZip) {
+        $baseDirectories = @($release, (Join-Path $root 'artifacts/prerequisites/update-base'))
+        $IncrementalBaseZip = Get-ChildItem -LiteralPath $baseDirectories -Filter 'TV-*-win-x64-portable.zip' -File -ErrorAction SilentlyContinue |
+            Where-Object {
+                $candidate = [regex]::Match($_.Name, '^TV-(\d+\.\d+\.\d+)-win-x64-portable\.zip$').Groups[1].Value
+                $candidate -and ([version]$candidate -lt [version]$version)
+            } |
+            Sort-Object { [regex]::Match($_.Name, '(?<=^TV-)\d+\.\d+\.\d+(?=-win-x64)').Value -as [version] } -Descending |
+            Select-Object -First 1 -ExpandProperty FullName
+    }
+    if ($IncrementalBaseZip -and (Test-Path -LiteralPath $IncrementalBaseZip)) {
+        $IncrementalBaseVersion = [regex]::Match((Split-Path -Leaf $IncrementalBaseZip), '^TV-(\d+\.\d+\.\d+)-win-x64-portable\.zip$').Groups[1].Value
+        if (-not $IncrementalBaseVersion) { throw "Cannot infer incremental base version from $IncrementalBaseZip" }
+        if ([version]$IncrementalBaseVersion -ge [version]$version) {
+            throw "Incremental base $IncrementalBaseVersion must be older than target $version."
+        }
+        $tempBaseExtract = Join-Path $root "artifacts/update-base-$publishId"
+        $resolvedBaseZip = (Resolve-Path -LiteralPath $IncrementalBaseZip).Path
+        $baseExtractTask = [TV.InstallerBuild.ZipAsync]::Extract($resolvedBaseZip, $tempBaseExtract)
+        $IncrementalBaseDir = $tempBaseExtract
+    }
+}
 
 # A same-volume move preserves the integrity label of the file. Generate both
 # installers under the verified release root, including for -ReleaseDirectory.
@@ -443,6 +505,12 @@ try {
     Move-Item -LiteralPath $setupOutput -Destination $installer -Force
     Assert-ReleaseIntegrity $installer
 } finally {
+    if ($TestPortableWait = $portableZipTask) {
+        try { $TestPortableWait.Wait() } catch { }
+    }
+    if ($TestBaseWait = $baseExtractTask) {
+        try { $TestBaseWait.Wait() } catch { }
+    }
     if (Test-Path -LiteralPath $setupStage) { Remove-Item -LiteralPath $setupStage -Recurse -Force -ErrorAction SilentlyContinue }
 }
 if ($shouldSign) {
@@ -462,20 +530,18 @@ if ($release -eq $defaultRelease) {
     }
 }
 $file = Get-Item $installer
-$hash = Get-FileHash $file.FullName -Algorithm SHA256
+$hash = Get-FastSha256Lower $file.FullName
 Write-Host "Installer created: $($file.FullName)" -ForegroundColor Green
-Write-Host ("Size: {0:N0} bytes ({1:N2} MB); SHA256: {2}" -f $file.Length, ($file.Length / 1MB), $hash.Hash) -ForegroundColor Green
-"$($hash.Hash.ToLowerInvariant()) *$installerName.exe" | Set-Content "$installer.sha256" -Encoding ascii
+Write-Host ("Size: {0:N0} bytes ({1:N2} MB); SHA256: {2}" -f $file.Length, ($file.Length / 1MB), $hash.ToUpperInvariant()) -ForegroundColor Green
+"$hash *$installerName.exe" | Set-Content "$installer.sha256" -Encoding ascii
 
 if (-not $SkipPortableZip) {
-    if (Test-Path -LiteralPath $portableZip) { Remove-Item -LiteralPath $portableZip -Force }
-    Add-Type -AssemblyName System.IO.Compression.FileSystem
-    [System.IO.Compression.ZipFile]::CreateFromDirectory($publish, $portableZip, [System.IO.Compression.CompressionLevel]::Optimal, $false)
+    if ($portableZipTask) { $portableZipTask.GetAwaiter().GetResult() }
     Assert-ReleaseIntegrity $portableZip
     $zipFile = Get-Item $portableZip
-    $zipHash = Get-FileHash $zipFile.FullName -Algorithm SHA256
-    "$($zipHash.Hash.ToLowerInvariant()) *$portableName.zip" | Set-Content "$portableZip.sha256" -Encoding ascii
-    Write-Host ("Portable ZIP created: {0} ({1:N2} MB); SHA256: {2}" -f $zipFile.FullName, ($zipFile.Length / 1MB), $zipHash.Hash) -ForegroundColor Green
+    $zipHash = Get-FastSha256Lower $zipFile.FullName
+    "$zipHash *$portableName.zip" | Set-Content "$portableZip.sha256" -Encoding ascii
+    Write-Host ("Portable ZIP created: {0} ({1:N2} MB); SHA256: {2}" -f $zipFile.FullName, ($zipFile.Length / 1MB), $zipHash.ToUpperInvariant()) -ForegroundColor Green
 }
 
 if ($ForceFullUpdate) {
@@ -483,30 +549,7 @@ if ($ForceFullUpdate) {
         Remove-Item -Force -ErrorAction SilentlyContinue
     Write-Host "ForceFullUpdate enabled: incremental patch skipped; clients (installed & portable) will upgrade via $installerName.exe." -ForegroundColor Yellow
 } else {
-    $tempBaseExtract = $null
-    if (-not $IncrementalBaseDir) {
-        if (-not $IncrementalBaseZip) {
-            $baseDirectories = @($release, (Join-Path $root 'artifacts/prerequisites/update-base'))
-            $IncrementalBaseZip = Get-ChildItem -LiteralPath $baseDirectories -Filter 'TV-*-win-x64-portable.zip' -File -ErrorAction SilentlyContinue |
-                Where-Object {
-                    $candidate = [regex]::Match($_.Name, '^TV-(\d+\.\d+\.\d+)-win-x64-portable\.zip$').Groups[1].Value
-                    $candidate -and ([version]$candidate -lt [version]$version)
-                } |
-                Sort-Object { [regex]::Match($_.Name, '(?<=^TV-)\d+\.\d+\.\d+(?=-win-x64)').Value -as [version] } -Descending |
-                Select-Object -First 1 -ExpandProperty FullName
-        }
-        if ($IncrementalBaseZip -and (Test-Path -LiteralPath $IncrementalBaseZip)) {
-            $IncrementalBaseVersion = [regex]::Match((Split-Path -Leaf $IncrementalBaseZip), '^TV-(\d+\.\d+\.\d+)-win-x64-portable\.zip$').Groups[1].Value
-            if (-not $IncrementalBaseVersion) { throw "Cannot infer incremental base version from $IncrementalBaseZip" }
-            if ([version]$IncrementalBaseVersion -ge [version]$version) {
-                throw "Incremental base $IncrementalBaseVersion must be older than target $version."
-            }
-            $tempBaseExtract = Join-Path $root "artifacts/update-base-$publishId"
-            Add-Type -AssemblyName System.IO.Compression.FileSystem
-            [IO.Compression.ZipFile]::ExtractToDirectory((Resolve-Path -LiteralPath $IncrementalBaseZip).Path, $tempBaseExtract)
-            $IncrementalBaseDir = $tempBaseExtract
-        }
-    }
+    if ($baseExtractTask) { $baseExtractTask.GetAwaiter().GetResult() }
 
     if ($IncrementalBaseDir -and (Test-Path -LiteralPath $IncrementalBaseDir -PathType Container)) {
         if ($IncrementalBaseVersion -notmatch '^\d+\.\d+\.\d+$') {
@@ -526,13 +569,21 @@ if ($ForceFullUpdate) {
             $changedBytes = 0L
             $currentRelSet = [Collections.Generic.HashSet[string]]::new([StringComparer]::OrdinalIgnoreCase)
             Get-ChildItem -LiteralPath $publish -Recurse -File | ForEach-Object {
-                $relative = $_.FullName.Substring($publish.Length + 1)
+                $relative = $_.FullName.Substring($publish.Length + 1).Replace('/', '\')
                 [void]$currentRelSet.Add($relative)
                 $previous = Join-Path $baseExtract $relative
                 $changed = -not (Test-Path -LiteralPath $previous -PathType Leaf)
                 if (-not $changed) {
                     $old = Get-Item -LiteralPath $previous
-                    $changed = $old.Length -ne $_.Length -or (Get-FileHash -LiteralPath $previous -Algorithm SHA256).Hash -ne (Get-FileHash -LiteralPath $_.FullName -Algorithm SHA256).Hash
+                    if ($old.Length -ne $_.Length) {
+                        $changed = $true
+                    } else {
+                        $newHash = $null
+                        if (-not $publishHashes.TryGetValue($relative, [ref]$newHash)) {
+                            $newHash = Get-FastSha256Lower $_.FullName
+                        }
+                        $changed = (Get-FastSha256Lower $previous) -ne $newHash
+                    }
                 }
                 if ($changed) {
                     $target = Join-Path $patchPublish $relative

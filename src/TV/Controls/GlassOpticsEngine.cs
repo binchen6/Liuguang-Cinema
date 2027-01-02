@@ -497,6 +497,7 @@ public static partial class GlassOpticsEngine
                 _hoverVisualGroup.Opacity = 0f;
                 _hoverVisualGroup.IsVisible = false;
             }
+            _hasIncidentSample = false;
             if (_rootAttached)
             {
                 try { ElementCompositionPreview.SetElementChildVisual(_visualHost, null); } catch { }
@@ -531,6 +532,8 @@ public static partial class GlassOpticsEngine
             {
                 _incidentGroup.StopAnimation(nameof(Visual.Opacity));
                 _incidentGroup.Opacity = 0f;
+                _incidentGroup.IsVisible = false;
+                _hasIncidentSample = false;
             }
             SyncRestingLight();
         }
@@ -592,6 +595,7 @@ public static partial class GlassOpticsEngine
 
             if (_hasIncidentSample &&
                 _incidentGroup.IsVisible &&
+                MathF.Abs(_incidentGroup.Opacity - targetOpacity) < 0.02f &&
                 Vector2.DistanceSquared(clampedDir, _lastIncidentDir) < 0.0009f &&
                 MathF.Abs(targetOpacity - _lastIncidentOpacity) < 0.012f &&
                 MathF.Abs(warmth - _lastIncidentWarmth) < 0.02f &&
@@ -642,6 +646,7 @@ public static partial class GlassOpticsEngine
 
             _incidentOpacityAnim!.InsertKeyFrame(1f, targetOpacity, _easeOutQuint!);
             _incidentGroup.StartAnimation(nameof(Visual.Opacity), _incidentOpacityAnim);
+            _incidentGroup.Opacity = targetOpacity;
         }
 
         private void ApplyIncidentPalette(float warmth)

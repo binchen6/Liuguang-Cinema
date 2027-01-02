@@ -44,6 +44,7 @@ jobs:
     if: always() && (needs.verify-release-draft.result == 'success' || needs.verify-release-draft.result == 'skipped')
     runs-on: windows-latest
     outputs:
+      app_version: ${{ steps.baseline.outputs.app_version }}
       base_version: ${{ steps.baseline.outputs.version }}
       force_full: ${{ steps.baseline.outputs.force_full }}
     steps:
@@ -56,6 +57,8 @@ jobs:
         uses: actions/setup-dotnet@67a3573c9a986a3f9c594539f4ab511d57bb3ce9 # v4
         with:
           dotnet-version: '10.0.x'
+          cache: true
+          cache-dependency-path: src/TV/packages.lock.json
 
       - name: Setup Microsoft Build of OpenJDK 17 (Microsoft-signed JRE binaries)
         uses: actions/setup-java@cf277c60eb25467037889841efdb72551f06f6c3 # v4
@@ -63,6 +66,16 @@ jobs:
           distribution: 'microsoft'
           java-version: '17'
           cache: 'maven'
+
+      - name: Cache verified build prerequisites and typography assets
+        uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
+        with:
+          path: |
+            src/TV/Assets/Fonts
+            artifacts/prerequisites
+          key: win-prereqs-${{ hashFiles('scripts/Get-MiSans.ps1', 'scripts/build-installer.ps1') }}
+          restore-keys: |
+            win-prereqs-
 
       - name: Restore NuGet packages (locked mode)
         run: dotnet restore src/TV/TV.csproj --locked-mode
@@ -109,6 +122,7 @@ jobs:
           $baseVersion = $base.ToString(3)
           $directory = Join-Path $env:RUNNER_TEMP 'update-baseline'
           ./scripts/archive-release.ps1 -Tag "v$baseVersion" -Repository $env:GITHUB_REPOSITORY -Destination $directory -BaselineOnly
+          "app_version=$version" >> $env:GITHUB_OUTPUT
           "version=$baseVersion" >> $env:GITHUB_OUTPUT
           "zip=$(Join-Path $directory "TV-$baseVersion-win-x64-portable.zip")" >> $env:GITHUB_OUTPUT
           "installer=$(Join-Path $directory "TV-Setup-$baseVersion-x64.exe")" >> $env:GITHUB_OUTPUT
@@ -169,103 +183,12 @@ jobs:
           node --test ./server/dandanplay-relay/worker.test.mjs
           if ($LASTEXITCODE -ne 0) { throw 'DanDanPlay relay regression checks failed' }
 
-      - name: Verify full upgrade from the previous release
-        shell: pwsh
-        env:
-          BASE_INSTALLER: ${{ steps.baseline.outputs.installer }}
-        run: |
-          $version = ([xml](Get-Content 'Directory.Build.props' -Raw)).Project.PropertyGroup.Version
-          ./scripts/Test-FullInstallerUpgrade.ps1 -InstallerPath "artifacts/installers/TV-Setup-$version-x64.exe" `
-            -BaseInstallerPath $env:BASE_INSTALLER -TargetPortableZip "artifacts/installers/TV-$version-win-x64-portable.zip" `
-            -OutputDirectory (Join-Path $env:RUNNER_TEMP 'full upgrade')
-
-      - name: Verify incremental upgrade matches the new portable package
-        if: steps.baseline.outputs.force_full != 'true'
-        shell: pwsh
-        env:
-          BASE_VERSION: ${{ steps.baseline.outputs.version }}
-          BASE_PORTABLE_ZIP: ${{ steps.baseline.outputs.zip }}
-          BASE_INSTALLER: ${{ steps.baseline.outputs.installer }}
-        run: |
-          $version = ([xml](Get-Content 'Directory.Build.props' -Raw)).Project.PropertyGroup.Version
-          ./scripts/Test-IncrementalUpgrade.ps1 -InstallerPath "artifacts/installers/TV-Update-$version-from-$env:BASE_VERSION-x64.exe" `
-            -BasePortableZip $env:BASE_PORTABLE_ZIP -TargetPortableZip "artifacts/installers/TV-$version-win-x64-portable.zip" `
-            -BaseInstallerPath $env:BASE_INSTALLER -OutputDirectory (Join-Path $env:RUNNER_TEMP 'incremental upgrade')
-
       - name: Verify installer fast-launch non-regression gate
         shell: pwsh
         run: |
           $version = ([xml](Get-Content 'Directory.Build.props' -Raw)).Project.PropertyGroup.Version
           $setup = "artifacts/installers/TV-Setup-$version-x64.exe"
           pwsh -NoProfile -File ./scripts/Test-InstallerLaunchSpeed.ps1 -InstallerPath $setup -AssertIssSettings -Runs 2 -MaxColdMs 3500 -MaxWarmMs 1200
-
-      - name: Verify clean installation and portable in-place upgrade on Windows
-        shell: pwsh
-        env:
-          BASE_PORTABLE_ZIP: ${{ steps.baseline.outputs.zip }}
-        run: |
-          $version = ([xml](Get-Content 'Directory.Build.props' -Raw)).Project.PropertyGroup.Version
-          $env:TV_DATA_ROOT = Join-Path $env:RUNNER_TEMP 'Liuguang release profile'
-          $installed = Join-Path $env:RUNNER_TEMP 'Liuguang Cinema 中文'
-          $setup = Get-Item -LiteralPath "artifacts/installers/TV-Setup-$version-x64.exe"
-          function Test-InstallPackage($exe, $destination, [switch]$Portable) {
-            $log = Join-Path $env:RUNNER_TEMP ($exe.BaseName + $(if ($Portable) { '-portable' } else { '' }) + '.log')
-            $installerArgs = @('/VERYSILENT', '/SUPPRESSMSGBOXES', '/NORESTART', '/NOICONS',
-              ('/DIR="{0}"' -f $destination), ('/LOG="{0}"' -f $log))
-            if ($Portable) { $installerArgs += '/PORTABLE' }
-            $process = Start-Process -FilePath $exe.FullName -ArgumentList $installerArgs -WindowStyle Hidden -PassThru
-            if (-not $process.WaitForExit(180000)) {
-              $process.Kill($true)
-              throw "$($exe.Name) did not finish within 3 minutes"
-            }
-            if ($process.ExitCode -ne 0) {
-              Get-Content -LiteralPath $log -Tail 20 -ErrorAction SilentlyContinue
-              throw "$($exe.Name) failed with exit code $($process.ExitCode)"
-            }
-            $installedVersion = (Get-Item -LiteralPath (Join-Path $destination 'TV.dll')).VersionInfo.FileVersion
-            if ($installedVersion -ne "$version.0") { throw "Unexpected installed version $installedVersion" }
-          }
-          if (Test-Path -LiteralPath $installed) { throw 'Clean-install destination already exists' }
-          Test-InstallPackage $setup $installed
-          # Hosted Windows runners have no guaranteed audio endpoint. Inspect real decoded
-          # samples in memory. Speaker and loopback tests run separately on the desktop.
-          pwsh -NoProfile -File ./scripts/run-release-regressions.ps1 -AppDirectory $installed -VerifyBundledRuntimes -DecodeToMemory
-          if ($LASTEXITCODE -ne 0) { throw 'Installed application regression checks failed' }
-          pwsh -NoProfile -File ./scripts/Test-LocalFileRelaunch.ps1 -AppDirectory $installed -OutputDirectory (Join-Path $env:RUNNER_TEMP 'Liuguang relaunch tests')
-          if ($LASTEXITCODE -ne 0) { throw 'Local file relaunch regression failed' }
-          pwsh -NoProfile -File ./scripts/Test-PageNavigationSmoke.ps1 -AppDirectory $installed -OutputDirectory (Join-Path $env:RUNNER_TEMP 'Liuguang page smoke')
-          if ($LASTEXITCODE -ne 0) { throw 'Page navigation smoke regression failed' }
-          # Verify portable ZIP silent in-place upgrade stays clean (no unins000.exe, obsolete files cleaned)
-          $portableDir = Join-Path $env:RUNNER_TEMP 'Liuguang portable upgrade'
-          Expand-Archive -LiteralPath $env:BASE_PORTABLE_ZIP -DestinationPath $portableDir
-          Set-Content -LiteralPath (Join-Path $portableDir 'legacy-obsolete.dll') -Value 'old'
-          Add-Content -LiteralPath (Join-Path $portableDir 'install-manifest.txt') -Value '0000000000000000000000000000000000000000000000000000000000000000|3|legacy-obsolete.dll'
-          Test-InstallPackage $setup $portableDir -Portable
-          if (Test-Path -LiteralPath (Join-Path $portableDir 'unins000.exe')) { throw 'Portable upgrade unexpectedly created unins000.exe' }
-          if (Test-Path -LiteralPath (Join-Path $portableDir 'legacy-obsolete.dll')) { throw 'Portable upgrade failed to clean obsolete manifest file' }
-          foreach ($file in 'TV.dll', 'TV.exe', 'runtime/catvod-engine.jar', 'MonoTorrent.Client.dll') {
-            if ((Get-FileHash -LiteralPath (Join-Path $installed $file)).Hash -ne
-                (Get-FileHash -LiteralPath (Join-Path $portableDir $file)).Hash) {
-              throw "The installer and portable upgrade installed different copies of $file"
-            }
-          }
-          # Exercise the registered install on the disposable Windows runner only. Use a
-          # newly created app-marked profile and keep-data mode, never the runner's own profile.
-          $env:TV_DATA_ROOT = (New-Item -ItemType Directory -Path (Join-Path $env:RUNNER_TEMP ('卸载保留-' + [guid]::NewGuid().ToString('N')))).FullName
-          $sample = Join-Path $env:TV_DATA_ROOT 'tv.db'
-          Set-Content -LiteralPath $sample -Value 'keep this profile' -NoNewline
-          $uninstaller = Get-Item -LiteralPath (Join-Path $installed 'unins000.exe') -ErrorAction Stop
-          $uninstall = Start-Process -FilePath $uninstaller.FullName -WindowStyle Hidden -Wait -PassThru -ArgumentList @(
-            '/VERYSILENT', '/SUPPRESSMSGBOXES', '/NORESTART', '/KEEPDATA'
-          )
-          if ($uninstall.ExitCode -ne 0) { throw "Uninstall failed with exit code $($uninstall.ExitCode)" }
-          foreach ($name in 'TV.exe', 'TV.dll', 'runtime/catvod-engine.jar', 'Assets/Fonts/MiSansVF.ttf') {
-            if (Test-Path -LiteralPath (Join-Path $installed $name)) { throw "Uninstall left $name behind" }
-          }
-          if ((Get-Content -LiteralPath $sample -Raw -ErrorAction Stop) -cne 'keep this profile') {
-            throw 'Uninstall did not preserve the isolated test profile'
-          }
-          Write-Output 'PASS Registered uninstall removed program files and retained the isolated profile.'
 
       - name: Clean temporary signing certificate
         if: always() && steps.cert.outputs.has_cert == 'true'
@@ -298,6 +221,7 @@ jobs:
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
           name: liuguang-cinema-win-x64
+          compression-level: 0
           path: |
             artifacts/installers/TV-Setup-*-x64.exe
             artifacts/installers/TV-Setup-*-x64.exe.sha256
@@ -306,9 +230,171 @@ jobs:
             artifacts/installers/TV-*-win-x64-portable.zip
             artifacts/installers/TV-*-win-x64-portable.zip.sha256
 
-  stage-release-assets:
-    if: github.ref_type == 'tag'
+  verify-clean-install:
     needs: build-windows
+    runs-on: windows-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+
+      - name: Setup .NET 10
+        uses: actions/setup-dotnet@67a3573c9a986a3f9c594539f4ab511d57bb3ce9 # v4
+        with:
+          dotnet-version: '10.0.x'
+
+      - name: Download built release packages
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        with:
+          name: liuguang-cinema-win-x64
+          path: artifacts/installers
+
+      - name: Verify clean installation and portable in-place upgrade on Windows
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+          APP_VERSION: ${{ needs.build-windows.outputs.app_version }}
+          BASE_VERSION: ${{ needs.build-windows.outputs.base_version }}
+        run: |
+          Add-Type -AssemblyName System.IO.Compression.FileSystem
+          $version = $env:APP_VERSION
+          $baseDir = Join-Path $env:RUNNER_TEMP 'update-baseline'
+          ./scripts/archive-release.ps1 -Tag "v$($env:BASE_VERSION)" -Repository $env:GITHUB_REPOSITORY -Destination $baseDir -BaselineOnly
+          $basePortableZip = Join-Path $baseDir "TV-$($env:BASE_VERSION)-win-x64-portable.zip"
+          $env:TV_DATA_ROOT = Join-Path $env:RUNNER_TEMP 'Liuguang release profile'
+          $installed = Join-Path $env:RUNNER_TEMP 'Liuguang Cinema 中文'
+          $setup = Get-Item -LiteralPath "artifacts/installers/TV-Setup-$version-x64.exe"
+          function Test-InstallPackage($exe, $destination, [switch]$Portable) {
+            $log = Join-Path $env:RUNNER_TEMP ($exe.BaseName + $(if ($Portable) { '-portable' } else { '' }) + '.log')
+            $installerArgs = @('/VERYSILENT', '/SUPPRESSMSGBOXES', '/NORESTART', '/NOICONS',
+              ('/DIR="{0}"' -f $destination), ('/LOG="{0}"' -f $log))
+            if ($Portable) { $installerArgs += '/PORTABLE' }
+            $process = Start-Process -FilePath $exe.FullName -ArgumentList $installerArgs -WindowStyle Hidden -PassThru
+            if (-not $process.WaitForExit(180000)) {
+              $process.Kill($true)
+              throw "$($exe.Name) did not finish within 3 minutes"
+            }
+            if ($process.ExitCode -ne 0) {
+              Get-Content -LiteralPath $log -Tail 20 -ErrorAction SilentlyContinue
+              throw "$($exe.Name) failed with exit code $($process.ExitCode)"
+            }
+            $installedVersion = (Get-Item -LiteralPath (Join-Path $destination 'TV.dll')).VersionInfo.FileVersion
+            if ($installedVersion -ne "$version.0") { throw "Unexpected installed version $installedVersion" }
+          }
+          if (Test-Path -LiteralPath $installed) { throw 'Clean-install destination already exists' }
+          Test-InstallPackage $setup $installed
+          # Hosted Windows runners have no guaranteed audio endpoint. Inspect real decoded
+          # samples in memory. Speaker and loopback tests run separately on the desktop.
+          pwsh -NoProfile -File ./scripts/run-release-regressions.ps1 -AppDirectory $installed -VerifyBundledRuntimes -DecodeToMemory
+          if ($LASTEXITCODE -ne 0) { throw 'Installed application regression checks failed' }
+          pwsh -NoProfile -File ./scripts/Test-LocalFileRelaunch.ps1 -AppDirectory $installed -OutputDirectory (Join-Path $env:RUNNER_TEMP 'Liuguang relaunch tests')
+          if ($LASTEXITCODE -ne 0) { throw 'Local file relaunch regression failed' }
+          pwsh -NoProfile -File ./scripts/Test-PageNavigationSmoke.ps1 -AppDirectory $installed -OutputDirectory (Join-Path $env:RUNNER_TEMP 'Liuguang page smoke')
+          if ($LASTEXITCODE -ne 0) { throw 'Page navigation smoke regression failed' }
+          # Verify portable ZIP silent in-place upgrade stays clean (no unins000.exe, obsolete files cleaned)
+          $portableDir = Join-Path $env:RUNNER_TEMP 'Liuguang portable upgrade'
+          [IO.Compression.ZipFile]::ExtractToDirectory($basePortableZip, $portableDir)
+          Set-Content -LiteralPath (Join-Path $portableDir 'legacy-obsolete.dll') -Value 'old'
+          Add-Content -LiteralPath (Join-Path $portableDir 'install-manifest.txt') -Value '0000000000000000000000000000000000000000000000000000000000000000|3|legacy-obsolete.dll'
+          Test-InstallPackage $setup $portableDir -Portable
+          if (Test-Path -LiteralPath (Join-Path $portableDir 'unins000.exe')) { throw 'Portable upgrade unexpectedly created unins000.exe' }
+          if (Test-Path -LiteralPath (Join-Path $portableDir 'legacy-obsolete.dll')) { throw 'Portable upgrade failed to clean obsolete manifest file' }
+          foreach ($file in 'TV.dll', 'TV.exe', 'runtime/catvod-engine.jar', 'MonoTorrent.Client.dll') {
+            if ((Get-FileHash -LiteralPath (Join-Path $installed $file)).Hash -ne
+                (Get-FileHash -LiteralPath (Join-Path $portableDir $file)).Hash) {
+              throw "The installer and portable upgrade installed different copies of $file"
+            }
+          }
+          # Exercise the registered install on the disposable Windows runner only. Use a
+          # newly created app-marked profile and keep-data mode, never the runner's own profile.
+          $env:TV_DATA_ROOT = (New-Item -ItemType Directory -Path (Join-Path $env:RUNNER_TEMP ('卸载保留-' + [guid]::NewGuid().ToString('N')))).FullName
+          $sample = Join-Path $env:TV_DATA_ROOT 'tv.db'
+          Set-Content -LiteralPath $sample -Value 'keep this profile' -NoNewline
+          $uninstaller = Get-Item -LiteralPath (Join-Path $installed 'unins000.exe') -ErrorAction Stop
+          $uninstall = Start-Process -FilePath $uninstaller.FullName -WindowStyle Hidden -Wait -PassThru -ArgumentList @(
+            '/VERYSILENT', '/SUPPRESSMSGBOXES', '/NORESTART', '/KEEPDATA'
+          )
+          if ($uninstall.ExitCode -ne 0) { throw "Uninstall failed with exit code $($uninstall.ExitCode)" }
+          foreach ($name in 'TV.exe', 'TV.dll', 'runtime/catvod-engine.jar', 'Assets/Fonts/MiSansVF.ttf') {
+            if (Test-Path -LiteralPath (Join-Path $installed $name)) { throw "Uninstall left $name behind" }
+          }
+          if ((Get-Content -LiteralPath $sample -Raw -ErrorAction Stop) -cne 'keep this profile') {
+            throw 'Uninstall did not preserve the isolated test profile'
+          }
+          Write-Output 'PASS Registered uninstall removed program files and retained the isolated profile.'
+
+  verify-full-upgrade:
+    needs: build-windows
+    runs-on: windows-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+
+      - name: Download built release packages
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        with:
+          name: liuguang-cinema-win-x64
+          path: artifacts/installers
+
+      - name: Verify full upgrade from the previous release
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+          APP_VERSION: ${{ needs.build-windows.outputs.app_version }}
+          BASE_VERSION: ${{ needs.build-windows.outputs.base_version }}
+        run: |
+          $version = $env:APP_VERSION
+          $baseDir = Join-Path $env:RUNNER_TEMP 'update-baseline'
+          ./scripts/archive-release.ps1 -Tag "v$($env:BASE_VERSION)" -Repository $env:GITHUB_REPOSITORY -Destination $baseDir -BaselineOnly
+          $baseInstaller = Join-Path $baseDir "TV-Setup-$($env:BASE_VERSION)-x64.exe"
+          ./scripts/Test-FullInstallerUpgrade.ps1 -InstallerPath "artifacts/installers/TV-Setup-$version-x64.exe" `
+            -BaseInstallerPath $baseInstaller -TargetPortableZip "artifacts/installers/TV-$version-win-x64-portable.zip" `
+            -OutputDirectory (Join-Path $env:RUNNER_TEMP 'full upgrade')
+
+  verify-incremental-upgrade:
+    needs: build-windows
+    if: needs.build-windows.outputs.force_full != 'true'
+    runs-on: windows-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+
+      - name: Download built release packages
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        with:
+          name: liuguang-cinema-win-x64
+          path: artifacts/installers
+
+      - name: Verify incremental upgrade matches the new portable package
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+          APP_VERSION: ${{ needs.build-windows.outputs.app_version }}
+          BASE_VERSION: ${{ needs.build-windows.outputs.base_version }}
+        run: |
+          $version = $env:APP_VERSION
+          $baseDir = Join-Path $env:RUNNER_TEMP 'update-baseline'
+          ./scripts/archive-release.ps1 -Tag "v$($env:BASE_VERSION)" -Repository $env:GITHUB_REPOSITORY -Destination $baseDir -BaselineOnly
+          $basePortableZip = Join-Path $baseDir "TV-$($env:BASE_VERSION)-win-x64-portable.zip"
+          $baseInstaller = Join-Path $baseDir "TV-Setup-$($env:BASE_VERSION)-x64.exe"
+          ./scripts/Test-IncrementalUpgrade.ps1 -InstallerPath "artifacts/installers/TV-Update-$version-from-$($env:BASE_VERSION)-x64.exe" `
+            -BasePortableZip $basePortableZip -TargetPortableZip "artifacts/installers/TV-$version-win-x64-portable.zip" `
+            -BaseInstallerPath $baseInstaller -OutputDirectory (Join-Path $env:RUNNER_TEMP 'incremental upgrade')
+
+  stage-release-assets:
+    needs: [build-windows, verify-clean-install, verify-full-upgrade, verify-incremental-upgrade]
+    if: >-
+      always() &&
+      github.ref_type == 'tag' &&
+      needs.build-windows.result == 'success' &&
+      needs.verify-clean-install.result == 'success' &&
+      needs.verify-full-upgrade.result == 'success' &&
+      (needs.verify-incremental-upgrade.result == 'success' || needs.verify-incremental-upgrade.result == 'skipped')
     runs-on: ubuntu-latest
     permissions:
       actions: read

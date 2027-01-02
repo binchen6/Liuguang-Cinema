@@ -1,6 +1,6 @@
 # 流光影院 · Liuguang Cinema
 
-[下载](https://github.com/binchen6/Liuguang-Cinema/releases/latest) · [3.3.2 更新记录](docs/releases/release-3.3.2.md) · [Android 版](https://github.com/binchen6/Liuguang-Cinema-Android) · [使用场景](docs/项目经验/专题/showcase.md) · [文档中心](docs/README.md)
+[下载](https://github.com/binchen6/Liuguang-Cinema/releases/latest) · [3.3.3 更新记录](docs/releases/release-3.3.3.md) · [Android 版](https://github.com/binchen6/Liuguang-Cinema-Android) · [使用场景](docs/项目经验/专题/showcase.md) · [文档中心](docs/README.md)
 
 流光影院是一款 Windows x64 桌面播放器。你可以播放本地文件，导入自己有权使用的点播仓库和直播列表，连接媒体服务器、网盘和哔哩哔哩，或把手机上的视频投到电脑。全新安装从空片库开始。
 
@@ -50,15 +50,15 @@
 - 支持 D3D11 的显卡驱动（不支持硬解时自动回退软解）
 - 客户端自带 .NET、Java 17、VC++ CRT 和 Python 3 嵌入版。缺少 WebView2 时，可联网按需安装 Evergreen 运行时。
 
-在 [GitHub Releases](https://github.com/binchen6/Liuguang-Cinema/releases) 选择所需版本。Windows 3.3.2 提供增量升级包、完整安装包和便携包。旧版应用内下载失败或安装器无法创建临时目录时，可手动下载完整安装包，核对摘要，从系统托盘退出旧版后再覆盖安装。
+在 [GitHub Releases](https://github.com/binchen6/Liuguang-Cinema/releases) 选择所需版本。Windows 3.3.3 提供增量升级包、完整安装包和便携包。旧版应用内下载失败或安装器无法创建临时目录时，可手动下载完整安装包，核对摘要，从系统托盘退出旧版后再覆盖安装。
 - `TV-Setup-<version>-x64.exe` — Windows x64 标准安装器（免提权、支持静默覆盖升级）
 - `TV-<version>-win-x64-portable.zip` — 解压即用便携包（支持应用内纯净原地自动更新）
 
 社区构建可能没有 Authenticode 签名。请对照同名的 `.sha256` 文件校验下载结果。若 Windows 发出提示，先核对下载来源和签名，详见[签名与系统提示](docs/项目经验/专题/smart-app-control.md)。
 
 ```powershell
-Get-FileHash .\TV-Setup-3.3.2-x64.exe -Algorithm SHA256
-Get-Content .\TV-Setup-3.3.2-x64.exe.sha256
+Get-FileHash .\TV-Setup-3.3.3-x64.exe -Algorithm SHA256
+Get-Content .\TV-Setup-3.3.3-x64.exe.sha256
 ```
 
 ---
@@ -112,7 +112,7 @@ dotnet build src/TV/TV.csproj -c Release -p:Platform=x64 -p:RuntimeIdentifier=wi
 mvn -DskipTests -f engine/catvod/pom.xml package
 
 
-# 打包 3.3.2 安装器和便携包（输出至 artifacts/installers/）
+# 打包 3.3.3 安装器和便携包（输出至 artifacts/installers/）
 pwsh -NoProfile -File ./scripts/build-installer.ps1 -ForceFullUpdate
 ```
 

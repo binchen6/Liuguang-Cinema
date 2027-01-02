@@ -16,9 +16,20 @@ namespace TV.ViewModels;
 
 public sealed partial class SearchScope(string name, SourceSite? site = null) : ObservableObject
 {
-    public string Name { get; } = name;
-    public SourceSite? Site { get; } = site;
+    public string Name { get; private set; } = name;
+    public SourceSite? Site { get; private set; } = site;
     [ObservableProperty] private SearchGroup? _group;
+
+    internal void UpdateSite(SourceSite site)
+    {
+        Site = site;
+        OnPropertyChanged(nameof(Site));
+        if (!string.Equals(Name, site.Name, StringComparison.Ordinal))
+        {
+            Name = site.Name;
+            OnPropertyChanged(nameof(Name));
+        }
+    }
 }
 internal enum SiteSearchState { Queued, Searching, Finished, Failed, Paused }
 
@@ -488,14 +499,27 @@ public sealed partial class SearchViewModel(AppServices services, Action<VodCard
         return changed;
     }
 
+    internal static bool ScopeMatchesSite(SourceSite? scopeSite, SourceSite groupSite) =>
+        scopeSite is null || string.Equals(scopeSite.Key, groupSite.Key, StringComparison.Ordinal);
+
+    private static string ScopeSemanticKey(IEnumerable<SourceSite> available, HashSet<SourceSite> linked)
+    {
+        static string RawJson(System.Text.Json.JsonElement el) =>
+            el.ValueKind is System.Text.Json.JsonValueKind.Undefined or System.Text.Json.JsonValueKind.Null ? "" : el.GetRawText();
+        return string.Join("\n", available.Select(site => string.Join("|",
+            site.Key, site.Name, site.Type, site.Api, site.DesktopApi ?? "", site.Jar, site.EffectiveJar, site.PlayUrl,
+            site.Searchable, site.QuickSearch, site.Filterable, site.Timeout, RawJson(site.Ext), RawJson(site.Header),
+            Services.Vod.SourceRecoveryService.ComputeSitePriority(site), linked.Contains(site) ? 1 : 0)));
+    }
+
     private void ApplyScannedScopes(ConfigDocument config, SourceSite[] available, HashSet<SourceSite> linked,
         bool linkChanged, object? stamp, string binding)
     {
-        var semanticKey = string.Join("\n", available.Select(site =>
-            $"{site.Key}|{site.Api}|{site.Type}|{Services.Vod.SourceRecoveryService.ComputeSitePriority(site)}|{(linked.Contains(site) ? 1 : 0)}"));
+        var semanticKey = ScopeSemanticKey(available, linked);
         var routeChanged = !ReferenceEquals(stamp,_scopeLink) && (linked.Count > 0 || _linkedSites.Count > 0);
         var samePeer = binding.Length > 0 && _scopePeer == binding;
         var sameConfig = ReferenceEquals(config,_scopeConfig);
+        var selectedKey = Scope?.Site?.Key;
 
         if (semanticKey == _scopeSemanticKey && ReferenceEquals(stamp, _scopeLink) && _scopeConfig is not null)
         {
@@ -504,8 +528,9 @@ public sealed partial class SearchViewModel(AppServices services, Action<VodCard
             return;
         }
 
-        var existingBySite = Scopes.Where(entry => entry.Site is not null)
-            .ToDictionary(entry => entry.Site!, entry => entry);
+        var existingBySite = new Dictionary<string, SearchScope>(StringComparer.Ordinal);
+        foreach (var entry in Scopes)
+            if (entry.Site is { } site && !existingBySite.ContainsKey(site.Key)) existingBySite[site.Key] = entry;
 
         if (!linkChanged && _scopeConfig is not null && (samePeer || binding.Length == 0))
         {
@@ -521,14 +546,26 @@ public sealed partial class SearchViewModel(AppServices services, Action<VodCard
             }
             var desired = new List<SearchScope> { _all };
             foreach (var site in available)
-                desired.Add(existingBySite.GetValueOrDefault(site) ?? new SearchScope(site.Name, site));
+            {
+                if (existingBySite.TryGetValue(site.Key, out var scope))
+                {
+                    scope.UpdateSite(site);
+                    desired.Add(scope);
+                }
+                else desired.Add(new SearchScope(site.Name, site));
+            }
             var scopesChanged = SyncScopesCollection(desired);
             _scopePeer = binding;
             _scopeLink = stamp;
             _linkedSites = linked;
             _scopeSemanticKey = semanticKey;
             _scopeConfig = config;
-            if (Scope is null || !Scopes.Contains(Scope)) Scope = _all;
+            // Scope instance was reused above for surviving keys, so Scope never resets to _all
+            // and OnScopeChanged does not cancel paging.
+            if (Scope is null || !Scopes.Contains(Scope))
+                Scope = selectedKey is not null
+                    ? Scopes.FirstOrDefault(entry => string.Equals(entry.Site?.Key, selectedKey, StringComparison.Ordinal)) ?? _all
+                    : _all;
             if (removed.Length > 0) FlushRowsNow();
             else UpdateProgress();
             if (scopesChanged) ScopesChanged?.Invoke(this, EventArgs.Empty);
@@ -567,9 +604,20 @@ public sealed partial class SearchViewModel(AppServices services, Action<VodCard
         _scopeSemanticKey = semanticKey;
         _scopeConfig = config;
         var rebuilt = new List<SearchScope> { _all };
-        foreach (var site in available) rebuilt.Add(existingBySite.GetValueOrDefault(site) ?? new SearchScope(site.Name, site));
+        foreach (var site in available)
+        {
+            if (existingBySite.TryGetValue(site.Key, out var scope))
+            {
+                scope.UpdateSite(site);
+                rebuilt.Add(scope);
+            }
+            else rebuilt.Add(new SearchScope(site.Name, site));
+        }
         SyncScopesCollection(rebuilt);
-        Scope = Scopes.FirstOrDefault(entry => entry == Scope) ?? _all;
+        foreach (var entry in Scopes) entry.Group = null;
+        Scope = selectedKey is not null
+            ? Scopes.FirstOrDefault(entry => string.Equals(entry.Site?.Key, selectedKey, StringComparison.Ordinal)) ?? _all
+            : _all;
         if (resume)
         {
             var run = new SearchRun(new CancellationTokenSource(),new SemaphoreSlim(_maximumRequests,_maximumRequests))
@@ -719,7 +767,7 @@ public sealed partial class SearchViewModel(AppServices services, Action<VodCard
         {
             if (group.State != SiteSearchState.Finished) continue;
             UpdateGroupStatus(group);
-            if (scopeSite is not null && !ReferenceEquals(scopeSite, group.Site)) continue;
+            if (!ScopeMatchesSite(scopeSite, group.Site)) continue;
             var visible = new List<VodCardViewModel>();
             foreach (var card in group.Hits)
             {
