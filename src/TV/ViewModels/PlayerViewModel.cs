@@ -418,6 +418,7 @@ public sealed partial class PlayerViewModel : ObservableObject, IDisposable
         bool accessChanged = false)
     {
         if (_disposed) return;
+        _leavingPlayer = false;
         var (generation, cancellation) = BeginLoadOperation();
         if (!request.ForceSoftwareDecoding) _softwareDecodeFallbackTried = false;
         await _loadGate.WaitAsync();
@@ -461,6 +462,24 @@ public sealed partial class PlayerViewModel : ObservableObject, IDisposable
         OfficialTrackAddress = null;
         QualityMessage = string.Empty;
         _hlsCleanupShown = false;
+        var previousRequest = _request;
+        var previousResolved = _resolvedMedia;
+        var previousLastPositionMs = _lastConfirmedPositionMs;
+        var previousLastDurationMs = _lastConfirmedDurationMs;
+        var previousPositionMs = (long)PositionMs;
+        var previousDurationMs = DurationMs;
+        var previousDurationText = DurationText;
+        var previousCanSeekTimeline = CanSeekTimeline;
+        var previousHasPlayedMedia = _hasPlayedMedia;
+        var previousIsPlaying = IsPlaying;
+        var previousIsLive = _isLive;
+        var previousIsLocalFile = _isLocalFile;
+        var previousIsMusicMode = IsMusicMode;
+        var previousMusicRequest = MusicRequest;
+        var previousSelectedLine = SelectedLine;
+        var previousSelectedEpisode = SelectedEpisode;
+        var deferPreviousStop = false;
+        var committed = false;
         StopTimerAndSave();
         DanmakuCleared?.Invoke(this, EventArgs.Empty);
         try
@@ -470,12 +489,13 @@ public sealed partial class PlayerViewModel : ObservableObject, IDisposable
                 await StopCastingAsync(resume: false);
                 if (!IsCurrentLoad(generation, token)) return;
             }
-            if (_request is not null)
+            deferPreviousStop = previousRequest is not null && previousResolved is not null &&
+                !request.IsIncomingCast && !accessChanged;
+            if (previousRequest is not null && !deferPreviousStop)
             {
-                var previous = _resolvedMedia;
                 await _services.StopPlayerAsync();
                 CustomVideoOutputDetached?.Invoke();
-                ReleaseMedia(previous);
+                ReleaseMedia(previousResolved);
             }
         }
         catch (Exception ex)
@@ -495,7 +515,7 @@ public sealed partial class PlayerViewModel : ObservableObject, IDisposable
         MusicRequest = null;
         if (IsMusicMode) MusicPresentationRequested?.Invoke(this, null);
         OnPropertyChanged(nameof(HasMedia));
-        _resolvedMedia = null;
+        if (!deferPreviousStop) _resolvedMedia = null;
         _isLive = request.Kind == PlaybackKind.Live;
         AudioOutputUnavailable = false;
         _isLocalFile = false;
@@ -519,11 +539,14 @@ public sealed partial class PlayerViewModel : ObservableObject, IDisposable
         _settingQuality = true;
         SelectedQuality = QualityOptions[0];
         _settingQuality = false;
-        PositionMs = 0;
-        DurationMs = 0;
-        CanSeekTimeline = false;
-        DurationText = string.Empty;
-        UpdatePositionText(0);
+        if (!deferPreviousStop)
+        {
+            PositionMs = 0;
+            DurationMs = 0;
+            CanSeekTimeline = false;
+            DurationText = string.Empty;
+            UpdatePositionText(0);
+        }
         PlaybackRequest? pendingMedia = null;
         try
         {
@@ -662,6 +685,19 @@ public sealed partial class PlayerViewModel : ObservableObject, IDisposable
 
             if (await OfferColorRestorationAsync(media, token)) return;
             if (!await PrepareMagnetAsync(media, token)) return;
+            if (deferPreviousStop)
+            {
+                // Commit point: new media is resolved and color choice confirmed. Only now
+                // release the previous playback in the canonical stop-before-release order.
+                if (!IsCurrentLoad(generation, token)) return;
+                committed = true;
+                await _services.StopPlayerAsync();
+                CustomVideoOutputDetached?.Invoke();
+                ReleaseMedia(previousResolved, media);
+                _resolvedMedia = null;
+                _hasPlayedMedia = false;
+            }
+            token.ThrowIfCancellationRequested();
             IsMusicMode = media.IsMusic;
             _isLocalFile = Uri.TryCreate(media.Url, UriKind.Absolute, out var mediaUri) && mediaUri.IsFile;
             SubtitleDelayMs = 0;
@@ -808,6 +844,47 @@ public sealed partial class PlayerViewModel : ObservableObject, IDisposable
         }
         finally
         {
+            if (deferPreviousStop && !committed && previousRequest is not null)
+            {
+                // Never committed: the previous media was never stopped, so keep it playing
+                // and restore its timeline/playlist context for history and controls.
+                _request = previousRequest;
+                _resolvedMedia = previousResolved;
+                Title = previousRequest.Title;
+                Subtitle = previousRequest.Subtitle;
+                _isLive = previousIsLive;
+                _isLocalFile = previousIsLocalFile;
+                _lastConfirmedPositionMs = previousLastPositionMs;
+                _lastConfirmedDurationMs = previousLastDurationMs;
+                PositionMs = previousPositionMs;
+                DurationMs = previousDurationMs;
+                DurationText = previousDurationText;
+                CanSeekTimeline = previousCanSeekTimeline;
+                UpdatePositionText(previousPositionMs);
+                _hasPlayedMedia = previousHasPlayedMedia;
+                IsPlaying = previousIsPlaying;
+                PlayPauseGlyph = previousIsPlaying ? "\uE769" : "\uE768";
+                IsMusicMode = previousIsMusicMode;
+                MusicRequest = previousMusicRequest;
+                HasPlaylist = previousRequest.Kind == PlaybackKind.Vod && previousRequest.Lines.Count > 0;
+                _suppressSelection = true;
+                try
+                {
+                    Lines.Clear();
+                    foreach (var line in previousRequest.Lines) Lines.Add(line);
+                    SelectedLine = previousSelectedLine is not null && previousRequest.Lines.Contains(previousSelectedLine)
+                        ? previousSelectedLine : previousRequest.Lines.ElementAtOrDefault(previousRequest.LineIndex);
+                    Episodes.Replace(SelectedLine?.Episodes ?? []);
+                    SelectedEpisode = previousSelectedEpisode is not null && SelectedLine?.Episodes.Contains(previousSelectedEpisode) == true
+                        ? previousSelectedEpisode : SelectedLine?.Episodes.ElementAtOrDefault(previousRequest.EpisodeIndex);
+                }
+                finally { _suppressSelection = false; }
+                UpdateNavigationState();
+                OnPropertyChanged(nameof(HasMedia));
+                OnPropertyChanged(nameof(IsLivePlayback));
+                OnPropertyChanged(nameof(CanReturnToLive));
+                if (!_leavingPlayer && !_disposed && !_services.Player.IsStopping) _timer.Start();
+            }
             if (!ReferenceEquals(_resolvedMedia, pendingMedia)) ReleaseMedia(pendingMedia, _resolvedMedia);
             if (generation == _loadGeneration && _resolvedMedia == null) ForgetBilibiliPlayback();
         }
@@ -929,8 +1006,11 @@ public sealed partial class PlayerViewModel : ObservableObject, IDisposable
     /// <summary>离开播放器页面前调用：停播并等解码线程退出，避免交换链被销毁后 VLC 写帧导致进程崩溃。</summary>
     public Task PrepareLeaveAsync() => PrepareLeaveAsync(forExit: false);
 
+    private volatile bool _leavingPlayer;
+
     internal async Task PrepareLeaveAsync(bool forExit)
     {
+        _leavingPlayer = true;
         var (generation, _) = BeginLoadOperation();
         _clockEpoch++;
         _timer.Stop();

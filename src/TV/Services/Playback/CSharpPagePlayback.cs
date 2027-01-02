@@ -13,9 +13,14 @@ internal static class CSharpPagePlayback
 {
     internal static async Task<ResolvedPageMedia?> ResolveAsync(SourceHttpClient http, string pageUrl,
         IReadOnlyDictionary<string, string> headers, string siteKey, string siteName,
-        Func<Uri, bool>? allowMedia, bool audioOnly, CancellationToken token)
+        Func<Uri, bool>? allowMedia, bool audioOnly, CancellationToken token, TimeSpan? totalBudget = null)
     {
         if (!Uri.TryCreate(pageUrl, UriKind.Absolute, out var start) || !Public(start)) return null;
+        var totalMs = (long)Math.Clamp((totalBudget ?? TimeSpan.FromSeconds(7)).TotalMilliseconds, 500, 15_000);
+        var deadlineAt = Environment.TickCount64 + totalMs;
+        using var budget = CancellationTokenSource.CreateLinkedTokenSource(token);
+        budget.CancelAfter(TimeSpan.FromMilliseconds(totalMs));
+        var budgetToken = budget.Token;
         using var publicHttp = http.HasCustomHandler ? null : new SourceHttpClient(null, null, false, publicOnly: true);
         var transport = publicHttp ?? http;
         var pending = new Queue<(Uri Page, IReadOnlyDictionary<string, string> Headers)>();
@@ -24,32 +29,49 @@ internal static class CSharpPagePlayback
         while (pending.Count > 0 && visited.Count < 3)
         {
             token.ThrowIfCancellationRequested();
+            var remainingMs = deadlineAt - Environment.TickCount64;
+            if (remainingMs <= 0 || budgetToken.IsCancellationRequested) break;
+            using var hopCts = CancellationTokenSource.CreateLinkedTokenSource(budgetToken);
+            hopCts.CancelAfter(TimeSpan.FromMilliseconds(Math.Min(3000, remainingMs)));
+            var hopToken = hopCts.Token;
             var (page, scopedHeaders) = pending.Dequeue();
             if (!visited.Add(page.AbsoluteUri)) continue;
             var requestHeaders = new Dictionary<string, string>(scopedHeaders, StringComparer.OrdinalIgnoreCase);
-            if (publicHttp is not null && http.Sessions is { } sessions && await sessions.GetAsync(page, token).ConfigureAwait(false) is { } verified)
-            {
-                requestHeaders.TryAdd("Cookie", verified.CookieHeader);
-                requestHeaders.TryAdd("User-Agent", verified.UserAgent);
-            }
             HttpExchangeResult exchange;
+            string text;
             try
             {
-                exchange = await transport.GetExchangeAsync(page.AbsoluteUri, requestHeaders, 2 * 1024 * 1024, token,
-                    scopeRedirectHeaders: true, requestTimeout: TimeSpan.FromSeconds(6),
+                if (publicHttp is not null && http.Sessions is { } sessions && await sessions.GetAsync(page, hopToken).ConfigureAwait(false) is { } verified)
+                {
+                    requestHeaders.TryAdd("Cookie", verified.CookieHeader);
+                    requestHeaders.TryAdd("User-Agent", verified.UserAgent);
+                }
+                exchange = await transport.GetExchangeAsync(page.AbsoluteUri, requestHeaders, 2 * 1024 * 1024, hopToken,
+                    scopeRedirectHeaders: true, requestTimeout: TimeSpan.FromSeconds(3),
                     skipBodyForContentType: type => HlsManifest.RecognizeResponse(page.AbsoluteUri, type) is not null).ConfigureAwait(false);
+                text = SourceHttpClient.DecodeText(exchange.Payload.Content);
+            }
+            catch (OperationCanceledException) when (!token.IsCancellationRequested)
+            {
+                if (budgetToken.IsCancellationRequested) return null;
+                continue;
             }
             catch (Exception ex) when (!token.IsCancellationRequested && ex is HttpRequestException or TimeoutException) { continue; }
             var actual = exchange.Payload.FinalUri;
             if (!Public(actual)) continue;
             var responseHeaders = MediaRequestHeaders.ForTarget(requestHeaders, page, actual);
-            var text = SourceHttpClient.DecodeText(exchange.Payload.Content);
             if (NativeSiteToolkit.IsBrowserChallenge(exchange, text))
                 throw new SiteVerificationRequiredException(siteKey, siteName, actual, SiteVerificationKind.BrowserChallenge, "站点需要完成浏览器验证，验证后由 C# 重新读取播放数据。");
             if ((int)exchange.StatusCode is < 200 or >= 300) continue;
             if (HlsManifest.RecognizeResponse(actual.AbsoluteUri, exchange.Payload.ContentType) is { } directType &&
                 (allowMedia is null || allowMedia(actual))) return Result(actual, actual, responseHeaders, directType);
-            var html = await new HtmlParser().ParseDocumentAsync(text, token).ConfigureAwait(false);
+            AngleSharp.Dom.IDocument html;
+            try { html = await new HtmlParser().ParseDocumentAsync(text, hopToken).ConfigureAwait(false); }
+            catch (OperationCanceledException) when (!token.IsCancellationRequested)
+            {
+                if (budgetToken.IsCancellationRequested) return null;
+                continue;
+            }
             var media = HtmlPageMedia.ReadVideoElement(html, actual) ?? HtmlPageMedia.ReadBase64Player(html, actual);
             if (media is null && NativeSiteToolkit.TryParsePlayerAaaa(text, out var player) &&
                 Uri.TryCreate(actual, player.DecodedUrl, out var decoded) && PlayUrlResolver.IsDirectMediaUrl(decoded.AbsoluteUri)) media = decoded;

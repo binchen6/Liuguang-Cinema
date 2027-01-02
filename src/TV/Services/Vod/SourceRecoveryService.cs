@@ -116,15 +116,38 @@ public sealed class SourceRecoveryService(AppServices services)
                         var result = await services.Vod.SearchAsync(site, wanted, 1, deadline.Token).ConfigureAwait(false);
                         if (revision != services.Vod.CatalogRevision(site) ||
                             !ReferenceEquals(session,services.Vod.PhoneSession(site,search:true))) return;
-                        foreach (var item in result.List.Take(8))
+                        var candidates = result.List
+                            .Where(item => !item.LinkedTemporary && services.Vod.CurrentItem(site, item) && Matches(source, item, wanted))
+                            .Take(2).ToList();
+                        using var detailRace = CancellationTokenSource.CreateLinkedTokenSource(deadline.Token);
+                        var pending = new List<Task<(VodItem Card, VodItem Detail)>>();
+                        foreach (var item in candidates)
                         {
-                            if (item.LinkedTemporary || !services.Vod.CurrentItem(site,item) || !Matches(source, item, wanted)) continue;
-                            var detail = services.Vod.HasSearchPlayback(site, item, revision)
-                                ? item.Copy() : await services.Vod.GetCardDetailAsync(site,item,deadline.Token).ConfigureAwait(false);
+                            if (services.Vod.HasSearchPlayback(site, item, revision))
+                            {
+                                pending.Add(Task.FromResult((item, item.Copy())));
+                                continue;
+                            }
+                            pending.Add(FetchCandidateDetailAsync(item));
+                        }
+                        while (pending.Count > 0)
+                        {
+                            var next = (await Task.WhenAny(pending).ConfigureAwait(false))!;
+                            pending.Remove(next);
+                            VodItem detail;
+                            try { (_, detail) = await next.ConfigureAwait(false); }
+                            catch (OperationCanceledException) when (detailRace.IsCancellationRequested) { continue; }
+                            catch (Exception ex) when (!cancellationToken.IsCancellationRequested &&
+                                ex is not SiteUnavailableException { IsPermanent: true }) { continue; }
                             deadline.Token.ThrowIfCancellationRequested();
                             if (revision != services.Vod.CatalogRevision(site) || !services.Vod.CurrentItem(site,detail) ||
-                                !ReferenceEquals(session,services.Vod.PhoneSession(site,search:true))) return;
+                                !ReferenceEquals(session,services.Vod.PhoneSession(site,search:true)))
+                            {
+                                detailRace.Cancel();
+                                return;
+                            }
                             if (detail.LinkedAction || string.IsNullOrWhiteSpace(detail.PlayUrl)) continue;
+                            detailRace.Cancel();
                             detail.SiteKey = site.Key;
                             detail.SiteName = site.Name;
                             Link.LinkSync.BindLibraryItem(services,site,detail);
@@ -140,6 +163,9 @@ public sealed class SourceRecoveryService(AppServices services)
                             }
                             break;
                         }
+
+                        async Task<(VodItem, VodItem)> FetchCandidateDetailAsync(VodItem item) =>
+                            (item, await services.Vod.GetCardDetailAsync(site, item, detailRace.Token).ConfigureAwait(false));
                     }
                     catch (OperationCanceledException) when (earlyStop.IsCancellationRequested) { }
                     catch (SiteUnavailableException ex) when (!cancellationToken.IsCancellationRequested &&
@@ -168,20 +194,25 @@ public sealed class SourceRecoveryService(AppServices services)
         string excludeSiteKey,
         int maxSites,
         Func<SourceSite, bool>? isUnsupported = null,
-        Func<SourceSite, bool>? phoneSearch = null) =>
-        allSites
-            .Where(site => site.Searchable != 0 && site.Changeable != 0 && (phoneSearch?.Invoke(site) == true || site.IsSupported) &&
-                !string.Equals(site.Key, excludeSiteKey, StringComparison.OrdinalIgnoreCase) &&
-                site.Tool == SourceTool.None &&
-                Native.NativeVodProviderRouter.AllowsAutomaticTitleSearch(site.Key, site) &&
-                !Native.MyDriveVodProvider.Supports(site) &&
-                !Native.PushVodProvider.Supports(site) &&
-                !site.Api.Contains("Douban", StringComparison.OrdinalIgnoreCase) &&
-                !site.Api.Contains("DouDou", StringComparison.OrdinalIgnoreCase) &&
-                (isUnsupported is null || !isUnsupported(site)))
-            .OrderBy(site => phoneSearch?.Invoke(site) == true ? 0 : ComputeSitePriority(site))
-            .Take(maxSites)
-            .ToList();
+        Func<SourceSite, bool>? phoneSearch = null)
+    {
+        var ranked = new List<(SourceSite Site, int Rank)>();
+        foreach (var site in allSites)
+        {
+            if (site.Searchable == 0 || site.Changeable == 0 ||
+                string.Equals(site.Key, excludeSiteKey, StringComparison.OrdinalIgnoreCase) ||
+                site.Tool != SourceTool.None ||
+                !Native.NativeVodProviderRouter.AllowsAutomaticTitleSearch(site.Key, site) ||
+                Native.MyDriveVodProvider.Supports(site) ||
+                Native.PushVodProvider.Supports(site) ||
+                site.Api.Contains("Douban", StringComparison.OrdinalIgnoreCase) ||
+                site.Api.Contains("DouDou", StringComparison.OrdinalIgnoreCase)) continue;
+            var isPhone = phoneSearch?.Invoke(site) == true;
+            if (!isPhone && !site.IsSupported || isUnsupported?.Invoke(site) == true) continue;
+            ranked.Add((site, isPhone ? 0 : ComputeSitePriority(site)));
+        }
+        return ranked.OrderBy(entry => entry.Rank).Take(maxSites).Select(entry => entry.Site).ToList();
+    }
 
     private async Task<int> ReadConcurrencyAsync(CancellationToken token)
     {

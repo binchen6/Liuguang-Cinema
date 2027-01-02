@@ -42,7 +42,11 @@ public sealed partial class VodViewModel : ObservableObject, IDisposable
     public VodViewModel(AppServices services, Action<PlaybackRequest> play)
     {
         _services = services;
-        _play = play;
+        _play = request =>
+        {
+            CancelSourceAggregationForPlayback();
+            play(request);
+        };
         _observedLink = LinkStamp;
         _services.Config.Changed += OnConfigChanged;
         _services.SiteLink.Changed += OnSiteLinkChanged;
@@ -408,6 +412,13 @@ public sealed partial class VodViewModel : ObservableObject, IDisposable
         _ = AggregateSourcesCoreAsync(forceRefresh: false, targetCard: card, targetDetail: detail);
     }
 
+    private void CancelSourceAggregationForPlayback()
+    {
+        try { _sourceAggCts.Cancel(); } catch (ObjectDisposedException) { }
+        IsFindingSources = false;
+        AutoSourceStatus = DetailSources.Count > 1 ? $"已整合 {DetailSources.Count} 个片源" : string.Empty;
+    }
+
     private async Task AggregateSourcesCoreAsync(bool forceRefresh, VodCardViewModel? targetCard = null, VodItem? targetDetail = null)
     {
         var card = targetCard ?? SelectedCard;
@@ -426,18 +437,42 @@ public sealed partial class VodViewModel : ObservableObject, IDisposable
         IsFindingSources = true;
         AutoSourceStatus = "正在自动整合其他片源…";
         if (forceRefresh) DetailStatus = "";
+        using var drainCts = CancellationTokenSource.CreateLinkedTokenSource(ownerToken);
+        var hitGate = new object();
+        var pendingHits = new List<VodItem>();
+        void FlushPendingHits()
+        {
+            VodItem[] batch;
+            lock (hitGate)
+            {
+                if (pendingHits.Count == 0) return;
+                batch = pendingHits.ToArray();
+                pendingHits.Clear();
+            }
+            _dispatcher.TryEnqueue(() =>
+            {
+                if (_disposed || !ReferenceEquals(_sourceAggCts, owner) || !ReferenceEquals(SelectedCard, card)) return;
+                MergeAggregatedCandidates(card, batch);
+                if (!ownerToken.IsCancellationRequested)
+                    AutoSourceStatus = $"正在整合片源… 已找到 {DetailSources.Count} 个";
+            });
+        }
+        var drainTask = Task.Run(async () =>
+        {
+            while (!drainCts.IsCancellationRequested)
+            {
+                try { await Task.Delay(300, drainCts.Token).ConfigureAwait(false); }
+                catch (OperationCanceledException) { break; }
+                FlushPendingHits();
+            }
+        }, CancellationToken.None);
         try
         {
             using var timeout = CancellationTokenSource.CreateLinkedTokenSource(ownerToken);
             timeout.CancelAfter(TimeSpan.FromSeconds(18));
             var candidates = await _services.SourceRecovery.FindAsync(current, limit: 8, onCandidateFound: hit =>
             {
-                _dispatcher.TryEnqueue(() =>
-                {
-                    if (_disposed || ownerToken.IsCancellationRequested || !ReferenceEquals(_sourceAggCts, owner) || !ReferenceEquals(SelectedCard, card)) return;
-                    MergeAggregatedCandidates(card, [hit]);
-                    AutoSourceStatus = $"正在整合片源… 已找到 {DetailSources.Count} 个";
-                });
+                lock (hitGate) pendingHits.Add(hit);
             }, timeout.Token);
             if (_disposed || !ReferenceEquals(SelectedCard, card) || ownerToken.IsCancellationRequested || !ReferenceEquals(_sourceAggCts, owner)) return;
 
@@ -474,8 +509,15 @@ public sealed partial class VodViewModel : ObservableObject, IDisposable
         }
         finally
         {
+            try { drainCts.Cancel(); } catch (ObjectDisposedException) { }
+            try { await drainTask; } catch { }
+            FlushPendingHits();
             if (!_disposed && ReferenceEquals(_sourceAggCts, owner) && ReferenceEquals(SelectedCard, card))
+            {
                 IsFindingSources = false;
+                if (ownerToken.IsCancellationRequested)
+                    AutoSourceStatus = DetailSources.Count > 1 ? $"已整合 {DetailSources.Count} 个片源" : string.Empty;
+            }
         }
     }
 
@@ -581,10 +623,18 @@ public sealed partial class VodViewModel : ObservableObject, IDisposable
         finally
         {
             _refreshingRepository = false;
-            if (!ReferenceEquals(_loadedDocument, _services.Config.Current)) OnConfigChanged(this, EventArgs.Empty);
         }
-        var reloaded = await ReloadCoreAsync(allowFallback: _services.Config.ActiveRepositoryId != _loadedRepositoryId);
-        if (reloaded) StatusMessage = "已刷新当前仓库内容";
+        if (!ReferenceEquals(_loadedDocument, _services.Config.Current) ||
+            _services.Config.ActiveRepositoryId != _loadedRepositoryId)
+        {
+            var reloaded = await ReloadCoreAsync(allowFallback: _services.Config.ActiveRepositoryId != _loadedRepositoryId);
+            if (reloaded) StatusMessage = "已刷新当前仓库内容";
+        }
+        else
+        {
+            SyncRepositoriesFromConfig();
+            StatusMessage = "已刷新当前仓库内容";
+        }
     }
 
     [RelayCommand]
@@ -1059,28 +1109,41 @@ public sealed partial class VodViewModel : ObservableObject, IDisposable
 
     private async Task<(SourceSite Site, CmsResponse Response, bool IsFresh)?> ReadHomeCacheAsync(SourceSite site, bool includeAlternates, CancellationToken token)
     {
-        (SourceSite Site, CmsResponse Response, bool IsFresh)? stale = null;
         var candidates = (includeAlternates
             ? new[] { site }.Concat(AlternateHomeSites().Where(other => other.Key != site.Key))
             : new[] { site }).ToArray();
-        var entries = await _services.Database.GetMetadataAsync(candidates.Select(HomeCatalogKey).ToArray(), token);
-        foreach (var candidate in candidates)
+        var keys = candidates.Select(HomeCatalogKey).ToArray();
+        var entries = await _services.Database.GetMetadataAsync(keys, token);
+        var now = DateTimeOffset.UtcNow;
+
+        bool TryNormalize(string json, out CmsResponse? usable)
         {
+            usable = null;
             try
             {
-                if (_services.Vod.UsePhone(candidate) || Services.Vod.Native.NativeVodProviderRouter.DynamicCatalog(candidate) ||
-                    !entries.TryGetValue(HomeCatalogKey(candidate), out var entry) ||
-                    JsonSerializer.Deserialize<CmsResponse>(entry.Json, JsonUtil.Options) is not { List.Count: > 0 } cached ||
-                    NormalizeHomeResponse(cached) is not { List.Count: > 0 } usable) continue;
-                cached = usable;
-                cached.List = cached.List.Select(Services.Vod.VodClientRouter.DesktopCard).ToList();
-                var fresh = entry.ExpiresAt > DateTimeOffset.UtcNow;
-                if (fresh) return (candidate, cached, true);
-                stale ??= (candidate, cached, false);
+                if (JsonSerializer.Deserialize<CmsResponse>(json, JsonUtil.Options) is not { List.Count: > 0 } parsed ||
+                    NormalizeHomeResponse(parsed) is not { List.Count: > 0 } normalized) return false;
+                normalized.List = normalized.List.Select(Services.Vod.VodClientRouter.DesktopCard).ToList();
+                usable = normalized;
+                return true;
             }
-            catch (JsonException) { }
+            catch (JsonException) { return false; }
         }
-        return stale;
+
+        bool Eligible(SourceSite candidate) => !_services.Vod.UsePhone(candidate) &&
+            !Services.Vod.Native.NativeVodProviderRouter.DynamicCatalog(candidate);
+
+        for (var i = 0; i < candidates.Length; i++)
+        {
+            if (!Eligible(candidates[i]) || !entries.TryGetValue(keys[i], out var entry) || entry.ExpiresAt <= now) continue;
+            if (TryNormalize(entry.Json, out var fresh)) return (candidates[i], fresh!, true);
+        }
+        for (var i = 0; i < candidates.Length; i++)
+        {
+            if (!Eligible(candidates[i]) || !entries.TryGetValue(keys[i], out var entry) || entry.ExpiresAt > now) continue;
+            if (TryNormalize(entry.Json, out var stale)) return (candidates[i], stale!, false);
+        }
+        return null;
     }
 
     private async Task SaveHomeCacheAsync(SourceSite site, CmsResponse response, CancellationToken token)
@@ -1242,9 +1305,11 @@ public sealed partial class VodViewModel : ObservableObject, IDisposable
             _services.Vod.HasSearchPlayback(site!, card.Item, card.SourceRevision);
         var canReuse = !refresh && (freshSearch || card.HasPreloadedDetail && !string.IsNullOrWhiteSpace(card.Item.PlayUrl) &&
             (site is null && card.Item.IsLocalSelection ||
-            sameSite && card.SourceRevision == _services.Vod.CatalogRevision(site!) &&
-            !card.Item.FromLinkedDevice && session == null && !Services.Vod.Native.NativeVodProviderRouter.DynamicCatalog(site!) &&
-            card.DetailLoadedAt > 0 && Environment.TickCount64 - card.DetailLoadedAt < 240_000));
+            sameSite && card.SourceRevision == _services.Vod.CatalogRevision(site!) && card.DetailLoadedAt > 0 &&
+                (!card.Item.FromLinkedDevice && session == null && !Services.Vod.Native.NativeVodProviderRouter.DynamicCatalog(site!) &&
+                    Environment.TickCount64 - card.DetailLoadedAt < 240_000 ||
+                card.Item.FromLinkedDevice && session is not null && ReferenceEquals(session, card.Item.LinkedCatalogSession) &&
+                    Environment.TickCount64 - card.DetailLoadedAt < 180_000)));
         IsDetailLoading = !canReuse;
         DetailStatus = string.Empty;
         if (!IsDownloading) DownloadStatus = string.Empty;

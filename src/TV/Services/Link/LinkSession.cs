@@ -18,10 +18,15 @@ internal sealed class LinkSession(Stream stream, CancellationToken lifetime, Lin
     internal CancellationToken Lifetime => _stop.Token;
     private readonly CancellationTokenSource _stop = CancellationTokenSource.CreateLinkedTokenSource(lifetime);
     private readonly SemaphoreSlim _writer = new(1, 1);
+    // Non-media queries keep their own pool; range reads have a dedicated priority pool
+    // so cross-site search/aggregation can never starve playback chunks.
     private readonly SemaphoreSlim _capacity = medium==LinkMedium.Bluetooth ? new(3, 3) : new(6, 6);
+    private readonly PriorityGate _rangeGate = new(medium==LinkMedium.Bluetooth ? 2 : 4);
     private readonly ConcurrentDictionary<long, TaskCompletionSource<JsonElement>> _pending = new();
     private long _sequence;
     private volatile Dictionary<string, bool> _sites = new(StringComparer.Ordinal);
+    private int _sitesVersion;
+    internal int SitesVersion => Volatile.Read(ref _sitesVersion);
     private volatile HashSet<string> _playback = new(StringComparer.Ordinal);
     private volatile HashSet<string> _interaction = new(StringComparer.Ordinal);
     private volatile HashSet<string> _browseCards = new(StringComparer.Ordinal);
@@ -246,6 +251,7 @@ internal sealed class LinkSession(Stream stream, CancellationToken lifetime, Lin
         _mediaRange = mediaRange;
         _playback = playback;
         _sites = sites;
+        Interlocked.Increment(ref _sitesVersion);
     }
 
     private async Task SendAsync(object message, CancellationToken token)
@@ -306,7 +312,8 @@ internal sealed class LinkSession(Stream stream, CancellationToken lifetime, Lin
     }
 
     internal async Task<JsonElement> QueryAsync(string hash, string op, string value, int page,
-        IReadOnlyDictionary<string, string>? filters, CancellationToken token, string? card = null, bool phoneEntry = false)
+        IReadOnlyDictionary<string, string>? filters, CancellationToken token, string? card = null, bool phoneEntry = false,
+        bool lowPriority = false)
     {
         bool Available() => Supports(hash, op == "search") &&
             (op != "range" || SupportsRange(hash)) &&
@@ -332,13 +339,15 @@ internal sealed class LinkSession(Stream stream, CancellationToken lifetime, Lin
         if (phoneEntry && (page != 1 || filters is not { Count: 1 } || !LinkForm.CanSend(filters)))
             throw Unavailable("接力只允许发送本次确认，请重新打开本站。");
         using var timeout = CancellationTokenSource.CreateLinkedTokenSource(token, _stop.Token);
-        timeout.CancelAfter(TimeSpan.FromSeconds(phoneEntry ? 130 : Bluetooth ? 40 : 24));
+        timeout.CancelAfter(TimeSpan.FromSeconds(phoneEntry ? 130 : op == "range" ? (Bluetooth ? 12 : 7) : Bluetooth ? 40 : 24));
         var id = Interlocked.Increment(ref _sequence);
         var reply = new TaskCompletionSource<JsonElement>(TaskCreationOptions.RunContinuationsAsynchronously);
+        var rangeOp = op == "range";
         var held = false;
         try
         {
-            await _capacity.WaitAsync(timeout.Token).ConfigureAwait(false);
+            if (rangeOp) await _rangeGate.AcquireAsync(lowPriority, timeout.Token).ConfigureAwait(false);
+            else await _capacity.WaitAsync(timeout.Token).ConfigureAwait(false);
             held = true;
             _pending[id] = reply;
             object query = phoneEntry ? new { kind = "query", id, hash, op, value, page, filters, phoneEntry = true }
@@ -369,9 +378,86 @@ internal sealed class LinkSession(Stream stream, CancellationToken lifetime, Lin
                 _ = CancelAsync(id);
             if (held && Volatile.Read(ref _closed) == 0)
             {
-                try { _capacity.Release(); }
-                catch (Exception ex) when (ex is ObjectDisposedException or SemaphoreFullException) { }
+                if (rangeOp) _rangeGate.Release();
+                else
+                {
+                    try { _capacity.Release(); }
+                    catch (Exception ex) when (ex is ObjectDisposedException or SemaphoreFullException) { }
+                }
             }
+        }
+    }
+
+    private sealed class PriorityGate
+    {
+        private sealed class Waiter
+        {
+            internal readonly TaskCompletionSource<bool> Completion = new(TaskCreationOptions.RunContinuationsAsynchronously);
+            internal LinkedListNode<Waiter>? Node;
+            internal bool Granted;
+        }
+
+        private readonly object _sync = new();
+        private readonly int _limit;
+        private int _held;
+        private readonly LinkedList<Waiter> _high = new();
+        private readonly LinkedList<Waiter> _low = new();
+
+        internal PriorityGate(int limit) => _limit = limit;
+
+        internal Task AcquireAsync(bool lowPriority, CancellationToken token)
+        {
+            if (token.IsCancellationRequested) return Task.FromCanceled(token);
+            lock (_sync)
+            {
+                if (_held < _limit && (lowPriority ? _high.Count == 0 && _low.Count == 0 : _high.Count == 0))
+                {
+                    _held++;
+                    return Task.CompletedTask;
+                }
+                var waiter = new Waiter();
+                waiter.Node = (lowPriority ? _low : _high).AddLast(waiter);
+                if (token.CanBeCanceled)
+                    token.Register(static state =>
+                    {
+                        var (gate, item) = ((PriorityGate Gate, Waiter Item))state!;
+                        gate.Cancel(item);
+                    }, (this, waiter));
+                return waiter.Completion.Task;
+            }
+        }
+
+        private void Cancel(Waiter waiter)
+        {
+            lock (_sync)
+            {
+                if (waiter.Granted || waiter.Node is null) return;
+                waiter.Node.List?.Remove(waiter.Node);
+                waiter.Node = null;
+            }
+            waiter.Completion.TrySetCanceled();
+        }
+
+        internal void Release()
+        {
+            List<Waiter>? granted = null;
+            lock (_sync)
+            {
+                if (_held > 0) _held--;
+                while (_held < _limit)
+                {
+                    var queue = _high.First is not null ? _high : _low.First is not null ? _low : null;
+                    if (queue is null) break;
+                    var waiter = queue.First!.Value;
+                    queue.RemoveFirst();
+                    waiter.Node = null;
+                    waiter.Granted = true;
+                    _held++;
+                    (granted ??= []).Add(waiter);
+                }
+            }
+            if (granted is not null)
+                foreach (var waiter in granted) waiter.Completion.TrySetResult(true);
         }
     }
 

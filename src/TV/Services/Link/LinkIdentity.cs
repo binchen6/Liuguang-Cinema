@@ -1,4 +1,5 @@
 using System.Globalization;
+using System.Runtime.CompilerServices;
 using System.Security.Cryptography;
 using System.Text;
 using System.Text.Json;
@@ -15,7 +16,12 @@ internal static class LinkIdentity
         or "native-crypto-unverified" or "desktop-adapter-unavailable" or "pack-unadaptable" or "pack-info-only"
         or "amns-tsty-signature" or "amns-hxq-signature" or "amns-hema-session" or "android-link-unavailable";
 
-    public static string Digest(SourceSite site)
+    private static readonly ConditionalWeakTable<SourceSite, string> Digests = new();
+
+    public static string Digest(SourceSite site) =>
+        Digests.GetValue(site, static s => ComputeDigest(s));
+
+    private static string ComputeDigest(SourceSite site)
     {
         // A settings, drive or marketplace component can provide its own directory.
         // This digest alone grants no access. The phone must announce the exact match.

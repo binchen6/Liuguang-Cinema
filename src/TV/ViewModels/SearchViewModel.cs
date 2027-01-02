@@ -1,4 +1,6 @@
 using System.Collections.ObjectModel;
+using System.Collections.Specialized;
+using System.ComponentModel;
 using System.Net;
 using System.Text.Json;
 using TV.Services.Vod.Native;
@@ -78,8 +80,23 @@ public sealed partial class SearchViewModel(AppServices services, Action<VodCard
             try { Requests.Dispose(); } catch (ObjectDisposedException) { }
         }
     }
+    private sealed class BatchRowsCollection : ObservableCollection<VodCardViewModel>
+    {
+        internal void ReplaceAll(List<VodCardViewModel> next)
+        {
+            if (Count == next.Count && Items.SequenceEqual(next)) return;
+            var keep = new HashSet<VodCardViewModel>(next);
+            foreach (var old in Items) if (!keep.Contains(old)) old.SearchSourceCount = 1;
+            Items.Clear();
+            foreach (var item in next) Items.Add(item);
+            OnPropertyChanged(new PropertyChangedEventArgs(nameof(Count)));
+            OnPropertyChanged(new PropertyChangedEventArgs("Item[]"));
+            OnCollectionChanged(new NotifyCollectionChangedEventArgs(NotifyCollectionChangedAction.Reset));
+        }
+    }
+
     private sealed record CachedSuggestions(string[] Titles, DateTimeOffset ExpiresAt);
-    private readonly record struct WorkKey(string Name, string Year, string Type);
+    private readonly record struct WorkKey(string Name, string Year, string Type, string Area);
     private SearchRun? _run;
     private Task? _readHistory;
     private readonly List<SearchGroup> _groups = [];
@@ -99,10 +116,16 @@ public sealed partial class SearchViewModel(AppServices services, Action<VodCard
     private string _scopePeer = "";
     private HashSet<SourceSite> _linkedSites = [];
     private int _scopeRevision;
+    private CancellationTokenSource? _scopeScanCts;
+    private int _scopeScanGeneration;
+    private string _scopeSemanticKey = string.Empty;
+    private bool _disposed;
+    private CancellationTokenSource? _rowFlushCts;
+    private bool _rowsDirty;
     internal event EventHandler? ScopesChanged;
     private int _maximumRequests = Services.Vod.SourceRecoveryService.DefaultSearchConcurrency;
 
-    public ObservableCollection<VodCardViewModel> Rows { get; } = [];
+    public ObservableCollection<VodCardViewModel> Rows { get; } = new BatchRowsCollection();
     public ObservableCollection<string> RecentSearches { get; } = [];
     public ObservableCollection<SearchScope> Scopes { get; } = [];
     public IReadOnlyList<string> Types { get; } = ["全部", "电影", "电视剧", "动漫", "综艺"];
@@ -165,7 +188,6 @@ public sealed partial class SearchViewModel(AppServices services, Action<VodCard
         var keyword = Query.Trim();
         if (keyword.Length == 0) return;
 
-        if (services.Config.Current is { } current) SetScopes(current);
         CancelPending();
         foreach (var choice in Scopes) choice.Group = null;
         var cancellation = new CancellationTokenSource();
@@ -194,7 +216,7 @@ public sealed partial class SearchViewModel(AppServices services, Action<VodCard
                 ShowsHistory = true;
                 return;
             }
-            SetScopes(config);
+            await SetScopesNowAsync(config, false, token);
             token.ThrowIfCancellationRequested();
             var explicitScope = Scope?.Site;
             var candidateChoices = Scopes.Where(choice => choice.Site is not null)
@@ -249,12 +271,15 @@ public sealed partial class SearchViewModel(AppServices services, Action<VodCard
 
     public void Dispose()
     {
+        _disposed = true;
         if (_configSubscribed)
         {
             _configSubscribed = false;
             services.Config.Changed -= OnConfigChanged;
             services.SiteLink.Changed -= OnSiteLinkChanged;
         }
+        try { _scopeScanCts?.Cancel(); } catch (ObjectDisposedException) { }
+        try { _rowFlushCts?.Cancel(); } catch (ObjectDisposedException) { }
         CancelPending();
     }
 
@@ -280,6 +305,12 @@ public sealed partial class SearchViewModel(AppServices services, Action<VodCard
             group.Status = "等待搜索";
             try
             {
+                using var deadline = CancellationTokenSource.CreateLinkedTokenSource(token);
+                CmsResponse response;
+                bool expanded;
+                int revision;
+                object? session;
+                SearchRelevance matcher;
                 await run.Requests.WaitAsync(token);
                 try
                 {
@@ -287,58 +318,59 @@ public sealed partial class SearchViewModel(AppServices services, Action<VodCard
                     group.State = SiteSearchState.Searching;
                     group.Status = "正在搜索";
                     IsSearching = true;
-                    using var deadline = CancellationTokenSource.CreateLinkedTokenSource(token);
-                    var session = services.Vod.PhoneSession(group.Site,search:true);
+                    session = services.Vod.PhoneSession(group.Site,search:true);
                     var budget = TimeSpan.FromSeconds(session == null ? Math.Clamp(group.Site.Timeout, 5, 35) :
                         services.SiteLink.CurrentSession?.Bluetooth == true ? 41 : 25);
                     deadline.CancelAfter(budget);
-                    var revision = services.Vod.CatalogRevision(group.Site);
-                    var matcher = run.Relevance ??= new SearchRelevance(query);
-                    var (response,expanded) = await SearchAttempts.RunAsync(query, group.MayBroaden ? matcher.Alternate() : null,
+                    revision = services.Vod.CatalogRevision(group.Site);
+                    matcher = run.Relevance ??= new SearchRelevance(query);
+                    (response,expanded) = await SearchAttempts.RunAsync(query, group.MayBroaden ? matcher.Alternate() : null,
                         (word,stop) => services.Vod.SearchAsync(group.Site, word, 1, stop), budget,deadline.Token,token);
-                    token.ThrowIfCancellationRequested();
-                    // Keep title folding, scoring and duplicate checks away from WinUI.
-                    // Only create the cards and publish the sorted rows on this dispatcher.
-                    var items = await Task.Run(() => response.List.Where(item => !string.IsNullOrWhiteSpace(item.Id) &&
-                            !string.IsNullOrWhiteSpace(item.Name) &&
-                            !Services.Spider.SpiderVodClient.IsLoadingPlaceholderItem(item))
-                .DistinctBy(item => item.BrowseKey, StringComparer.Ordinal).Take(80)
-                        .Select(item =>
-                        {
-                            token.ThrowIfCancellationRequested();
-                            return (Item: item, Score: matcher.Score(item), Key: GetWorkKey(item));
-                        }).Where(hit => !expanded || hit.Score >= 515)
-                        .ToArray(), token);
-                    token.ThrowIfCancellationRequested();
-                    if (!ReferenceEquals(run, _run) || revision != services.Vod.CatalogRevision(group.Site) ||
-                        !ReferenceEquals(session,services.Vod.PhoneSession(group.Site,search:true)) ||
-                        response.FromLinkedDevice != (session != null) || session != null &&
-                        items.Any(hit => !ReferenceEquals(hit.Item.LinkedCatalogSession,session)))
+                }
+                finally { run.Requests.Release(); }
+                token.ThrowIfCancellationRequested();
+                // Keep title folding, scoring and duplicate checks away from WinUI and outside the network semaphore.
+                var items = await Task.Run(() => response.List.Where(item => !string.IsNullOrWhiteSpace(item.Id) &&
+                        !string.IsNullOrWhiteSpace(item.Name) &&
+                        !Services.Spider.SpiderVodClient.IsLoadingPlaceholderItem(item))
+            .DistinctBy(item => item.BrowseKey, StringComparer.Ordinal).Take(80)
+                    .Select(item =>
+                    {
+                        token.ThrowIfCancellationRequested();
+                        return (Item: item, Score: matcher.Score(item), Key: GetWorkKey(item));
+                    }).Where(hit => !expanded || hit.Score >= 515)
+                    .ToArray(), token);
+                token.ThrowIfCancellationRequested();
+                if (!ReferenceEquals(run, _run) || !_groups.Contains(group) ||
+                    revision != services.Vod.CatalogRevision(group.Site) ||
+                    !ReferenceEquals(session,services.Vod.PhoneSession(group.Site,search:true)) ||
+                    response.FromLinkedDevice != (session != null) || session != null &&
+                    items.Any(hit => !ReferenceEquals(hit.Item.LinkedCatalogSession,session)))
+                {
+                    if (ReferenceEquals(run, _run) && _groups.Contains(group))
                     {
                         group.State = SiteSearchState.Paused;
                         group.Status = "站点已更新，请重试";
                         group.CanRetry = true;
-                        return;
                     }
-                    var replacing = group.Hits.Count > 0;
-                    foreach (var previous in group.Hits) _workKeys.Remove(previous);
-                    var loaded = Environment.TickCount64;
-                    group.Hits = items.Select(hit => new VodCardViewModel(hit.Item, services)
-                    {
-                        SearchScore = hit.Score, SourceRevision = revision, SearchLoadedAt = loaded
-                    }).ToArray();
-                    for (var i = 0; i < items.Length; i++) _workKeys[group.Hits[i]] = items[i].Key;
-                    _byTitle[group] = group.Hits.ToLookup(hit => _workKeys[hit]?.Name ?? string.Empty, StringComparer.Ordinal);
-                    HarvestSessionTitles(group.Hits.Where(hit => !hit.Item.LinkedTemporary).Take(20).Select(hit => hit.Item.Name));
-                    group.Expanded = expanded;
-                    group.State = SiteSearchState.Finished;
-                    group.Page = 1;
-                    group.MatchedQuery = expanded ? matcher.Alternate() ?? query : query;
-                    group.HasMore = SearchAttempts.HasNext(response, 1, items.Length);
-                    if (replacing) ApplyFilters();
-                    else UpdateGroupRows(group);
+                    return;
                 }
-                finally { run.Requests.Release(); }
+                foreach (var previous in group.Hits) _workKeys.Remove(previous);
+                var loaded = Environment.TickCount64;
+                group.Hits = items.Select(hit => new VodCardViewModel(hit.Item, services)
+                {
+                    SearchScore = hit.Score, SourceRevision = revision, SearchLoadedAt = loaded
+                }).ToArray();
+                for (var i = 0; i < items.Length; i++) _workKeys[group.Hits[i]] = items[i].Key;
+                _byTitle[group] = group.Hits.ToLookup(hit => _workKeys[hit]?.Name ?? string.Empty, StringComparer.Ordinal);
+                HarvestSessionTitles(group.Hits.Where(hit => !hit.Item.LinkedTemporary).Take(20).Select(hit => hit.Item.Name));
+                group.Expanded = expanded;
+                group.State = SiteSearchState.Finished;
+                group.Page = 1;
+                group.MatchedQuery = expanded ? matcher.Alternate() ?? query : query;
+                group.HasMore = SearchAttempts.HasNext(response, 1, items.Length);
+                UpdateGroupStatus(group);
+                RequestRowsFlush();
             }
             catch (OperationCanceledException) when (token.IsCancellationRequested) { }
             catch (ObjectDisposedException) when (token.IsCancellationRequested) { }
@@ -403,22 +435,106 @@ public sealed partial class SearchViewModel(AppServices services, Action<VodCard
 
     private void SetScopes(ConfigDocument config, bool linkChanged = false)
     {
-        var selectedKey = Scope?.Site?.Key;
+        try { _scopeScanCts?.Cancel(); } catch (ObjectDisposedException) { }
+        var cts = new CancellationTokenSource();
+        _scopeScanCts = cts;
+        _ = SetScopesNowAsync(config, linkChanged, cts.Token);
+    }
+
+    private async Task SetScopesNowAsync(ConfigDocument config, bool linkChanged, CancellationToken token)
+    {
+        var generation = Interlocked.Increment(ref _scopeScanGeneration);
         var stamp = LinkStamp;
         var binding = services.SiteLink.Paired ? services.SiteLink.CertificateId : "";
-        var samePeer = binding.Length > 0 && _scopePeer == binding;
-        _scopePeer = binding;
-        var linked = config.Sites.Where(site => services.Vod.UsePhone(site)).ToHashSet();
-        var available = config.Sites
-            .Where(services.Vod.CanSearch)
-            .Where(site => !services.SourceRecovery.IsUnsupportedNativeSite(site))
-            .OrderBy(Services.Vod.SourceRecoveryService.ComputeSitePriority)
-            .ToArray();
-        var sameConfig = ReferenceEquals(config,_scopeConfig);
+        var snapshot = config.Sites.ToArray();
+        var router = services.Vod;
+        var recovery = services.SourceRecovery;
+        try
+        {
+            var (linked, available) = await Task.Run(() =>
+            {
+                var linkedSet = snapshot.Where(site => router.UsePhone(site)).ToHashSet();
+                var found = snapshot.Where(site => router.CanSearch(site))
+                    .Where(site => !recovery.IsUnsupportedNativeSite(site))
+                    .OrderBy(Services.Vod.SourceRecoveryService.ComputeSitePriority)
+                    .ToArray();
+                return (linkedSet, found);
+            }, token);
+            if (token.IsCancellationRequested || _disposed || generation != Volatile.Read(ref _scopeScanGeneration) ||
+                !ReferenceEquals(stamp, LinkStamp) || !ReferenceEquals(services.Config.Current, config)) return;
+            ApplyScannedScopes(config, available, linked, linkChanged, stamp, binding);
+        }
+        catch (OperationCanceledException) when (token.IsCancellationRequested) { }
+        catch (Exception ex) { if (!_disposed) Diagnostics.Log($"搜索范围更新失败: {ex.GetType().Name}"); }
+    }
+
+    private bool SyncScopesCollection(List<SearchScope> desired)
+    {
+        var changed = false;
+        for (var i = Scopes.Count - 1; i >= 0; i--)
+        {
+            if (desired.Contains(Scopes[i])) continue;
+            Scopes.RemoveAt(i);
+            changed = true;
+        }
+        for (var i = 0; i < desired.Count; i++)
+        {
+            if (i < Scopes.Count && ReferenceEquals(Scopes[i], desired[i])) continue;
+            var existing = Scopes.IndexOf(desired[i]);
+            if (existing >= 0) Scopes.Move(existing, i);
+            else Scopes.Insert(i, desired[i]);
+            changed = true;
+        }
+        return changed;
+    }
+
+    private void ApplyScannedScopes(ConfigDocument config, SourceSite[] available, HashSet<SourceSite> linked,
+        bool linkChanged, object? stamp, string binding)
+    {
+        var semanticKey = string.Join("\n", available.Select(site =>
+            $"{site.Key}|{site.Api}|{site.Type}|{Services.Vod.SourceRecoveryService.ComputeSitePriority(site)}|{(linked.Contains(site) ? 1 : 0)}"));
         var routeChanged = !ReferenceEquals(stamp,_scopeLink) && (linked.Count > 0 || _linkedSites.Count > 0);
-        _scopeLink = stamp;
-        if (!routeChanged && sameConfig && Scopes.Count == available.Length + 1 &&
-            Scopes.Skip(1).Select(entry => entry.Site).SequenceEqual(available)) return;
+        var samePeer = binding.Length > 0 && _scopePeer == binding;
+        var sameConfig = ReferenceEquals(config,_scopeConfig);
+
+        if (semanticKey == _scopeSemanticKey && ReferenceEquals(stamp, _scopeLink) && _scopeConfig is not null)
+        {
+            _scopeConfig = config;
+            _scopePeer = binding;
+            return;
+        }
+
+        var existingBySite = Scopes.Where(entry => entry.Site is not null)
+            .ToDictionary(entry => entry.Site!, entry => entry);
+
+        if (!linkChanged && _scopeConfig is not null && (samePeer || binding.Length == 0))
+        {
+            // Repository document replaced, but scope membership is unchanged for surviving keys:
+            // keep in-flight searches, keywords and completed results intact.
+            var availableKeys = available.Select(site => site.Key).ToHashSet(StringComparer.Ordinal);
+            var removed = _groups.Where(group => !availableKeys.Contains(group.Site.Key)).ToArray();
+            foreach (var group in removed)
+            {
+                _groups.Remove(group);
+                _byTitle.Remove(group);
+                foreach (var hit in group.Hits) _workKeys.Remove(hit);
+            }
+            var desired = new List<SearchScope> { _all };
+            foreach (var site in available)
+                desired.Add(existingBySite.GetValueOrDefault(site) ?? new SearchScope(site.Name, site));
+            var scopesChanged = SyncScopesCollection(desired);
+            _scopePeer = binding;
+            _scopeLink = stamp;
+            _linkedSites = linked;
+            _scopeSemanticKey = semanticKey;
+            _scopeConfig = config;
+            if (Scope is null || !Scopes.Contains(Scope)) Scope = _all;
+            if (removed.Length > 0) FlushRowsNow();
+            else UpdateProgress();
+            if (scopesChanged) ScopesChanged?.Invoke(this, EventArgs.Empty);
+            return;
+        }
+
         // A new session may advertise exactly the same keys. Keep completed
         // desktop results, discard session-bound cards and cancel the old run.
         var resume = linkChanged && samePeer && sameConfig && routeChanged && _run != null && !ShowsHistory &&
@@ -428,8 +544,7 @@ public sealed partial class SearchViewModel(AppServices services, Action<VodCard
                 group.Hits.All(hit => hit.SourceRevision == services.Vod.CatalogRevision(group.Site)))
             .ToDictionary(group => group.Site);
         _linkedSites = linked;
-        // A repository can reuse site keys. Neither pending groups nor suggestions belong to its replacement.
-        if (_scopeConfig is not null)
+        if (_scopeConfig is not null || _run != null)
         {
             CancelPending();
             _groups.Clear();
@@ -445,14 +560,16 @@ public sealed partial class SearchViewModel(AppServices services, Action<VodCard
             _slowSuggestSites.Clear();
             _sessionTitles.Clear();
             _sessionTitleSet.Clear();
-            if (!ReferenceEquals(config, _scopeConfig)) selectedKey = null;
         }
         _scopeRevision++;
+        _scopePeer = binding;
+        _scopeLink = stamp;
+        _scopeSemanticKey = semanticKey;
         _scopeConfig = config;
-        Scopes.Clear();
-        Scopes.Add(_all);
-        foreach (var site in available) Scopes.Add(new SearchScope(site.Name, site));
-        Scope = Scopes.FirstOrDefault(entry => entry.Site?.Key == selectedKey) ?? _all;
+        var rebuilt = new List<SearchScope> { _all };
+        foreach (var site in available) rebuilt.Add(existingBySite.GetValueOrDefault(site) ?? new SearchScope(site.Name, site));
+        SyncScopesCollection(rebuilt);
+        Scope = Scopes.FirstOrDefault(entry => entry == Scope) ?? _all;
         if (resume)
         {
             var run = new SearchRun(new CancellationTokenSource(),new SemaphoreSlim(_maximumRequests,_maximumRequests))
@@ -468,10 +585,9 @@ public sealed partial class SearchViewModel(AppServices services, Action<VodCard
                 foreach (var hit in group.Hits) _workKeys[hit] = GetWorkKey(hit.Item);
                 _byTitle[group] = group.Hits.ToLookup(hit => _workKeys[hit]?.Name ?? string.Empty,StringComparer.Ordinal);
                 HarvestSessionTitles(group.Hits.Where(hit => !hit.Item.LinkedTemporary).Take(20).Select(hit => hit.Item.Name));
-                UpdateGroupRows(group);
             }
+            FlushRowsNow();
             if (_groups.Count == 0) Status = "暂无可搜索站点";
-            else UpdateProgress();
             foreach (var group in _groups.Where(group => group.IsPending).ToArray())
                 _ = SearchSiteAsync(group,run,run.Cancellation.Token);
         }
@@ -523,7 +639,8 @@ public sealed partial class SearchViewModel(AppServices services, Action<VodCard
         if (leftKey.Name != rightKey.Name) return false;
         if (leftKey.Type.Length > 0 && rightKey.Type.Length > 0 && leftKey.Type != rightKey.Type) return false;
         if (leftKey.Year.Length == 4 && rightKey.Year.Length == 4 && leftKey.Year != rightKey.Year) return false;
-        return CompatibleArea(left.Area, right.Area) && SearchScoring.ShareCompatibleDirector(left.Director, right.Director);
+        return (leftKey.Area.Length == 0 || rightKey.Area.Length == 0 || leftKey.Area == rightKey.Area) &&
+            SearchScoring.ShareCompatibleDirector(left.Director, right.Director);
     }
 
     private static WorkKey? GetWorkKey(VodItem item)
@@ -536,54 +653,106 @@ public sealed partial class SearchViewModel(AppServices services, Action<VodCard
         if (season is >= 2) name += $"#s{season.Value}";
         var year = item.Year.Length == 4 && item.Year.All(char.IsAsciiDigit) ? item.Year : string.Empty;
         var type = SearchScoring.CanonicalType(item);
-        return new(name, year, type);
+        return new(name, year, type, SearchScoring.NormalizeArea(item.Area));
     }
 
-    private static bool CompatibleArea(string left, string right)
-    {
-        var normLeft = SearchScoring.NormalizeArea(left);
-        var normRight = SearchScoring.NormalizeArea(right);
-        return normLeft.Length == 0 || normRight.Length == 0 || normLeft == normRight;
-    }
-
-    private void UpdateGroupRows(SearchGroup group, int previousCount = 0)
+    private void UpdateGroupStatus(SearchGroup group)
     {
         if (group.State != SiteSearchState.Finished) return;
         var year = Year.Trim();
         bool Matches(VodCardViewModel card) => SearchScoring.MatchesType(card.Item, SelectedType) &&
             (year.Length == 0 || card.Item.Year.Contains(year, StringComparison.Ordinal));
-        var visible = group.Hits.Skip(previousCount).Where(Matches).ToArray();
-        var total = previousCount == 0 ? visible.Length : group.Hits.Count(Matches);
+        var total = group.Hits.Count(Matches);
         if (!group.CanRetry && !group.CanVerify)
             group.Status = total > 0 ? $"{total} 条{(group.Expanded ? "相关" : "")}结果" : group.Hits.Count > 0 ? "筛选无结果" : "无结果";
-        if (Scope?.Site is not null && Scope.Site != group.Site) return;
-        var ambiguous = group.Hits.Select(KeyFor).Where(key => key.HasValue).Select(key => key.GetValueOrDefault())
-            .GroupBy(key => key).Where(items => items.Skip(1).Any()).Select(items => items.Key).ToHashSet();
-        foreach (var card in visible)
+    }
+
+    private void RequestRowsFlush()
+    {
+        _rowsDirty = true;
+        if (_rowFlushCts is { IsCancellationRequested: false }) return;
+        var cts = new CancellationTokenSource();
+        _rowFlushCts = cts;
+        _ = FlushRowsLaterAsync(cts);
+    }
+
+    private async Task FlushRowsLaterAsync(CancellationTokenSource cts)
+    {
+        try
         {
-            if (Scope?.Site is null && KeyFor(card) is { } key && !ambiguous.Contains(key) &&
-                TryMergeVisibleWork(key, card)) continue;
-            var low = 0;
-            var high = Rows.Count;
-            while (low < high)
+            await Task.Delay(100, cts.Token).ConfigureAwait(false);
+            _dispatcher.TryEnqueue(() =>
             {
-                var mid = low + (high - low) / 2;
-                var comparison = SortIndex == 1 ? string.CompareOrdinal(card.Item.Year, Rows[mid].Item.Year) : 0;
-                if (comparison == 0) comparison = card.SearchScore.CompareTo(Rows[mid].SearchScore);
-                if (comparison > 0) high = mid;
-                else low = mid + 1;
-            }
-            Rows.Insert(low, card);
+                if (!ReferenceEquals(_rowFlushCts, cts)) return;
+                _rowFlushCts = null;
+                cts.Dispose();
+                if (!_rowsDirty || _disposed) return;
+                _rowsDirty = false;
+                RebuildRowsNow();
+                UpdateProgress();
+            });
         }
-        if (visible.Length > 0)
-            services.Images.Prefetch(visible.Take(12).Select(c => c.Item.BestPicture), maxCount: 12);
+        catch (OperationCanceledException) { }
+    }
+
+    private void FlushRowsNow()
+    {
+        if (_rowFlushCts is { } pending)
+        {
+            _rowFlushCts = null;
+            try { pending.Cancel(); } catch (ObjectDisposedException) { }
+            pending.Dispose();
+        }
+        _rowsDirty = false;
+        RebuildRowsNow();
+        if (_groups.Count > 0) UpdateProgress();
+    }
+
+    private void RebuildRowsNow()
+    {
+        _visibleWorks.Clear();
+        var year = Year.Trim();
+        var scopeSite = Scope?.Site;
+        var candidates = new List<VodCardViewModel>();
+        var prefetch = new List<string>();
+        foreach (var group in _groups)
+        {
+            if (group.State != SiteSearchState.Finished) continue;
+            UpdateGroupStatus(group);
+            if (scopeSite is not null && !ReferenceEquals(scopeSite, group.Site)) continue;
+            var visible = new List<VodCardViewModel>();
+            foreach (var card in group.Hits)
+            {
+                if (!SearchScoring.MatchesType(card.Item, SelectedType) ||
+                    year.Length > 0 && !card.Item.Year.Contains(year, StringComparison.Ordinal)) continue;
+                card.SearchSourceCount = 1;
+                visible.Add(card);
+            }
+            if (visible.Count == 0) continue;
+            var ambiguous = group.Hits.Select(KeyFor).Where(key => key.HasValue).Select(key => key.GetValueOrDefault())
+                .GroupBy(key => key).Where(items => items.Skip(1).Any()).Select(items => items.Key).ToHashSet();
+            foreach (var card in visible)
+            {
+                if (scopeSite is null && KeyFor(card) is { } key && !ambiguous.Contains(key) &&
+                    TryMergeVisibleWork(key, card)) continue;
+                candidates.Add(card);
+            }
+            prefetch.AddRange(visible.Take(12).Select(card => card.Item.BestPicture));
+        }
+        List<VodCardViewModel> sorted = SortIndex == 1
+            ? candidates.OrderByDescending(card => card.Item.Year, StringComparer.Ordinal)
+                .ThenByDescending(card => card.SearchScore).ToList()
+            : candidates.OrderByDescending(card => card.SearchScore).ToList();
+        ((BatchRowsCollection)Rows).ReplaceAll(sorted);
+        if (prefetch.Count > 0)
+            services.Images.Prefetch(prefetch.Distinct().Take(12).Select(url => url), maxCount: 12);
     }
 
     private bool TryMergeVisibleWork(WorkKey key, VodCardViewModel card)
     {
         // Bucket by canonical title + coarse type so an entry missing Year can still coalesce with a dated entry
         // while SameWork strictly rejects conflicting 4-digit years.
-        var bucketKey = new WorkKey(key.Name, string.Empty, key.Type);
+        var bucketKey = new WorkKey(key.Name, string.Empty, key.Type, string.Empty);
         if (!_visibleWorks.TryGetValue(bucketKey, out var works))
             _visibleWorks[bucketKey] = works = [];
         var matches = works.Where(sources => sources.All(source =>
@@ -653,9 +822,7 @@ public sealed partial class SearchViewModel(AppServices services, Action<VodCard
     private void ApplyFilters()
     {
         if (_deferFilters) return;
-        ClearRows();
-        foreach (var group in _groups) UpdateGroupRows(group);
-        if (_groups.Count > 0) UpdateProgress();
+        FlushRowsNow();
     }
 
     private async Task ReadHistoryAsync()
@@ -894,7 +1061,7 @@ public sealed partial class SearchViewModel(AppServices services, Action<VodCard
             if (revision != _scopeRevision || !ReferenceEquals(session,services.Vod.PhoneSession(site,search:true))) return [];
             using var deadline = CancellationTokenSource.CreateLinkedTokenSource(token);
             deadline.CancelAfter(TimeSpan.FromMilliseconds(session == null ? 1800 : 3200));
-            var response = await services.Vod.SearchAsync(site, query, 1, deadline.Token);
+            var response = await services.Vod.SearchSuggestionsAsync(site, query, deadline.Token);
             if (revision != _scopeRevision || !ReferenceEquals(session,services.Vod.PhoneSession(site,search:true))) return [];
             return response.List
                 .Where(item => !item.LinkedTemporary && !Services.Spider.SpiderVodClient.IsLoadingPlaceholderItem(item))

@@ -80,6 +80,7 @@ public sealed partial class SourceConfigService : IDisposable
             PublishCurrent();
         }
         finally { _loadLock.Release(); }
+        RaiseChanged();
     }
 
     public async Task<IReadOnlyList<SourceRepository>> GetRepositoriesAsync(CancellationToken cancellationToken = default)
@@ -109,6 +110,7 @@ public sealed partial class SourceConfigService : IDisposable
             if (Uri.TryCreate(target.Url, UriKind.Absolute, out var uri) && !uri.IsFile) _ = RefreshBackgroundAsync();
         }
         finally { _loadLock.Release(); }
+        RaiseChanged();
     }
 
     public Task ImportAsync(string url, CancellationToken cancellationToken = default) =>
@@ -316,6 +318,7 @@ public sealed partial class SourceConfigService : IDisposable
             EnsurePeriodicRefresh();
         }
         finally { _loadLock.Release(); }
+        RaiseChanged();
     }
 
     private async Task ReadImportsAsync(CancellationToken token)
@@ -442,8 +445,9 @@ public sealed partial class SourceConfigService : IDisposable
         ActiveRepository = active;
         Current = active?.Document ?? new ConfigDocument();
         ActiveUrl = active?.Url ?? EmptyRepositoryName;
-        Changed?.Invoke(this, EventArgs.Empty);
     }
+
+    private void RaiseChanged() => Changed?.Invoke(this, EventArgs.Empty);
 
     // A stored snapshot or paired import is still repository data, never the built-in account library.
     private static void ExcludeReservedSites(ConfigDocument doc)
@@ -496,6 +500,7 @@ public sealed partial class SourceConfigService : IDisposable
     {
         if (Current is null)
         {
+            var published = false;
             await _loadLock.WaitAsync(cancellationToken).ConfigureAwait(false);
             try
             {
@@ -503,11 +508,13 @@ public sealed partial class SourceConfigService : IDisposable
                 {
                     await ReadImportsAsync(cancellationToken).ConfigureAwait(false);
                     PublishCurrent();
+                    published = true;
                     EnsurePeriodicRefresh();
                     _ = RefreshBackgroundAsync();
                 }
             }
             finally { _loadLock.Release(); }
+            if (published) RaiseChanged();
         }
         if (force) await RefreshActiveAsync(cancellationToken).ConfigureAwait(false);
         return Current!;
@@ -521,6 +528,41 @@ public sealed partial class SourceConfigService : IDisposable
     {
         var bytes = JsonSerializer.SerializeToUtf8Bytes(new { site.RepositoryUrl, site.RepositorySpider, Site = site }, JsonUtil.Options);
         return "vod.home:" + Convert.ToHexString(SHA256.HashData(bytes));
+    }
+
+    private static string ComputeSemanticSignature(ConfigDocument doc)
+    {
+        var sb = new StringBuilder();
+        void Add(string? value) { sb.Append(value?.Length ?? -1).Append(':').Append(value); }
+        void AddJson(JsonElement el) => Add(el.ValueKind is JsonValueKind.Undefined or JsonValueKind.Null ? "" : el.GetRawText());
+        Add(doc.Spider);
+        Add(doc.Message);
+        foreach (var flag in doc.Flags) Add(flag);
+        foreach (var depot in doc.Urls) { Add(depot.Name); Add(depot.Url); }
+        foreach (var house in doc.StoreHouse) { Add(house.SourceName); Add(house.SourceUrl); }
+        foreach (var uz in doc.UzExtensions ?? []) { Add(uz.Name); Add(uz.Api); sb.Append(uz.Type).Append('.'); Add(uz.Version); }
+        foreach (var parse in doc.Parses)
+        {
+            Add(parse.Name); sb.Append(parse.Type).Append('.'); Add(parse.Url);
+            AddJson(parse.Ext); AddJson(parse.Header);
+        }
+        foreach (var site in doc.Sites)
+        {
+            Add(site.Key); Add(site.Name); sb.Append(site.Type).Append('.');
+            Add(site.Api); Add(site.DesktopApi); Add(site.Jar); Add(site.EffectiveJar);
+            Add(site.PlayUrl); Add(site.Click);
+            sb.Append(site.Searchable).Append(',').Append(site.Changeable).Append(',')
+                .Append(site.QuickSearch).Append(',').Append(site.Filterable).Append(',').Append(site.Timeout).Append('.');
+            foreach (var category in site.Categories) Add(category);
+            Add(Link.LinkIdentity.Digest(site, "cfg-refresh-signature"));
+        }
+        foreach (var live in doc.Lives)
+        {
+            Add(live.Name); sb.Append(live.Type).Append('.'); Add(live.Url);
+            Add(live.UserAgent); Add(live.Epg); Add(live.Logo);
+            AddJson(live.Channels); Add(live.Inline); Add(live.Group); AddJson(live.Header);
+        }
+        return Convert.ToHexString(SHA256.HashData(Encoding.UTF8.GetBytes(sb.ToString())));
     }
 
     private async Task RefreshActiveAsync(CancellationToken token, string? scheduledId = null)
@@ -563,6 +605,7 @@ public sealed partial class SourceConfigService : IDisposable
             HydrateDocument(document, snapshot.Url, snapshot.GroupUrl, string.IsNullOrWhiteSpace(snapshot.AdapterIdentity)
                 ? Packs.RepoPackService.ComputeRepositoryFingerprint(snapshot.Document) : snapshot.AdapterIdentity,
                 snapshot.IsLinked,usedUrl);
+            var published = false;
             await _loadLock.WaitAsync(token).ConfigureAwait(false);
             try
             {
@@ -573,26 +616,35 @@ public sealed partial class SourceConfigService : IDisposable
                 var latest = _imports[index];
                 // A slow response must not undo a reimport, removal or new backup choice.
                 if (!ReferenceEquals(latest.Document, snapshot.Document) || latest.BackupUrl != snapshot.BackupUrl) return;
+                var contentSame = string.Equals(ComputeSemanticSignature(document), ComputeSemanticSignature(latest.Document),
+                    StringComparison.Ordinal);
+                var resolvedSame = usedUrl == (latest.ResolvedUrl ?? latest.Url);
+                var nowStamp = DateTimeOffset.Now.ToString("O");
+                if (contentSame && resolvedSame)
+                {
+                    LastRefreshNotice = notice;
+                    await _database.SetSettingAsync(RefreshSetting(id), nowStamp, token).ConfigureAwait(false);
+                    return;
+                }
+                var nextResolved = usedUrl == latest.Url ? null : usedUrl;
                 var updated = _imports.ToList();
-                if (usedUrl == (latest.ResolvedUrl ?? latest.Url) &&
-                    JsonSerializer.SerializeToUtf8Bytes(document, JsonUtil.Options).AsSpan().SequenceEqual(
-                        JsonSerializer.SerializeToUtf8Bytes(latest.Document, JsonUtil.Options)))
-                    document = latest.Document;
                 updated[index] = latest with
                 {
-                    Document = document,
-                    ResolvedUrl = usedUrl == latest.Url ? null : usedUrl,
+                    Document = contentSame ? latest.Document : document,
+                    ResolvedUrl = nextResolved,
                     AdapterIdentity = string.IsNullOrWhiteSpace(latest.AdapterIdentity)
                         ? Packs.RepoPackService.ComputeRepositoryFingerprint(latest.Document)
                         : latest.AdapterIdentity
                 };
                 await _database.SetSettingsAsync([(SettingImports, JsonSerializer.Serialize(updated, JsonUtil.Options)),
-                    (RefreshSetting(id), DateTimeOffset.Now.ToString("O"))], token).ConfigureAwait(false);
+                    (RefreshSetting(id), nowStamp)], token).ConfigureAwait(false);
                 LastRefreshNotice = notice;
                 _imports = updated;
                 PublishCurrent();
+                published = true;
             }
             finally { _loadLock.Release(); }
+            if (published) RaiseChanged();
         }
         finally { _refreshLock.Release(); }
     }

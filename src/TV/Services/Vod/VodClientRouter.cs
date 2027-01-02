@@ -42,6 +42,37 @@ public sealed class VodClientRouter : IDisposable
     private readonly ConditionalWeakTable<SourceSite, ConcurrentDictionary<string, Lazy<Task<CmsResponse>>>> _searchReads = new();
     private readonly ConditionalWeakTable<SourceSite, ConcurrentDictionary<string, Lazy<Task<VodItem>>>> _detailReads = new();
     private static readonly TimeSpan DetailCacheLifetime = TimeSpan.FromMinutes(4);
+    private static readonly TimeSpan LinkedDetailCacheLifetime = TimeSpan.FromMinutes(3);
+
+    private sealed record CapabilityKey(object? Session, int SitesVersion, bool? ExternalCatalogs, int Generation);
+    private sealed class CapabilityEntry
+    {
+        internal readonly object Sync = new();
+        internal CapabilityKey? CatalogKey;
+        internal string Route = "";
+        internal SiteUnavailableException? Notice;
+        internal SiteUnavailableException? CatalogError;
+        internal CapabilityKey? SearchKey;
+        internal bool Searchable;
+    }
+    private readonly ConditionalWeakTable<SourceSite, CapabilityEntry> _capabilities = new();
+
+    private sealed class LinkedDetailKey(object stamp, string siteDigest, string id, string? linkedCard) : IEquatable<LinkedDetailKey>
+    {
+        internal readonly object Stamp = stamp;
+        internal readonly string SiteDigest = siteDigest;
+        internal readonly string Id = id;
+        internal readonly string? LinkedCard = linkedCard;
+        public bool Equals(LinkedDetailKey? other) => other is not null &&
+            ReferenceEquals(Stamp, other.Stamp) &&
+            string.Equals(SiteDigest, other.SiteDigest, StringComparison.Ordinal) &&
+            string.Equals(Id, other.Id, StringComparison.Ordinal) &&
+            string.Equals(LinkedCard, other.LinkedCard, StringComparison.Ordinal);
+        public override bool Equals(object? obj) => Equals(obj as LinkedDetailKey);
+        public override int GetHashCode() => HashCode.Combine(RuntimeHelpers.GetHashCode(Stamp), SiteDigest, Id, LinkedCard);
+    }
+    private sealed record LinkedDetailEntry(DateTimeOffset Expires, int Revision, VodItem Item);
+    private readonly ConcurrentDictionary<LinkedDetailKey, LinkedDetailEntry> _linkedDetails = new();
     // Closed-source FishGuard ARM .so sites whose ext is an encrypted Base64 blob, not a fetchable address.
     private static readonly HashSet<string> FishGuardArmApis = new(StringComparer.OrdinalIgnoreCase)
     {
@@ -146,7 +177,37 @@ public sealed class VodClientRouter : IDisposable
         catch (SiteUnavailableException ex) { return ex; }
     }
 
+    private CapabilityKey CurrentCapabilityKey(SourceSite site)
+    {
+        var session = Phone?.CurrentSession is { Ready: true } active ? active : null;
+        return new CapabilityKey(session, session?.SitesVersion ?? 0, ExternalCatalogsEnabled?.Invoke(), CatalogRevision(site));
+    }
+
     private string DescribeCatalog(SourceSite site, out SiteUnavailableException? notice)
+    {
+        var entry = _capabilities.GetOrCreateValue(site);
+        var key = CurrentCapabilityKey(site);
+        lock (entry.Sync)
+        {
+            if (entry.CatalogKey != key)
+            {
+                string route;
+                SiteUnavailableException? computedNotice = null;
+                SiteUnavailableException? error = null;
+                try { route = DescribeCatalogCore(site, out computedNotice); }
+                catch (SiteUnavailableException ex) { route = ""; error = ex; }
+                entry.Route = route;
+                entry.Notice = computedNotice;
+                entry.CatalogError = error;
+                entry.CatalogKey = key;
+            }
+            notice = entry.Notice;
+            if (entry.CatalogError is { } failure) throw failure;
+            return entry.Route;
+        }
+    }
+
+    private string DescribeCatalogCore(SourceSite site, out SiteUnavailableException? notice)
     {
         if (UsePhone(site)) { notice = null; return "AndroidLink"; }
         return DesktopCatalog(site, out notice);
@@ -209,6 +270,20 @@ public sealed class VodClientRouter : IDisposable
     }
 
     public bool CanSearch(SourceSite site)
+    {
+        var entry = _capabilities.GetOrCreateValue(site);
+        var key = CurrentCapabilityKey(site);
+        lock (entry.Sync)
+        {
+            if (entry.SearchKey == key) return entry.Searchable;
+            var result = CanSearchCore(site);
+            entry.Searchable = result;
+            entry.SearchKey = key;
+            return result;
+        }
+    }
+
+    private bool CanSearchCore(SourceSite site)
     {
         if (site.Searchable == 0 || PushVodProvider.Supports(site)) return false;
         if (UsePhone(site)) return UsePhone(site,search:true);
@@ -547,13 +622,13 @@ public sealed class VodClientRouter : IDisposable
         var now = DateTimeOffset.UtcNow;
         if (entries.TryGetValue(key, out var cached) && cached.Expires > now) return CloneResponse(cached.Result);
         var pendingReads = _catalogReads.GetOrCreateValue(site);
-        var result = await SharedRequests.ReadAsync(pendingReads, key, () => ReadSharedAsync(site, read), token).ConfigureAwait(false);
+        var result = await SharedRequests.ReadAsync(pendingReads, key, ct => ReadSharedAsync(site, read, ct), token).ConfigureAwait(false);
         token.ThrowIfCancellationRequested();
         if (result.List.Count is > 0 and <= 240 && !SpiderVodClient.IsLoadingPlaceholderOnly(result))
         {
             if (entries.Count >= 24)
                 foreach (var item in entries.OrderBy(entry => entry.Value.Expires).Take(6)) entries.TryRemove(item.Key, out _);
-            entries[key] = (DateTimeOffset.UtcNow.AddSeconds(60), CloneResponse(result));
+            entries[key] = (DateTimeOffset.UtcNow.AddSeconds(60), result);
         }
         return CloneResponse(result);
     }
@@ -578,10 +653,37 @@ public sealed class VodClientRouter : IDisposable
             : site.Type == 3 ? _spider.SearchAsync(site, keyword, page, token)
             : _cms.SearchAsync(site, keyword, page, token), cancellationToken);
 
-    private static async Task<T> ReadSharedAsync<T>(SourceSite site, Func<CancellationToken, Task<T>> read)
+    internal async Task<CmsResponse> SearchSuggestionsAsync(SourceSite site, string keyword, CancellationToken token)
+    {
+        token.ThrowIfCancellationRequested();
+        if (!CanSearch(site))
+        {
+            if (CatalogNotice(site) is { } notice) throw notice;
+            return new CmsResponse { Page = 1, PageCount = 0 };
+        }
+        if (UsePhone(site, search: true))
+            return await Phone!.ReadAsync(site, "search", keyword, 1, null, token).ConfigureAwait(false);
+        Task<CmsResponse> ReadAsync(CancellationToken ct) => TryResolveProvider(site, out var native)
+            ? DispatchAsync(site, native, p => p.SearchAsync(site, keyword, 1, ct), ct)
+            : _js is not null && JsSpiderClient.Supports(site) ? _js.SearchAsync(site, keyword, 1, ct)
+            : _py is not null && PySpiderClient.Supports(site) ? _py.SearchAsync(site, keyword, 1, ct)
+            : site.Type == 3 ? _spider.SearchAsync(site, keyword, 1, ct)
+            : _cms.SearchAsync(site, keyword, 1, ct);
+        if (DiyVodProvider.Supports(site) || PanSooVodProvider.Supports(site))
+            return await ReadDesktopPageAsync(ReadAsync(token)).ConfigureAwait(false);
+        var key = $"suggest|1|{keyword}";
+        var pendingReads = _searchReads.GetOrCreateValue(site);
+        var result = await SharedRequests.ReadAsync(pendingReads, key,
+            ct => ReadSharedAsync(site, ReadAsync, ct), token).ConfigureAwait(false);
+        token.ThrowIfCancellationRequested();
+        return CloneResponse(result);
+    }
+
+    private static async Task<T> ReadSharedAsync<T>(SourceSite site, Func<CancellationToken, Task<T>> read, CancellationToken callerToken)
     {
         var timeoutSeconds = site.Timeout > 0 ? Math.Clamp(site.Timeout, 8, 30) : 20;
-        using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(timeoutSeconds));
+        using var timeout = CancellationTokenSource.CreateLinkedTokenSource(callerToken);
+        timeout.CancelAfter(TimeSpan.FromSeconds(timeoutSeconds));
         return await read(timeout.Token).ConfigureAwait(false);
     }
 
@@ -603,7 +705,7 @@ public sealed class VodClientRouter : IDisposable
         var entries = _searches.GetOrCreateValue(site);
         if (entries.TryGetValue(key, out var cached) && cached.Expires > DateTimeOffset.UtcNow) return CloneResponse(cached.Result);
         var pendingReads = _searchReads.GetOrCreateValue(site);
-        var result = await SharedRequests.ReadAsync(pendingReads, key, () => ReadSharedAsync(site, read), token).ConfigureAwait(false);
+        var result = await SharedRequests.ReadAsync(pendingReads, key, ct => ReadSharedAsync(site, read, ct), token).ConfigureAwait(false);
         token.ThrowIfCancellationRequested();
         if (!CanSearch(site))
         {
@@ -614,7 +716,7 @@ public sealed class VodClientRouter : IDisposable
         {
             if (entries.Count >= 32)
                 foreach (var item in entries.OrderBy(entry => entry.Value.Expires).Take(8)) entries.TryRemove(item.Key, out _);
-            entries[key] = (DateTimeOffset.UtcNow.AddSeconds(45), CloneResponse(result));
+            entries[key] = (DateTimeOffset.UtcNow.AddSeconds(45), result);
         }
         return CloneResponse(result);
     }
@@ -623,6 +725,7 @@ public sealed class VodClientRouter : IDisposable
     {
         if (site is null) return;
         Interlocked.Increment(ref _cacheGenerations.GetOrCreateValue(site).Value);
+        _capabilities.Remove(site);
         // Detach in-flight work too: it may finish, but new authenticated reads cannot
         // join it or receive its old cache entries after verification/refresh.
         _catalogs.Remove(site);
@@ -667,7 +770,7 @@ public sealed class VodClientRouter : IDisposable
         if (card.LinkedTitle || card.LinkedAction || card.LinkedFolder)
             throw LinkSession.Unavailable("请从手机目录重新选择作品。");
         if (card.LinkedCard != null && CurrentItem(site,card) && card.FromLinkedDevice)
-            return (await Phone!.ReadAsync(site, "detail", card.Id, 1, null, token, card).ConfigureAwait(false)).List.Single();
+            return await ReadLinkedDetailAsync(site, card.Id, card, token).ConfigureAwait(false);
         // A regular provider ID can be queried again after reconnection. A
         // session-only alias has no meaning to another client or desktop adapter.
         if (card.LinkedTemporary) throw LinkSession.Unavailable("目录已过期，请返回手机目录重新选择文件。");
@@ -678,7 +781,7 @@ public sealed class VodClientRouter : IDisposable
     {
         cancellationToken.ThrowIfCancellationRequested();
         if (UsePhone(site))
-            return (await Phone!.ReadAsync(site, "detail", id, 1, null, cancellationToken).ConfigureAwait(false)).List.Single();
+            return await ReadLinkedDetailAsync(site, id, null, cancellationToken).ConfigureAwait(false);
         var generation = _cacheGenerations.GetOrCreateValue(site);
         var startedGeneration = Volatile.Read(ref generation.Value);
         var entries = _details.GetOrCreateValue(site);
@@ -696,32 +799,99 @@ public sealed class VodClientRouter : IDisposable
         var pending = _detailReads.GetOrCreateValue(site);
         var raw = string.IsNullOrEmpty(id)
             ? await FetchAsync(cancellationToken).ConfigureAwait(false)
-            : await SharedRequests.ReadAsync(pending, id, () => ReadSharedAsync(site, FetchAsync), cancellationToken).ConfigureAwait(false);
-        var detail = CompleteDetail(site, id, DesktopCard(raw, site), null);
+            : await SharedRequests.ReadAsync(pending, id, ct => ReadSharedAsync(site, FetchAsync, ct), cancellationToken).ConfigureAwait(false);
+        var detail = DesktopCard(raw, site);
+        CompleteDetailInPlace(site, id, detail, null);
         cancellationToken.ThrowIfCancellationRequested();
         // Reuse only fresh cards already read from this exact source instance. No extra
         // network requests or long-lived metadata cache are needed to complete a partial response.
         now = DateTimeOffset.UtcNow;
+        VodItem? bestCard = null;
+        var bestExpires = DateTimeOffset.MinValue;
         foreach (var cache in new[] { _searches, _catalogs })
         {
             if (!cache.TryGetValue(site, out var listEntries)) continue;
-            foreach (var entry in listEntries.Values.Where(entry => entry.Expires > now).OrderByDescending(entry => entry.Expires))
-                foreach (var card in entry.Result.List.Where(card => string.Equals(card.Id, id, StringComparison.Ordinal)))
-                    detail = CompleteDetail(site, id, detail, card);
+            foreach (var entry in listEntries.Values)
+            {
+                if (entry.Expires <= now || entry.Expires <= bestExpires) continue;
+                foreach (var card in entry.Result.List)
+                {
+                    if (!string.Equals(card.Id, id, StringComparison.Ordinal) || card.SiteKey != site.Key) continue;
+                    bestCard = card;
+                    bestExpires = entry.Expires;
+                    break;
+                }
+            }
         }
+        if (bestCard is not null) CompleteDetailInPlace(site, id, detail, bestCard);
         if (!string.IsNullOrEmpty(id) && !string.IsNullOrWhiteSpace(detail.PlayUrl) &&
             startedGeneration == Volatile.Read(ref generation.Value))
             SeedDetailCache(site, detail);
         return detail;
     }
 
+    private async Task<VodItem> ReadLinkedDetailAsync(SourceSite site, string id, VodItem? card, CancellationToken token)
+    {
+        token.ThrowIfCancellationRequested();
+        if (Phone?.CurrentSession is not { Ready: true } session) throw LinkSession.Unavailable();
+        var siteDigest = LinkIdentity.Digest(site);
+        var linkedCard = card?.LinkedCard;
+        var key = new LinkedDetailKey(session.CatalogStamp, siteDigest, id, linkedCard);
+        if (TryGetLinkedDetail(key, session, site, siteDigest, linkedCard, out var hit)) return hit!;
+
+        var pending = _detailReads.GetOrCreateValue(site);
+        var pendingKey = $"linked|{RuntimeHelpers.GetHashCode(session.CatalogStamp).ToString("x", System.Globalization.CultureInfo.InvariantCulture)}|{id}|{linkedCard}";
+        var raw = await SharedRequests.ReadAsync(pending, pendingKey, async ct =>
+            (await Phone!.ReadAsync(site, "detail", id, 1, null, ct, card).ConfigureAwait(false)).List.Single(), token).ConfigureAwait(false);
+        token.ThrowIfCancellationRequested();
+        if (ReferenceEquals(Phone.CurrentSession, session) && ReferenceEquals(raw.LinkedCatalogSession, session.CatalogStamp) &&
+            raw.LinkedSiteDigest == siteDigest)
+        {
+            var now = DateTimeOffset.UtcNow;
+            if (_linkedDetails.Count >= 128)
+            {
+                foreach (var expired in _linkedDetails.Where(pair => pair.Value.Expires <= now).Select(pair => pair.Key).ToArray())
+                    _linkedDetails.TryRemove(expired, out _);
+                if (_linkedDetails.Count >= 128)
+                    foreach (var oldest in _linkedDetails.OrderBy(pair => pair.Value.Expires).Take(32).Select(pair => pair.Key).ToArray())
+                        _linkedDetails.TryRemove(oldest, out _);
+            }
+            _linkedDetails[key] = new LinkedDetailEntry(now.Add(LinkedDetailCacheLifetime), CatalogRevision(site), raw);
+        }
+        return raw.Copy();
+    }
+
+    private bool TryGetLinkedDetail(LinkedDetailKey key, LinkSession session, SourceSite site, string siteDigest,
+        string? linkedCard, out VodItem? item)
+    {
+        item = null;
+        if (!_linkedDetails.TryGetValue(key, out var entry)) return false;
+        if (entry.Expires <= DateTimeOffset.UtcNow || entry.Revision != CatalogRevision(site))
+        {
+            _linkedDetails.TryRemove(new KeyValuePair<LinkedDetailKey, LinkedDetailEntry>(key, entry));
+            return false;
+        }
+        if (!session.Supports(siteDigest, false) || linkedCard != null && !session.SupportsBrowseCards(siteDigest)) return false;
+        var cached = entry.Item;
+        if (!cached.FromLinkedDevice || !ReferenceEquals(cached.LinkedCatalogSession, session.CatalogStamp) ||
+            cached.LinkedSiteDigest != siteDigest || cached.SiteKey != site.Key) return false;
+        item = cached.Copy();
+        return true;
+    }
+
     internal static VodItem CompleteDetail(SourceSite site, string id, VodItem response, VodItem? card)
     {
         var detail = response.Copy();
+        CompleteDetailInPlace(site, id, detail, card);
+        return detail;
+    }
+
+    private static void CompleteDetailInPlace(SourceSite site, string id, VodItem detail, VodItem? card)
+    {
         if (string.IsNullOrWhiteSpace(detail.Id)) detail.Id = id;
         if (string.IsNullOrWhiteSpace(detail.SiteKey)) detail.SiteKey = site.Key;
         if (detail.SiteKey == site.Key && string.IsNullOrWhiteSpace(detail.SiteName)) detail.SiteName = site.Name;
-        if (string.IsNullOrWhiteSpace(id) || card is null || detail.Id != id || card.Id != id || detail.SiteKey != site.Key || card.SiteKey != site.Key) return detail;
+        if (string.IsNullOrWhiteSpace(id) || card is null || detail.Id != id || card.Id != id || detail.SiteKey != site.Key || card.SiteKey != site.Key) return;
         if (string.IsNullOrWhiteSpace(detail.Name)) detail.Name = card.Name;
         if (string.IsNullOrWhiteSpace(detail.Picture)) detail.Picture = card.Picture;
         if (string.IsNullOrWhiteSpace(detail.Remarks)) detail.Remarks = card.Remarks;
@@ -730,7 +900,6 @@ public sealed class VodClientRouter : IDisposable
         if (string.IsNullOrWhiteSpace(detail.SiteRating)) detail.SiteRating = card.SiteRating;
         if (string.IsNullOrWhiteSpace(detail.TypeId)) detail.TypeId = card.TypeId;
         if (string.IsNullOrWhiteSpace(detail.TypeName)) detail.TypeName = card.TypeName;
-        return detail;
     }
 
     // Playback deliberately has its own route. A catalog's Java fallback must not leak into it.

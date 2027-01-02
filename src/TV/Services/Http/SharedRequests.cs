@@ -4,21 +4,89 @@ namespace TV.Services.Http;
 
 internal static class SharedRequests
 {
-    // The entry lives until the work completes, even when one caller stops waiting.
-    // Start the factory only after GetOrAdd publishes the Lazy, including synchronous results.
-    internal static Task<T> ReadAsync<T>(ConcurrentDictionary<string, Lazy<Task<T>>> pending,
-        string key, Func<Task<T>> factory, CancellationToken token = default)
+    private sealed class Slot : IDisposable
     {
-        token.ThrowIfCancellationRequested();
-        var entry = pending.GetOrAdd(key, _ => new Lazy<Task<T>>(() => RunAsync(factory)));
-        var task = entry.Value;
-        _ = task.ContinueWith(completed =>
-        {
-            _ = completed.Exception; // Observe failures if every waiter was cancelled.
-            pending.TryRemove(new KeyValuePair<string, Lazy<Task<T>>>(key, entry));
-        }, CancellationToken.None, TaskContinuationOptions.ExecuteSynchronously, TaskScheduler.Default);
-        return token.CanBeCanceled ? task.WaitAsync(token) : task;
+        internal readonly CancellationTokenSource Cancellation = new();
+        internal int Readers;
+        internal int Attached;
+        internal bool Completed;
+        internal bool Cancelling;
+
+        public void Dispose() => Cancellation.Dispose();
     }
 
-    private static async Task<T> RunAsync<T>(Func<Task<T>> factory) => await factory().ConfigureAwait(false);
+    private static readonly ConcurrentDictionary<object, Slot> Active = new();
+
+    // The entry lives until the work completes or its last waiter stops reading.
+    // Start the factory only after GetOrAdd publishes the Lazy value.
+    internal static Task<T> ReadAsync<T>(ConcurrentDictionary<string, Lazy<Task<T>>> pending,
+        string key, Func<Task<T>> factory, CancellationToken token = default) =>
+        ReadAsync(pending, key, _ => factory(), token);
+
+    internal static async Task<T> ReadAsync<T>(ConcurrentDictionary<string, Lazy<Task<T>>> pending,
+        string key, Func<CancellationToken, Task<T>> factory, CancellationToken token = default)
+    {
+        while (true)
+        {
+            token.ThrowIfCancellationRequested();
+            var slot = new Slot();
+            var candidate = new Lazy<Task<T>>(() => RunAsync(factory, slot.Cancellation.Token),
+                LazyThreadSafetyMode.ExecutionAndPublication);
+            Active[candidate] = slot;
+            var entry = pending.GetOrAdd(key, candidate);
+            if (!ReferenceEquals(entry, candidate)) { Active.TryRemove(candidate, out _); slot.Dispose(); }
+            var task = entry.Value;
+            if (Active.TryGetValue(entry, out var state) && Interlocked.CompareExchange(ref state.Attached, 1, 0) == 0)
+            {
+                _ = task.ContinueWith(completed =>
+                {
+                    _ = task.Exception; // Observe failures if every waiter was cancelled.
+                    Active.TryRemove(entry, out _);
+                    pending.TryRemove(new KeyValuePair<string, Lazy<Task<T>>>(key, entry));
+                    lock (state) { state.Completed = true; }
+                    state.Dispose();
+                }, CancellationToken.None, TaskContinuationOptions.ExecuteSynchronously, TaskScheduler.Default);
+            }
+
+            var readers = state;
+            if (readers == null)
+            {
+                return await task.WaitAsync(token).ConfigureAwait(false);
+            }
+            bool joined = false, finished = false;
+            lock (readers)
+            {
+                if (readers.Completed || task.IsCompleted) finished = true;
+                else if (!readers.Cancelling) { readers.Readers++; joined = true; }
+            }
+            if (finished) return await task.WaitAsync(token).ConfigureAwait(false);
+            if (!joined)
+            {
+                pending.TryRemove(new KeyValuePair<string, Lazy<Task<T>>>(key, entry));
+                continue;
+            }
+            try { return await task.WaitAsync(token).ConfigureAwait(false); }
+            finally
+            {
+                var last = false;
+                lock (readers)
+                {
+                    readers.Readers--;
+                    if (readers.Readers == 0 && !readers.Completed && !readers.Cancelling)
+                    {
+                        readers.Cancelling = true;
+                        last = true;
+                    }
+                }
+                if (last)
+                {
+                    pending.TryRemove(new KeyValuePair<string, Lazy<Task<T>>>(key, entry));
+                    try { readers.Cancellation.Cancel(); } catch (ObjectDisposedException) { }
+                }
+            }
+        }
+    }
+
+    private static async Task<T> RunAsync<T>(Func<CancellationToken, Task<T>> factory, CancellationToken token) =>
+        await factory(token).ConfigureAwait(false);
 }

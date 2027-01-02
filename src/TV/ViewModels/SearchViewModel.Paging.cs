@@ -1,5 +1,6 @@
 using CommunityToolkit.Mvvm.ComponentModel;
 using CommunityToolkit.Mvvm.Input;
+using TV.Models;
 using TV.Services;
 using TV.Services.Http;
 using TV.Services.Vod;
@@ -74,6 +75,8 @@ public sealed partial class SearchViewModel
         }
         try
         {
+            CmsResponse response;
+            int next;
             await run.Requests.WaitAsync(token);
             try
             {
@@ -82,43 +85,43 @@ public sealed partial class SearchViewModel
                 using var deadline = CancellationTokenSource.CreateLinkedTokenSource(token);
                 deadline.CancelAfter(TimeSpan.FromSeconds(session == null ? Math.Clamp(site.Timeout, 5, 35) :
                     services.SiteLink.CurrentSession?.Bluetooth == true ? 41 : 25));
-                var next = group.Page + 1;
-                var response = await services.Vod.SearchAsync(site, group.MatchedQuery, next, deadline.Token);
-                if (!Active()) return;
-                if (!SameSource() || response.FromLinkedDevice != (session != null) ||
-                    session != null && response.List.Any(item => !ReferenceEquals(item.LinkedCatalogSession, session)))
-                {
-                    Stop("站点已更新，请重试");
-                    return;
-                }
-                if (response.Page != 0 && response.Page != next) { group.HasMore = false; return; }
-                var seen = group.Hits.Select(hit => hit.Item.BrowseKey).ToHashSet(StringComparer.Ordinal);
-                var matcher = run.Relevance ??= new SearchRelevance(SubmittedQuery);
-                var hits = await Task.Run(() => response.List.Where(item => !string.IsNullOrWhiteSpace(item.Id) &&
-                    !string.IsNullOrWhiteSpace(item.Name) && !Services.Spider.SpiderVodClient.IsLoadingPlaceholderItem(item) &&
-                    seen.Add(item.BrowseKey)).Take(80).Select(item =>
-                {
-                    token.ThrowIfCancellationRequested();
-                    return (Item: item, Score: matcher.Score(item), Key: GetWorkKey(item));
-                }).Where(hit => !group.Expanded || hit.Score >= 515).ToArray(), token);
-                if (!Active()) return;
-                if (!SameSource()) { Stop("站点已更新，请重试"); return; }
-                group.HasMore = SearchAttempts.HasNext(response, next, hits.Length);
-                if (hits.Length == 0) return;
-                var loaded = Environment.TickCount64;
-                var added = hits.Select(hit => new VodCardViewModel(hit.Item, services)
-                {
-                    SearchScore = hit.Score, SourceRevision = revision, SearchLoadedAt = loaded
-                }).ToArray();
-                for (var i = 0; i < added.Length; i++) _workKeys[added[i]] = hits[i].Key;
-                var oldCount = group.Hits.Count;
-                group.Hits = [.. group.Hits, .. added];
-                group.Page = next;
-                _byTitle[group] = group.Hits.ToLookup(hit => _workKeys[hit]?.Name ?? "", StringComparer.Ordinal);
-                HarvestSessionTitles(added.Where(hit => !hit.Item.LinkedTemporary).Take(20).Select(hit => hit.Item.Name));
-                UpdateGroupRows(group, oldCount);
+                next = group.Page + 1;
+                response = await services.Vod.SearchAsync(site, group.MatchedQuery, next, deadline.Token);
             }
             finally { run.Requests.Release(); }
+            if (!Active()) return;
+            if (!SameSource() || response.FromLinkedDevice != (session != null) ||
+                session != null && response.List.Any(item => !ReferenceEquals(item.LinkedCatalogSession, session)))
+            {
+                Stop("站点已更新，请重试");
+                return;
+            }
+            if (response.Page != 0 && response.Page != next) { group.HasMore = false; return; }
+            var seen = group.Hits.Select(hit => hit.Item.BrowseKey).ToHashSet(StringComparer.Ordinal);
+            var matcher = run.Relevance ??= new SearchRelevance(SubmittedQuery);
+            var hits = await Task.Run(() => response.List.Where(item => !string.IsNullOrWhiteSpace(item.Id) &&
+                !string.IsNullOrWhiteSpace(item.Name) && !Services.Spider.SpiderVodClient.IsLoadingPlaceholderItem(item) &&
+                seen.Add(item.BrowseKey)).Take(80).Select(item =>
+            {
+                token.ThrowIfCancellationRequested();
+                return (Item: item, Score: matcher.Score(item), Key: GetWorkKey(item));
+            }).Where(hit => !group.Expanded || hit.Score >= 515).ToArray(), token);
+            if (!Active()) return;
+            if (!SameSource()) { Stop("站点已更新，请重试"); return; }
+            group.HasMore = SearchAttempts.HasNext(response, next, hits.Length);
+            if (hits.Length == 0) return;
+            var loaded = Environment.TickCount64;
+            var added = hits.Select(hit => new VodCardViewModel(hit.Item, services)
+            {
+                SearchScore = hit.Score, SourceRevision = revision, SearchLoadedAt = loaded
+            }).ToArray();
+            for (var i = 0; i < added.Length; i++) _workKeys[added[i]] = hits[i].Key;
+            group.Hits = [.. group.Hits, .. added];
+            group.Page = next;
+            _byTitle[group] = group.Hits.ToLookup(hit => _workKeys[hit]?.Name ?? "", StringComparer.Ordinal);
+            HarvestSessionTitles(added.Where(hit => !hit.Item.LinkedTemporary).Take(20).Select(hit => hit.Item.Name));
+            UpdateGroupStatus(group);
+            FlushRowsNow();
         }
         catch (SiteVerificationRequiredException ex) { if (Active()) Stop("续载需要安全验证", ex); }
         catch (Exception ex)

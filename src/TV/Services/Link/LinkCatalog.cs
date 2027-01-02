@@ -21,7 +21,9 @@ internal static class LinkCatalog
         if (data.ValueKind != JsonValueKind.Object) throw LinkSession.Unavailable("手机返回了无效的目录。");
         static string Str(JsonElement item, string name, int max = 512)
         {
-            var text = item.String(name).Trim();
+            var raw = item.String(name);
+            var text = raw.Length > 0 && char.IsWhiteSpace(raw[0]) || raw.Length > 0 && char.IsWhiteSpace(raw[^1])
+                ? raw.Trim() : raw;
             return text.Length <= max ? text : "";
         }
         static int Number(JsonElement item, string field)
@@ -35,6 +37,7 @@ internal static class LinkCatalog
             return int.TryParse(digits,System.Globalization.NumberStyles.None,
                 System.Globalization.CultureInfo.InvariantCulture,out var parsed) ? parsed : 0;
         }
+        var siteDigest = LinkIdentity.Digest(site);
         var result = new CmsResponse
         {
             FromLinkedDevice = true,
@@ -51,7 +54,7 @@ internal static class LinkCatalog
                 throw LinkSession.Unavailable("手机站点交互已变化，请重新打开详情。");
             result.List.Add(new VodItem { Id = Str(notice,"vod_id"), Name = Str(notice,"vod_name"),
                 SiteKey = site.Key, SiteName = site.Name, FromLinkedDevice = true, LinkedAction = true,
-                LinkedSiteDigest = LinkIdentity.Digest(site) });
+                LinkedSiteDigest = siteDigest });
             return result;
         }
         if (data.TryGetProperty("filters", out var filters) && filters.ValueKind == JsonValueKind.Object)
@@ -80,7 +83,7 @@ internal static class LinkCatalog
             }
         }
         var episodes = (operation is "detail" or "search") && (phonePlayback || LinkEpisode.Endpoint(site,"","id") != null)
-            ? LinkIdentity.Digest(site) : "";
+            ? siteDigest : "";
         if (data.TryGetProperty("list", out var list) && list.ValueKind == JsonValueKind.Array)
         {
             foreach (var entry in list.EnumerateArray().Take(512))
@@ -108,7 +111,7 @@ internal static class LinkCatalog
                 var item = new VodItem
                 {
                     SiteKey = site.Key, SiteName = site.Name, Id = id, Name = name, FromLinkedDevice = true,
-                    LinkedSiteDigest = LinkIdentity.Digest(site),
+                    LinkedSiteDigest = siteDigest,
                     LinkedAction = tag == "action", LinkedFolder = folder, LinkedTitle = title, LinkedCard = card,
                     LinkedNode = node,
                     Picture = PublicUrl(Str(entry, "vod_pic", 4096)),
@@ -121,12 +124,13 @@ internal static class LinkCatalog
                 if (!folder && !title && !item.LinkedAction &&
                     (operation == "detail" || operation == "search" && entry.TryGetProperty("vod_play_url",out _)))
                 {
-                    item.PlayFrom = Str(entry, "vod_play_from", 8192);
+                    var playFrom = Str(entry, "vod_play_from", 8192);
+                    item.PlayFrom = playFrom;
                     item.PlayUrl = Str(entry, "vod_play_url", 1024 * 1024);
                     var before = operation == "search" ? item.PlayUrl.Count(c => c == '#') : -1;
                     SanitizeLines(item, episodes, phonePlayback);
                     if (before >= 0 && (before == 0 || before != item.PlayUrl.Count(c => c == '#') ||
-                        item.PlayFrom != Str(entry, "vod_play_from", 8192)))
+                        !string.Equals(item.PlayFrom, playFrom, StringComparison.Ordinal)))
                     {
                         // A truncated or partially rejected result still needs a real detail request.
                         item.PlayUrl = item.PlayFrom = "";

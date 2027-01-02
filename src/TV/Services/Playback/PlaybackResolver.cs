@@ -358,38 +358,50 @@ public sealed class PlaybackResolver(AppServices services)
             }
             if (variant is null && (result.Parse == 1 || result.Jx == 1) && !directMedia)
             {
-                var sniffed = result.Jx == 1 ? null : await CSharpPagePlayback.ResolveAsync(services.Http, request.Url, request.Headers,
-                    request.SiteKey, site.Name, result.BrowserMediaFilter, result.BrowserAudioPlayback || request.IsMusic, token);
-                if (sniffed is not null)
+                using var pageBudget = CancellationTokenSource.CreateLinkedTokenSource(token);
+                pageBudget.CancelAfter(TimeSpan.FromSeconds(12));
+                try
                 {
-                    if (Uri.TryCreate(result.Url, UriKind.Absolute, out var page))
+                    var sniffed = result.Jx == 1 ? null : await CSharpPagePlayback.ResolveAsync(services.Http, request.Url, request.Headers,
+                        request.SiteKey, site.Name, result.BrowserMediaFilter, result.BrowserAudioPlayback || request.IsMusic,
+                        pageBudget.Token, TimeSpan.FromSeconds(7));
+                    token.ThrowIfCancellationRequested();
+                    if (sniffed is not null)
                     {
-                        var scoped = MediaRequestHeaders.ForTarget(request.Headers, page, new Uri(sniffed.Url));
-                        if (!ReferenceEquals(scoped, request.Headers))
+                        if (Uri.TryCreate(result.Url, UriKind.Absolute, out var page))
                         {
-                            request.Headers.Clear();
-                            foreach (var (name, value) in scoped) request.Headers[name] = value;
+                            var scoped = MediaRequestHeaders.ForTarget(request.Headers, page, new Uri(sniffed.Url));
+                            if (!ReferenceEquals(scoped, request.Headers))
+                            {
+                                request.Headers.Clear();
+                                foreach (var (name, value) in scoped) request.Headers[name] = value;
+                            }
                         }
+                        foreach (var (name, value) in sniffed.Headers) request.Headers[name] = value;
+                        request.Url = sniffed.Url;
+                        contentType = sniffed.ContentType;
                     }
-                    foreach (var (name, value) in sniffed.Headers) request.Headers[name] = value;
-                    request.Url = sniffed.Url;
-                    contentType = sniffed.ContentType;
-                }
-                else
-                {
-                    if (result.BrowserAudioPlayback) throw new KugouMediaUnavailableException(result.Url);
-                    if (result.BrowserFailureMessage is { } message) throw new NotSupportedException(message);
-                    await ResolveParserAsync(request, parses, token);
-                    if (!PlayUrlResolver.IsDirectMediaUrl(request.Url) && !IsLoopback(request.Url))
+                    else
                     {
-                        if (request.Url != result.Url && Uri.TryCreate(request.Url, UriKind.Absolute, out var resolved))
-                            contentType = HlsManifest.RecognizeResponse(request.Url,
-                                await TransportFor(request).ProbeMediaTypeAsync(resolved, request.Headers, token));
-                        if (contentType is null)
-                            throw new SiteUnavailableException("此播放页没有返回 C# 可识别的媒体数据，请切换线路或更新适配。", "csharp-page-playback-unavailable");
+                        if (result.BrowserAudioPlayback) throw new KugouMediaUnavailableException(result.Url);
+                        if (result.BrowserFailureMessage is { } message) throw new NotSupportedException(message);
+                        await ResolveParserAsync(request, parses, pageBudget.Token);
+                        token.ThrowIfCancellationRequested();
+                        if (!PlayUrlResolver.IsDirectMediaUrl(request.Url) && !IsLoopback(request.Url))
+                        {
+                            if (request.Url != result.Url && Uri.TryCreate(request.Url, UriKind.Absolute, out var resolved))
+                                contentType = HlsManifest.RecognizeResponse(request.Url,
+                                    await TransportFor(request).ProbeMediaTypeAsync(resolved, request.Headers, pageBudget.Token));
+                            if (contentType is null)
+                                throw new SiteUnavailableException("此播放页没有返回 C# 可识别的媒体数据，请切换线路或更新适配。", "csharp-page-playback-unavailable");
+                        }
+                        if (Uri.TryCreate(result.Url, UriKind.Absolute, out var pageRef) && MediaRequestHeaders.IsHttpAddress(pageRef))
+                            request.Headers.TryAdd("Referer", pageRef.GetLeftPart(UriPartial.Path));
                     }
-                    if (Uri.TryCreate(result.Url, UriKind.Absolute, out var pageRef) && MediaRequestHeaders.IsHttpAddress(pageRef))
-                        request.Headers.TryAdd("Referer", pageRef.GetLeftPart(UriPartial.Path));
+                }
+                catch (OperationCanceledException) when (!token.IsCancellationRequested && pageBudget.IsCancellationRequested)
+                {
+                    throw new TimeoutException("非直链页面解析超时（12 秒预算），请切换线路。");
                 }
             }
         }
@@ -479,7 +491,10 @@ public sealed class PlaybackResolver(AppServices services)
                         }
                         if (!forDownload && !request.IsMusic && request.Kind == PlaybackKind.Vod && needsHlsProbe)
                         {
-                            await TryProbeHlsMediaInfoAsync(request, selection.Playlist ?? master, payload.FinalUri, getHdrOutput, token);
+                            var snap = request.Copy();
+                            var task = TryProbeHlsMediaInfoAsync(snap, selection.Playlist ?? master, payload.FinalUri,
+                                getHdrOutput, token, maxBudgetMs: 2500);
+                            await RunOptionalProbesAsync([(task, () => MergeProbeResult(request, snap))], token);
                         }
                         if (!forDownload && !request.IsMusic && request.Kind == PlaybackKind.Vod &&
                             !string.IsNullOrWhiteSpace(selection.PreviewVariantUri) &&
@@ -526,7 +541,10 @@ public sealed class PlaybackResolver(AppServices services)
                         }
                         else if (!forDownload && !request.IsMusic && (probeAudio || probeColor))
                         {
-                            await TryProbeHlsMediaInfoAsync(request, master, payload.FinalUri, getHdrOutput, token, probeAudio, probeColor);
+                            var snap = request.Copy();
+                            var task = TryProbeHlsMediaInfoAsync(snap, master, payload.FinalUri, getHdrOutput, token,
+                                probeAudio, probeColor, maxBudgetMs: 2500);
+                            await RunOptionalProbesAsync([(task, () => MergeProbeResult(request, snap))], token);
                         }
                         if (HlsPlaylistCleaner.IsClosedVod(master))
                         {
@@ -582,18 +600,34 @@ public sealed class PlaybackResolver(AppServices services)
             request.IsMusic |= AudioMedia.IsAudio(request.Url) || AudioMedia.IsAudioType(contentType);
         request.IsDiscImage |= IsoMediaReader.IsIsoPath(request.Url) ||
             string.Equals(contentType, "application/x-iso9660-image", StringComparison.OrdinalIgnoreCase);
+        var alreadyProxiedSingleFile = false;
         if (!forDownload && request.Kind == PlaybackKind.Vod && !request.IsMusic && !request.IsDiscImage &&
             !request.UsesProviderVideoHeights && (request.MainVideoHeight <= 0 || request.ColorKind == VideoColorKind.Unknown) &&
             Uri.TryCreate(request.Url, UriKind.Absolute, out var remoteMedia) && remoteMedia.Scheme is "http" or "https" &&
-            IsSingleVideoFile(remoteMedia, contentType))
+            !remoteMedia.IsLoopback && IsSingleVideoFile(remoteMedia, contentType))
         {
-            await TryProbeRemoteMediaInfoAsync(request, remoteMedia, getHdrOutput, token);
+            // Register the loopback proxy first, then probe through ProbeProxiedRangeAsync so head/tail
+            // ranges warm the same CloudBlockCache that playback will read from (no double download).
+            ProxyTracks(request, remoteMedia);
+            var boundedRanges = !request.AudioExtensionVideo && AudioMedia.IsAudioType(contentType) && request.Kind == PlaybackKind.Vod ||
+                SourceHttpClient.IsPublicHttpAddress(remoteMedia) &&
+                await PlaybackFeatures.IsEnabledAsync(services.Database, PlaybackFeatures.SmartPrefetchKey, token);
+            request.Url = services.Cloud.ProxyMedia(new CloudPlayResult(request.Url, new Dictionary<string, string>(request.Headers), contentType)
+            {
+                UnwrapPngHlsSegments = unwrapPngHlsSegments,
+                UseBoundedRanges = boundedRanges
+            }, null, isLive: false, preserveTimeline: false);
+            request.Headers.Clear();
+            alreadyProxiedSingleFile = true;
+            var snap = request.Copy();
+            var probe = TryProbeLoopbackMediaInfoAsync(snap, getHdrOutput, token, maxBudgetMs: 1600);
+            await RunOptionalProbesAsync([(probe, () => MergeProbeResult(request, snap))], token);
         }
         if (Uri.TryCreate(request.Url, UriKind.Absolute, out var mediaUri) && mediaUri.Scheme is "https" or "http")
         {
             if (!request.AudioExtensionVideo)
                 request.HasFixedVideoTrack |= !request.UsesProviderVideoHeights && IsSingleVideoFile(mediaUri, contentType);
-            ProxyTracks(request, mediaUri);
+            if (!alreadyProxiedSingleFile) ProxyTracks(request, mediaUri);
             // Use Windows' HTTPS transport for live feeds as well as providers that require it.
             var liveHttps = request.Kind == PlaybackKind.Live && mediaUri.Scheme == "https" && !mediaUri.IsLoopback;
             var isHls = HlsManifest.IsPlaylist(request.Url, contentType);
@@ -617,8 +651,8 @@ public sealed class PlaybackResolver(AppServices services)
                 !mediaUri.IsLoopback && !isHls && !DashManifest.IsPlaylist(request.Url, contentType) &&
                 IsSingleVideoFile(mediaUri, contentType) && SourceHttpClient.IsPublicHttpAddress(mediaUri) &&
                 await PlaybackFeatures.IsEnabledAsync(services.Database, PlaybackFeatures.SmartPrefetchKey, token);
-            if (useHttpProxy || prefetchVideo || liveHttps || MediaRequestHeaders.RequiresProxy(request.Headers) ||
-                cleanHls || needsAudioType || isHls && !HlsManifest.IsPlaylist(request.Url, null))
+            if (!alreadyProxiedSingleFile && (useHttpProxy || prefetchVideo || liveHttps || MediaRequestHeaders.RequiresProxy(request.Headers) ||
+                cleanHls || needsAudioType || isHls && !HlsManifest.IsPlaylist(request.Url, null)))
             {
                 request.Url = services.Cloud.ProxyMedia(new CloudPlayResult(request.Url, new Dictionary<string, string>(request.Headers), contentType)
                 {
@@ -628,16 +662,10 @@ public sealed class PlaybackResolver(AppServices services)
                     preserveTimeline: PreserveHlsTimeline(request, forDownload));
                 if (probePrefetchedAudio && closedHls != null)
                 {
-                    try
-                    {
-                        await ProbePrefetchedAudioAsync(request, mediaUri, closedHls, probePrefetchedColor, getHdrOutput, token);
-                        token.ThrowIfCancellationRequested();
-                    }
-                    catch
-                    {
-                        services.Cloud.ReleaseMedia(request.Url);
-                        throw;
-                    }
+                    var snap = request.Copy();
+                    var probe = ProbePrefetchedAudioAsync(snap, mediaUri, closedHls, probePrefetchedColor, getHdrOutput, token);
+                    await RunOptionalProbesAsync([(probe, () => MergeProbeResult(request, snap))], token);
+                    token.ThrowIfCancellationRequested();
                 }
                 request.Headers.Clear();
                 if (isHls && request.Kind == PlaybackKind.Vod && !forDownload)
@@ -723,12 +751,12 @@ public sealed class PlaybackResolver(AppServices services)
         request.Subtitles.Count > 0 || request.CloudSubtitles.Count > 0;
 
     private async Task TryProbeLoopbackMediaInfoAsync(PlaybackRequest request,
-        Func<CancellationToken, Task<bool>>? getHdrOutput, CancellationToken token)
+        Func<CancellationToken, Task<bool>>? getHdrOutput, CancellationToken token, int maxBudgetMs = 3800)
     {
         const int headBytes = 256 * 1024;
         const int maxTailBytes = 1024 * 1024;
         using var budget = CancellationTokenSource.CreateLinkedTokenSource(token);
-        budget.CancelAfter(TimeSpan.FromMilliseconds(3800));
+        budget.CancelAfter(TimeSpan.FromMilliseconds(Math.Min(3800, Math.Max(1, maxBudgetMs))));
         try
         {
             var head = await services.Cloud.ProbeProxiedRangeAsync(request.Url, 0, headBytes - 1, budget.Token);
@@ -870,7 +898,8 @@ public sealed class PlaybackResolver(AppServices services)
     }
 
     private async Task TryProbeHlsMediaInfoAsync(PlaybackRequest request, string playlistText, Uri playlistUri,
-        Func<CancellationToken, Task<bool>>? getHdrOutput, CancellationToken token, bool probeAudio = false, bool probeColor = true)
+        Func<CancellationToken, Task<bool>>? getHdrOutput, CancellationToken token, bool probeAudio = false, bool probeColor = true,
+        int maxBudgetMs = int.MaxValue)
     {
         try
         {
@@ -879,7 +908,7 @@ public sealed class PlaybackResolver(AppServices services)
             var origin = Uri.TryCreate(request.Url, UriKind.Absolute, out var orig) ? orig : playlistUri;
 
             using var budget = CancellationTokenSource.CreateLinkedTokenSource(token);
-            budget.CancelAfter(TimeSpan.FromMilliseconds(probeAudio ? 3000 : 850));
+            budget.CancelAfter(TimeSpan.FromMilliseconds(Math.Min(probeAudio ? 3000 : 850, Math.Max(1, maxBudgetMs))));
 
             // If this is a master playlist missing VIDEO-RANGE tags, follow its first variant down to the media playlist.
             if (mediaText.Contains("#EXT-X-STREAM-INF:", StringComparison.Ordinal))
@@ -919,15 +948,54 @@ public sealed class PlaybackResolver(AppServices services)
         }
     }
 
+    private static async Task RunOptionalProbesAsync(IReadOnlyList<(Task Probe, Action Merge)> probes, CancellationToken token)
+    {
+        if (probes.Count == 0) return;
+        using var budget = CancellationTokenSource.CreateLinkedTokenSource(token);
+        budget.CancelAfter(TimeSpan.FromMilliseconds(2500));
+        try
+        {
+            await Task.WhenAll(probes.Select(item => item.Probe)).WaitAsync(budget.Token).ConfigureAwait(false);
+        }
+        catch (Exception ex) when (ex is OperationCanceledException or TimeoutException or HttpRequestException or IOException or InvalidDataException)
+        {
+            token.ThrowIfCancellationRequested();
+            Diagnostics.Log($"可选媒体探测结束（2.5s 预算）: {ex.GetType().Name}");
+        }
+        foreach (var (probe, merge) in probes)
+        {
+            if (!probe.IsCompletedSuccessfully) continue;
+            try { merge(); }
+            catch (Exception ex) { Diagnostics.Log($"合并媒体探测结果跳过: {ex.GetType().Name}"); }
+        }
+    }
+
+    private static void MergeProbeResult(PlaybackRequest target, PlaybackRequest source)
+    {
+        if (source.MainVideoHeight > target.MainVideoHeight) target.MainVideoHeight = source.MainVideoHeight;
+        if (source.Has48KhzSbr) target.Has48KhzSbr = true;
+        if (source.FullColorRange.HasValue) target.FullColorRange = source.FullColorRange;
+        if (source.ColorKind != VideoColorKind.Unknown)
+        {
+            target.ColorKind = source.ColorKind;
+            target.MasteringPeakNits = source.MasteringPeakNits;
+            target.NativeHdrOutput = source.NativeHdrOutput;
+            target.UseCustomColorRendering = source.UseCustomColorRendering;
+            target.Notice ??= source.Notice;
+        }
+        if (source.UseCustomColorRendering) target.UseCustomColorRendering = true;
+        if (source.PromptForColorRestoration) target.PromptForColorRestoration = true;
+    }
+
     private async Task ProbePrefetchedAudioAsync(PlaybackRequest request, Uri original, string playlist, bool probeColor,
         Func<CancellationToken, Task<bool>>? getHdrOutput, CancellationToken token)
     {
         using var budget = CancellationTokenSource.CreateLinkedTokenSource(token);
-        budget.CancelAfter(TimeSpan.FromSeconds(5));
+        budget.CancelAfter(TimeSpan.FromMilliseconds(2500));
         try
         {
             using var warm = CancellationTokenSource.CreateLinkedTokenSource(budget.Token);
-            warm.CancelAfter(TimeSpan.FromMilliseconds(2200));
+            warm.CancelAfter(TimeSpan.FromMilliseconds(1500));
             var head = await services.Cloud.ReadHlsStartAsync(request.Url, warm.Token);
             if (head.HasValue)
             {
