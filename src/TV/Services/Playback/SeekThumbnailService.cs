@@ -1119,14 +1119,59 @@ internal sealed class SeekThumbnailService : IDisposable
             _disabled = true;
             Diagnostics.Log("缩略图解码器反复无响应，暂时停用进度条预览直至卡死线程恢复");
         }
-        if (pendingStop is not null)
+        _ = ReclaimStoppedCoreAsync(core, pendingStop);
+    }
+
+    private async Task ReclaimStoppedCoreAsync(DecoderCore core, Task? pendingStop)
+    {
+        // pendingStop may be null when DetachCore is called from StopActiveMediaAsync's catch or
+        // Dispose's busy-gate timeout. Always arrange a background Stop and bounded retries so the
+        // core is eventually reclaimed from StalledCores and _stalledCount is released.
+        const int maxRounds = 10;
+        var stopTask = pendingStop;
+        for (var round = 0; round < maxRounds; round++)
         {
-            _ = pendingStop.ContinueWith(stop =>
+            try
             {
-                if (stop.IsCompletedSuccessfully) ReclaimStalledCore(core);
-                else Diagnostics.Log("缩略图解码器停止失败，保留回调: " + (stop.Exception?.GetBaseException().GetType().Name ?? "Canceled"));
-            }, CancellationToken.None, TaskContinuationOptions.ExecuteSynchronously, TaskScheduler.Default);
+                if (stopTask is null) stopTask = Task.Run(() => core.Player.Stop());
+                var finished = await Task.WhenAny(stopTask, Task.Delay(NativeStopTimeout)).ConfigureAwait(false);
+                if (ReferenceEquals(finished, stopTask) && stopTask.IsCompletedSuccessfully)
+                {
+                    ReclaimStalledCore(core);
+                    return;
+                }
+                if (stopTask.IsFaulted || stopTask.IsCanceled)
+                {
+                    Diagnostics.Log("缩略图解码器停止失败，后台重试: " + (stopTask.Exception?.GetBaseException().GetType().Name ?? "Canceled"));
+                    stopTask = null;
+                    await Task.Delay(TimeSpan.FromSeconds(2)).ConfigureAwait(false);
+                }
+                else
+                {
+                    // A previous Stop is still inside libvlc; never stack another concurrent Stop on it.
+                    await Task.WhenAny(stopTask, Task.Delay(TimeSpan.FromSeconds(5))).ConfigureAwait(false);
+                    if (stopTask.IsCompletedSuccessfully)
+                    {
+                        ReclaimStalledCore(core);
+                        return;
+                    }
+                }
+            }
+            catch (Exception ex)
+            {
+                Diagnostics.Log("缩略图卡死实例后台停止异常: " + ex.GetType().Name);
+            }
         }
+        // Never pin a detached core forever: if a still-blocked native Stop returns late, or after a
+        // final retry completes, run the same confirmed-stop reclamation path.
+        var finalStop = stopTask is { IsCompleted: false }
+            ? stopTask
+            : Task.Run(() => core.Player.Stop());
+        _ = finalStop.ContinueWith(stop =>
+        {
+            if (stop.IsCompletedSuccessfully) ReclaimStalledCore(core);
+            else Diagnostics.Log("缩略图解码器后台停止未确认完成，保留原生实例: " + (stop.Exception?.GetBaseException().GetType().Name ?? "Canceled"));
+        }, CancellationToken.None, TaskContinuationOptions.ExecuteSynchronously, TaskScheduler.Default);
     }
 
     private unsafe void ReclaimStalledCore(DecoderCore core)
@@ -1143,6 +1188,10 @@ internal sealed class SeekThumbnailService : IDisposable
                 core.Vlc.Log -= TracePreview;
 #endif
             NativeMemory.AlignedFree((void*)core.Frame);
+            // Stop() completed successfully above, so libvlc's input/vout threads have joined and
+            // the native libvlc_t can be released deterministically instead of leaked per recycle.
+            try { core.Vlc.Dispose(); }
+            catch (Exception vlcEx) { Diagnostics.Log("缩略图 LibVLC 实例释放异常: " + vlcEx.GetType().Name); }
 #pragma warning disable CA1816 // Intentional: prevent LibVLC 3 GC finalizer crash on custom-callback native instance
             GC.SuppressFinalize(core.Vlc);
 #pragma warning restore CA1816

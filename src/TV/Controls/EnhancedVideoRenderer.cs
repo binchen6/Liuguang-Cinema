@@ -143,6 +143,7 @@ public sealed class EnhancedVideoRenderer : UserControl, IDisposable
     private int _deviceRecoveries;
     private int _recoveryQueued;
     private volatile bool _disposed;
+    private volatile bool _detaching;
     private bool _swapChainBound;
     private int _activeRenderPasses;
     private int _presentedFrames;
@@ -251,6 +252,7 @@ public sealed class EnhancedVideoRenderer : UserControl, IDisposable
         bool animateClarityOnFirstFrame = false)
     {
         ObjectDisposedException.ThrowIf(_disposed, this);
+        _detaching = false;
         _player = player;
         lock (_renderSync)
         {
@@ -451,8 +453,10 @@ public sealed class EnhancedVideoRenderer : UserControl, IDisposable
                             _lastPresentedFrame = frame;
                             frame.State = FrameState.LastPresented;
                         }
-                        if (Interlocked.Decrement(ref _activeRenderPasses) == 0 && !_disposed)
-                            _callbacksIdle.Set();
+                        if (Interlocked.Decrement(ref _activeRenderPasses) == 0)
+                        {
+                            try { _callbacksIdle.Set(); } catch (ObjectDisposedException) { }
+                        }
                     }
                 }
 
@@ -655,7 +659,7 @@ public sealed class EnhancedVideoRenderer : UserControl, IDisposable
 #endif
             lock (_frameSync)
             {
-                if (_disposed || _planeSizes.Length == 0 || planes == 0) return 0;
+                if (_disposed || _detaching || _planeSizes.Length == 0 || planes == 0) return 0;
 
                 FrameBuffer? frame = null;
                 for (var i = 0; i < _frames.Count; i++)
@@ -757,11 +761,7 @@ public sealed class EnhancedVideoRenderer : UserControl, IDisposable
                 if (!_frameMap.TryGetValue(id, out var frame)) return;
                 frame.Unlocked = true;
                 frame.UnlockTick = Environment.TickCount64;
-                if (frame.Retired && frame.State == FrameState.LockedByVlc)
-                {
-                    _retiredFrames.Remove(frame);
-                    DisposeFrameLocked(frame);
-                }
+                if (frame.Retired) DisposeFrameLocked(frame);
             }
         }
         catch (Exception ex)
@@ -1678,6 +1678,7 @@ public sealed class EnhancedVideoRenderer : UserControl, IDisposable
 
     internal void DetachCallbacks()
     {
+        _detaching = true;
         var player = _player;
         _player = null;
         if (player is not null)
@@ -1847,7 +1848,10 @@ public sealed class EnhancedVideoRenderer : UserControl, IDisposable
             {
                 frame.ActiveReaders--;
                 if (frame.ActiveReaders == 0 && frame.Retired) DisposeFrameLocked(frame);
-                if (Interlocked.Decrement(ref _activeRenderPasses) == 0 && !_disposed) _callbacksIdle.Set();
+                if (Interlocked.Decrement(ref _activeRenderPasses) == 0)
+                {
+                    try { _callbacksIdle.Set(); } catch (ObjectDisposedException) { }
+                }
             }
         }
     }
@@ -1878,10 +1882,11 @@ public sealed class EnhancedVideoRenderer : UserControl, IDisposable
         lock (_frameSync)
         {
             foreach (var retired in _retiredFrames.ToArray()) DisposeFrameLocked(retired);
-            _retiredFrames.Clear();
-            foreach (var frame in _frames) DisposeFrameLocked(frame);
+            foreach (var frame in _frames.ToArray()) DisposeFrameLocked(frame);
             _frames.Clear();
-            _frameMap.Clear();
+            // Do not clear _retiredFrames or _frameMap here: DisposeFrameLocked has already removed
+            // every frame it could release. Frames still LockedByVlc/Rendering/ActiveReaders>0 stay
+            // indexed so a late UnlockFrame or reader completion frees their AlignedAlloc planes.
             _pendingFrame = null;
             _lastPresentedFrame = null;
         }

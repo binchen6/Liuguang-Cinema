@@ -153,7 +153,7 @@ internal static class LinkSyncPolicy
         Uri.TryCreate(url, UriKind.Absolute, out var uri) && uri.IsDefaultPort && uri.UserInfo.Length == 0 &&
         SourceHttpClient.IsPublicHttpAddress(uri) && uri.Host.Contains('.') && !DnsResolverService.IsLocalOrLanHost(uri.IdnHost) &&
         !uri.Host.EndsWith(".local", StringComparison.OrdinalIgnoreCase) &&
-        uri.Segments.All(x => x.Length <= 100 && !x.Contains("token", StringComparison.OrdinalIgnoreCase) &&
+        uri.Segments.All(x => x.TrimEnd('/').Length <= 100 && !x.Contains("token", StringComparison.OrdinalIgnoreCase) &&
             !x.Contains("password", StringComparison.OrdinalIgnoreCase) && !x.Contains("apikey", StringComparison.OrdinalIgnoreCase));
 
     internal static bool Text(string value, int limit) => value.Length <= limit && !value.Any(char.IsControl) &&

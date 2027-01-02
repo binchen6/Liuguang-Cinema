@@ -1320,6 +1320,7 @@ public sealed partial class CloudMediaProxy : IDisposable
                 if (previewBytes is not null)
                 {
                     foreach (var bytes in previewBytes) await stream.WriteAsync(bytes, _cts.Token).ConfigureAwait(false);
+                    previewBytes = null;
                     if (fullCacheHit) return allowKeepAlive;
                     // Client still connected after resident prefix: stream remaining tail via pass-through without populating BlockCache.
                     if (stream is NetworkStream net && !net.Socket.Connected) return false;

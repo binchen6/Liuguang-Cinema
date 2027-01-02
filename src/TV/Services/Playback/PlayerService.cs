@@ -1593,7 +1593,9 @@ public sealed partial class PlayerService : IDisposable
             while (!_disposed && !IsStopping)
             {
                 var seekDelayMs = 0L;
+                var nativeGateHeld = false;
                 await _nativeGate.WaitAsync().ConfigureAwait(false);
+                nativeGateHeld = true;
                 try
                 {
                     if (_disposed || IsStopping || _mediaPlayer is null) break;
@@ -1698,33 +1700,59 @@ public sealed partial class PlayerService : IDisposable
                     }
 
                     // Keep target and generation together until the seek can be issued.
-                    if (pendingSeek is { } seek && _currentMedia is not null)
+                    if (pendingSeek is { } seek && _currentMedia is not null && _mediaPlayer is { } seekPlayer)
                     {
                         // Let the old video queue drain before libvlc resets its clock.
                         // Never resume a user pause, even if it arrived during this wait.
+                        // DrainForSeekAsync runs outside _nativeGate so UI ReadSnapshotAsync,
+                        // pause/resume and track changes are not queued behind its delays.
                         var hold = CurrentRequest is { Kind: PlaybackKind.Vod, IsMusic: false } && !_desiredPaused &&
-                            _mediaPlayer is { IsSeekable: true, State: VLCState.Playing } &&
-                            Math.Abs(_mediaPlayer.Time - seek.TargetMs) > 1500;
-                        if (hold) _mediaPlayer.SetPause(true);
+                            seekPlayer is { IsSeekable: true, State: VLCState.Playing } &&
+                            Math.Abs(seekPlayer.Time - seek.TargetMs) > 1500;
+                        if (hold)
+                        {
+                            seekPlayer.SetPause(true);
+                            _nativeGate.Release();
+                            nativeGateHeld = false;
+                        }
                         try
                         {
-                            if (hold) await DrainForSeekAsync(_mediaPlayer, seek).ConfigureAwait(false);
-                            if (!IsStopping && !_disposed && seek.Generation == Volatile.Read(ref _seekGeneration))
+                            if (hold) await DrainForSeekAsync(seekPlayer, seek, CancellationToken.None).ConfigureAwait(false);
+                            if (!nativeGateHeld)
+                            {
+                                await _nativeGate.WaitAsync().ConfigureAwait(false);
+                                nativeGateHeld = true;
+                            }
+                            if (!IsStopping && !_disposed && _currentMedia is not null &&
+                                ReferenceEquals(_mediaPlayer, seekPlayer) &&
+                                seek.Generation == Volatile.Read(ref _seekGeneration))
                             {
                                 _pendingStartPosition = 0;
                                 _pausedHlsSeek = _desiredPaused && DeferPausedSeek(CurrentRequest) ? seek : null;
                                 // The user has released the thumb. Fetch only that segment while
                                 // paused, leaving both the frozen VLC clock and old read intact.
                                 if (_pausedHlsSeek.HasValue && CurrentRequest is { Kind: PlaybackKind.Vod } paused)
-                                    _ = OnVodSeek?.Invoke(paused.Url, _mediaPlayer.Time, seek.TargetMs, VodSeekPhase.PausedTarget);
+                                    _ = OnVodSeek?.Invoke(paused.Url, seekPlayer.Time, seek.TargetMs, VodSeekPhase.PausedTarget);
                                 _pendingSeek = _pausedHlsSeek.HasValue || TryApplySeekCore(seek) ||
                                     CurrentRequest?.Kind != PlaybackKind.Vod ? null : seek;
                             }
                         }
                         finally
                         {
-                            if (hold && !_desiredPaused && !IsStopping && !_disposed)
-                                _mediaPlayer.SetPause(false);
+                            if (hold)
+                            {
+                                if (!nativeGateHeld)
+                                {
+                                    await _nativeGate.WaitAsync().ConfigureAwait(false);
+                                    nativeGateHeld = true;
+                                }
+                                if (!_desiredPaused && !IsStopping && !_disposed &&
+                                    ReferenceEquals(_mediaPlayer, seekPlayer))
+                                {
+                                    try { seekPlayer.SetPause(false); }
+                                    catch (Exception ex) when (ex is ObjectDisposedException or VLCException) { }
+                                }
+                            }
                         }
                     }
 
@@ -1754,7 +1782,7 @@ public sealed partial class PlayerService : IDisposable
                 }
                 finally
                 {
-                    _nativeGate.Release();
+                    if (nativeGateHeld) _nativeGate.Release();
                 }
                 if (seekDelayMs > 0) await Task.Delay((int)seekDelayMs).ConfigureAwait(false);
             }
@@ -1952,28 +1980,55 @@ public sealed partial class PlayerService : IDisposable
     // SetPause queues a command. During an HLS GET the input thread can still
     // be feeding the old PCR well after the call returned. Give it a bounded
     // chance to acknowledge, without making local seeks wait for the network.
-    private async Task DrainForSeekAsync(MediaPlayer player, PlaybackSeek seek)
+    private async Task DrainForSeekAsync(MediaPlayer player, PlaybackSeek seek, CancellationToken token)
     {
         var started = Environment.TickCount64;
-        await Task.Delay(40).ConfigureAwait(false);
-        while (!IsStopping && !_disposed && !_desiredPaused &&
-            seek.Generation == Volatile.Read(ref _seekGeneration) &&
-            CurrentRequest is { } item && DeferPausedSeek(item))
+        try
         {
-            var released = OnVodSeek?.Invoke(item.Url, player.Time, seek.TargetMs, VodSeekPhase.Draining);
-            if (released != null)
+            await DelayDrainAsync(40, seek, token).ConfigureAwait(false);
+            while (!token.IsCancellationRequested && !IsStopping && !_disposed && !_desiredPaused &&
+                seek.Generation == Volatile.Read(ref _seekGeneration) &&
+                CurrentRequest is { } item && DeferPausedSeek(item))
             {
-                await Task.WhenAny(released, Task.Delay(80)).ConfigureAwait(false);
-                await Task.Delay(90).ConfigureAwait(false);
-                break;
+                var released = OnVodSeek?.Invoke(item.Url, player.Time, seek.TargetMs, VodSeekPhase.Draining);
+                if (released != null)
+                {
+                    var releaseDeadline = Environment.TickCount64 + 80;
+                    while (!released.IsCompleted && !token.IsCancellationRequested &&
+                        !IsStopping && !_disposed && seek.Generation == Volatile.Read(ref _seekGeneration))
+                    {
+                        var left = releaseDeadline - Environment.TickCount64;
+                        if (left <= 0) break;
+                        await Task.WhenAny(released, Task.Delay((int)Math.Min(15, left), token)).ConfigureAwait(false);
+                    }
+                    await DelayDrainAsync(90, seek, token).ConfigureAwait(false);
+                    break;
+                }
+                if (player.State != VLCState.Playing || Environment.TickCount64 - started >= 390) break;
+                await DelayDrainAsync(42, seek, token).ConfigureAwait(false);
             }
-            if (player.State != VLCState.Playing || Environment.TickCount64 - started >= 390) break;
-            await Task.Delay(42).ConfigureAwait(false);
-        }
 #if WINUI_PLAYBACK_QA
-        Diagnostics.Log($"QA seek drain={Environment.TickCount64 - started}ms state={player.State}");
+            Diagnostics.Log($"QA seek drain={Environment.TickCount64 - started}ms state={player.State}");
 #endif
-        if (seek.Generation == Volatile.Read(ref _seekGeneration)) await Task.Delay(30).ConfigureAwait(false);
+            if (seek.Generation == Volatile.Read(ref _seekGeneration))
+                await DelayDrainAsync(30, seek, token).ConfigureAwait(false);
+        }
+        catch (OperationCanceledException) when (token.IsCancellationRequested) { }
+    }
+
+    // Short slices tied to seek generation, stop and disposal so a newer seek or stop aborts
+    // the remaining drain delay within 15 ms instead of sleeping the full interval.
+    private async Task DelayDrainAsync(int ms, PlaybackSeek seek, CancellationToken token)
+    {
+        var deadline = Environment.TickCount64 + ms;
+        while (true)
+        {
+            token.ThrowIfCancellationRequested();
+            if (IsStopping || _disposed || seek.Generation != Volatile.Read(ref _seekGeneration)) return;
+            var remaining = deadline - Environment.TickCount64;
+            if (remaining <= 0) return;
+            await Task.Delay((int)Math.Min(15, remaining), token).ConfigureAwait(false);
+        }
     }
 
     private bool TryApplySeekCore(PlaybackSeek seek)

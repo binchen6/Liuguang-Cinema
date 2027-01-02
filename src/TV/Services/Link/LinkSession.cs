@@ -64,7 +64,15 @@ internal sealed class LinkSession(Stream stream, CancellationToken lifetime, Lin
     {
         // Preserve manual requests arriving during a seek burst. Exactly one
         // worker consumes the signal and all flags accumulated until then.
-        if (Interlocked.Or(ref _syncDemand, demand) == 0) _syncSignal.Release();
+        if (Volatile.Read(ref _closed) != 0) return;
+        if (Interlocked.Or(ref _syncDemand, demand) == 0)
+        {
+            try
+            {
+                if (Volatile.Read(ref _closed) == 0) _syncSignal.Release();
+            }
+            catch (Exception ex) when (ex is ObjectDisposedException or SemaphoreFullException) { }
+        }
     }
 
     internal async Task SynchronizeAsync(LinkSync sync, string binding)
@@ -252,7 +260,14 @@ internal sealed class LinkSession(Stream stream, CancellationToken lifetime, Lin
             try { await LinkWire.WriteAsync(stream, message, timeout.Token).ConfigureAwait(false); }
             catch { Dispose(); throw; }
         }
-        finally { _writer.Release(); }
+        finally
+        {
+            if (Volatile.Read(ref _closed) == 0)
+            {
+                try { _writer.Release(); }
+                catch (Exception ex) when (ex is ObjectDisposedException or SemaphoreFullException) { }
+            }
+        }
     }
 
     internal async Task RunAsync()
@@ -352,7 +367,11 @@ internal sealed class LinkSession(Stream stream, CancellationToken lifetime, Lin
         {
             if (_pending.TryRemove(id, out _) && !reply.Task.IsCompleted && !_stop.IsCancellationRequested)
                 _ = CancelAsync(id);
-            if (held) _capacity.Release();
+            if (held && Volatile.Read(ref _closed) == 0)
+            {
+                try { _capacity.Release(); }
+                catch (Exception ex) when (ex is ObjectDisposedException or SemaphoreFullException) { }
+            }
         }
     }
 
@@ -400,6 +419,8 @@ internal sealed class LinkSession(Stream stream, CancellationToken lifetime, Lin
         "dir-network" => "手机站点未返回数据，请检查手机网络或在手机上更换线路后重试。",
         "dir-init" => "手机目录组件初始化失败，请在手机上核对组件版本或切换站点。",
         "dir-parameter" => "手机站点初始化参数不可用，请在手机上刷新仓库后重试。",
+        "dir-query" => "手机站点目录读取失败，请在手机重试原操作或更换其他站点。",
+        "dir-window" => "站点原生窗口未能打开或已关闭，请保持手机应用在前台后重试。",
         "timeout" => "手机读取超时，请检查站点网络后重试。",
         "network" => "手机访问站点时网络异常，请检查手机网络或稍后重试。",
         "expired" => op == "action" ? "菜单或授权已过期，请重新打开本站。" : "站点或分集已过期，请刷新当前页面。",
@@ -438,9 +459,7 @@ internal sealed class LinkSession(Stream stream, CancellationToken lifetime, Lin
     internal void ReleaseResources()
     {
         Dispose();
-        _stop.Dispose();
-        _writer.Dispose();
-        _capacity.Dispose();
-        _syncSignal.Dispose();
+        // Like DatabaseService.Dispose, leave the semaphores and _stop undisposed for GC.
+        // They hold no WaitHandle, and in-flight SignalSync/QueryAsync/SendAsync must never see ODE.
     }
 }

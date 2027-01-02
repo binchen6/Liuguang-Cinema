@@ -160,15 +160,16 @@ public sealed partial class SniffService : IDisposable
     private Task<bool> EnsureReadyAsync()
     {
         if (_ready is { IsFaulted: true } or { IsCanceled: true } or { IsCompletedSuccessfully: true, Result: false }) _ready = null;
-        return _ready ??= RunOnUi<bool>(async _ =>
+        return _ready ??= RunOnUi<bool>(async token =>
         {
             if (_host is not { } host) return false;
             var webView = _webView ??= CreateView(host);
             try
             {
-                var environment = await WebViewRuntime.CreateEnvironmentAsync();
+                token.ThrowIfCancellationRequested();
+                var environment = await WebViewRuntime.CreateEnvironmentAsync().WaitAsync(TimeSpan.FromSeconds(20), token);
                 if (!ReferenceEquals(_webView, webView)) return false;
-                await webView.EnsureCoreWebView2Async(environment);
+                await webView.EnsureCoreWebView2Async(environment).AsTask(token).WaitAsync(TimeSpan.FromSeconds(20), token);
                 if (!ReferenceEquals(_webView, webView)) return false;
                 var core = webView.CoreWebView2;
                 core.Settings.AreDefaultScriptDialogsEnabled = false;
@@ -192,7 +193,8 @@ public sealed partial class SniffService : IDisposable
                     RuntimeIssue = ex is WebViewRuntimeUnavailableException ? ex.Message : null;
                     Diagnostics.Log($"Sniffer init failed: {ex.GetType().Name}");
                     _webView = null;
-                    webView.Close();
+                    try { webView.Close(); }
+                    catch (Exception closeEx) when (closeEx is System.Runtime.InteropServices.COMException or ObjectDisposedException or InvalidOperationException) { }
                     host.Children.Remove(webView);
                 }
                 return false;
@@ -215,7 +217,12 @@ public sealed partial class SniffService : IDisposable
         var completion = new TaskCompletionSource<T>(TaskCreationOptions.RunContinuationsAsynchronously);
         if (_dispatcher is null || !_dispatcher.TryEnqueue(async () =>
         {
-            try { completion.TrySetResult(await work(cancellationToken)); }
+            try
+            {
+                cancellationToken.ThrowIfCancellationRequested();
+                completion.TrySetResult(await work(cancellationToken));
+            }
+            catch (OperationCanceledException) { completion.TrySetCanceled(cancellationToken); }
             catch (Exception ex) { completion.TrySetException(ex); }
         }))
             completion.TrySetException(new InvalidOperationException("界面线程不可用。"));

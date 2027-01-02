@@ -130,7 +130,10 @@ public sealed partial class DatabaseService
                     var clock = LinkSyncPolicy.ClockKey(setting);
                     var local = long.TryParse(_settings.GetValueOrDefault(clock), out var stamp) ? stamp : _settings.ContainsKey(setting) ? 1L : 0L;
                     var existingVal = _settings.GetValueOrDefault(setting) ?? string.Empty;
-                    var losesTie = local == row.At && StringComparer.Ordinal.Compare(value, existingVal) <= 0;
+                    var localWire = _choices.TryGetValue(row.Id, out var existingChoice)
+                        ? existingChoice.Value
+                        : LinkSyncPolicy.Preference(row.Id, existingVal, false) ?? string.Empty;
+                    var losesTie = local == row.At && StringComparer.Ordinal.Compare(row.Value, localWire) <= 0;
                     if (local > row.At || losesTie || !LinkSyncPolicy.Valid(row,LinkScope.Preferences,DateTimeOffset.UtcNow.ToUnixTimeMilliseconds())) continue;
                     updates[setting] = value;
                     updates[clock] = row.At.ToString(CultureInfo.InvariantCulture);

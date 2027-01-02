@@ -18,6 +18,7 @@ internal sealed class CloudBlockCache : IDisposable
     private const int DefaultMaxCacheBytes = 128 * 1024 * 1024;
     internal const int DefaultAudioMaxCacheBytes = 16 * 1024 * 1024;
     private const int MaxRecycledBuffers = 8;
+    private const long MaxRecycledPoolBytes = 48L * 1024 * 1024;
     private static readonly TimeSpan HeaderTimeout = TimeSpan.FromSeconds(15);
     private static readonly TimeSpan ReadIdleTimeout = TimeSpan.FromSeconds(15);
 
@@ -90,6 +91,36 @@ internal sealed class CloudBlockCache : IDisposable
                 if (available <= 0) return false;
                 _sharedWithClient = true;
                 bytes = Buffer.AsMemory(offset - FirstOffset, available);
+                return true;
+            }
+        }
+
+        // Copies at a safe lock boundary instead of pinning the LOH block via _sharedWithClient:
+        // the caller's slice has a short lifetime and the block buffer stays recyclable on eviction.
+        public bool TryCopy(int offset, int length, out ReadOnlyMemory<byte> bytes)
+        {
+            lock (_sync)
+            {
+                bytes = default;
+                if (_recycled || _error is not null || offset < FirstOffset || length < 0 || length > _written - offset) return false;
+                var copy = GC.AllocateUninitializedArray<byte>(length);
+                Buffer.AsMemory(offset - FirstOffset, length).CopyTo(copy);
+                bytes = copy;
+                return true;
+            }
+        }
+
+        public bool TryCopyAvailable(int offset, int maxLength, out ReadOnlyMemory<byte> bytes)
+        {
+            lock (_sync)
+            {
+                bytes = default;
+                if (_recycled || _error is not null || offset < FirstOffset || maxLength <= 0) return false;
+                var available = Math.Min(maxLength, _written - offset);
+                if (available <= 0) return false;
+                var copy = GC.AllocateUninitializedArray<byte>(available);
+                Buffer.AsMemory(offset - FirstOffset, available).CopyTo(copy);
+                bytes = copy;
                 return true;
             }
         }
@@ -212,6 +243,7 @@ internal sealed class CloudBlockCache : IDisposable
     private int _maxBlocks;
     private readonly int _maxThreads;
     private readonly Stack<byte[]> _bufferPool = new();
+    private long _bufferPoolBytes;
     private readonly object _poolSync = new();
     private readonly NetworkThroughputMeter? _throughput;
     private int _activeThreads;
@@ -323,7 +355,11 @@ internal sealed class CloudBlockCache : IDisposable
                 removed++;
             }
         }
-        lock (_poolSync) _bufferPool.Clear();
+        lock (_poolSync)
+        {
+            _bufferPool.Clear();
+            _bufferPoolBytes = 0;
+        }
         return (freed, removed);
     }
 
@@ -331,7 +367,12 @@ internal sealed class CloudBlockCache : IDisposable
     {
         if (expectedLength != _blockSize) return null;
         lock (_poolSync)
-            return _bufferPool.Count > 0 ? _bufferPool.Pop() : null;
+        {
+            if (_bufferPool.Count == 0) return null;
+            var buffer = _bufferPool.Pop();
+            _bufferPoolBytes -= buffer.Length;
+            return buffer;
+        }
     }
 
     private void ReturnUnusedBuffer(byte[] buffer)
@@ -339,7 +380,10 @@ internal sealed class CloudBlockCache : IDisposable
         if (buffer.Length != _blockSize) return;
         lock (_poolSync)
         {
-            if (_bufferPool.Count < MaxRecycledBuffers) _bufferPool.Push(buffer);
+            if (IsDisposed || _bufferPool.Count >= MaxRecycledBuffers ||
+                _bufferPoolBytes + buffer.Length > MaxRecycledPoolBytes) return;
+            _bufferPool.Push(buffer);
+            _bufferPoolBytes += buffer.Length;
         }
     }
 
@@ -497,7 +541,7 @@ internal sealed class CloudBlockCache : IDisposable
             var index = start / _blockSize;
             var offset = (int)(start % _blockSize);
             var length = (int)Math.Min(_blockSize - offset, endInclusive - start + 1);
-            if (!_blocks.TryGetValue(index, out var block) || !block.TryShare(offset, length, out var bytes)) return null;
+            if (!_blocks.TryGetValue(index, out var block) || !block.TryCopy(offset, length, out var bytes)) return null;
             chunks.Add(bytes);
             start += length;
         }
@@ -522,7 +566,7 @@ internal sealed class CloudBlockCache : IDisposable
             var index = cursor / _blockSize;
             var offset = (int)(cursor % _blockSize);
             var length = (int)Math.Min(_blockSize - offset, limitEnd - cursor + 1);
-            if (!_blocks.TryGetValue(index, out var block) || !block.TryShareAvailable(offset, length, out var bytes))
+            if (!_blocks.TryGetValue(index, out var block) || !block.TryCopyAvailable(offset, length, out var bytes))
                 break;
             chunks.Add(bytes);
             cursor += bytes.Length;
@@ -1023,7 +1067,11 @@ internal sealed class CloudBlockCache : IDisposable
         _lifetime.Cancel();
         _lifetime.Dispose();
         _blocks.Clear();
-        lock (_poolSync) _bufferPool.Clear();
+        lock (_poolSync)
+        {
+            _bufferPool.Clear();
+            _bufferPoolBytes = 0;
+        }
         // An in-flight URL refresh may still release this managed gate after cancellation.
     }
 
