@@ -78,7 +78,7 @@ pwsh -File scripts/Test-PageNavigationSmoke.ps1 -AppDirectory $app
 
 ### 双端联动与 Android 发行
 
-当前源码版本为 Windows 3.3.1（程序集 `3.3.1.0`）与 Android 3.3.1（`versionCode 30301`），更新内容见 [3.3.1 发行记录](releases/release-3.3.1.md)。Android 3.3.1 的覆盖升级基线为官方 3.3.0（版本码 `30300` → `30301`），签名与 `-UpgradeFrom` 示例以 Android 仓 `CONTRIBUTING.md` 和 `scripts/Test-ReleaseDocs.ps1` 校验为准。最终发版验证已完成：Android 全量 JVM 954 项 0 失败、Lint 0 errors，Windows 全量 2094 checks passed，Windows 解锁后 `PageNavigationSmoke` 通过；QUARK/UC/BAIDU 上传样片原画解码与撤权、ALI 授权复测、QA 覆盖升级与 `firstInstallTime` 保持均已完成。保留未闭环边界（全文件权限上游 NPE、内置扫码 t0/t1/t2、用户自行发布后双机验证与物理岛未证实）如实写入发行记录，不影响本次正式发版结论。
+当前源码版本为 Windows 3.3.2（程序集 `3.3.2.0`）与 Android 3.3.2（`versionCode 30302`），更新内容见 [3.3.2 发行记录](releases/release-3.3.2.md)。Android 3.3.2 的覆盖升级基线为官方 3.3.1（版本码 `30301` → `30302`），签名与 `-UpgradeFrom` 示例以 Android 仓 `CONTRIBUTING.md` 和 `scripts/Test-ReleaseDocs.ps1` 校验为准。最终发版验证已完成：Windows 全量回归 2094 checks passed、Java 引擎 10 套回归通过、中继 19 项通过、实窗 `PageNavigationSmoke` 与 9 仓清单实测 9/9 通过；Android 全量 JVM 1,054+ tests 0 failures、`lintRelease` 0 errors、跨端 `test-site-link-jvm.ps1` 912 项适配检查通过，Redmi K50 真机完成 `PlatformDeviceTest`、`VaultDeviceTest`、`LinkedDeviceTest`、`ReadingDeviceTest`、`RepoPullRefreshDeviceTest` 及 8/9 仓 ARM64 清单解析（第 8 仓为已知直连 `Connection reset` 外部网络限制），未测实体终端边界如实写入发行记录。
 
 用已签名候选包分别运行 [Android 覆盖升级检查](../scripts/Test-AndroidApkUpgrade.ps1)。默认使用本机归档的 3.0.6 原包覆盖到 3.2.0，版本码从 30006 升到 30200。历史复验可用 `-UpgradeFrom` 指向已核验的 3.0.3 原包，`-Tag` 指定目标版本。脚本先验证基线摘要、包名、双方签名和版本递增，随后只在固定配置的空白只读模拟器临时盘中安装旧版、导入本机测试仓、收藏并播放，再覆盖安装。
 

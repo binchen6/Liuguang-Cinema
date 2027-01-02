@@ -1,10 +1,10 @@
 # 流光影院 · Liuguang Cinema
 
-[下载](https://github.com/binchen6/Liuguang-Cinema/releases/latest) · [3.3.1 更新记录](docs/releases/release-3.3.1.md) · [Android 版](https://github.com/binchen6/Liuguang-Cinema-Android) · [使用场景](docs/项目经验/专题/showcase.md) · [文档中心](docs/README.md)
+[下载](https://github.com/binchen6/Liuguang-Cinema/releases/latest) · [3.3.2 更新记录](docs/releases/release-3.3.2.md) · [Android 版](https://github.com/binchen6/Liuguang-Cinema-Android) · [使用场景](docs/项目经验/专题/showcase.md) · [文档中心](docs/README.md)
 
 流光影院是一款 Windows x64 桌面播放器。你可以播放本地文件，导入自己有权使用的点播仓库和直播列表，连接媒体服务器、网盘和哔哩哔哩，或把手机上的视频投到电脑。全新安装从空片库开始。
 
-配合 [Android 3.3.1](https://github.com/binchen6/Liuguang-Cinema-Android/releases/latest)，电脑可通过局域网、USB 数据线（ADB 反向本地回环，非 USB 网络共享）或经典蓝牙请求手机读取已授权的站点。视频仍在电脑上按本机设置播放。两端的清晰度增强仅处理符合条件的 1080P 及以下视频，色彩还原独立判断。两端可分别勾选仓库、播放记录、收藏和通用偏好。支持按作品同步分集重排与跳过时间。[查看连接与同步指南](docs/项目经验/专题/多端设计/安卓手机辅助读取.md)。
+配合 [Android 3.3.2](https://github.com/binchen6/Liuguang-Cinema-Android/releases/latest)，电脑可通过局域网、USB 数据线（ADB 反向本地回环，非 USB 网络共享）或经典蓝牙请求手机读取已授权的站点。视频仍在电脑上按本机设置播放。两端的清晰度增强仅处理符合条件的 1080P 及以下视频，色彩还原独立判断。两端可分别勾选仓库、播放记录、收藏和通用偏好。支持按作品同步分集重排与跳过时间。[查看连接与同步指南](docs/项目经验/专题/多端设计/安卓手机辅助读取.md)。
 
 [![流光影院 3.0.1 的点播首页](docs/assets/promo/01-hero-cinema.png)](docs/项目经验/专题/showcase.md)
 
@@ -50,15 +50,15 @@
 - 支持 D3D11 的显卡驱动（不支持硬解时自动回退软解）
 - 客户端自带 .NET、Java 17、VC++ CRT 和 Python 3 嵌入版。缺少 WebView2 时，可联网按需安装 Evergreen 运行时。
 
-在 [GitHub Releases](https://github.com/binchen6/Liuguang-Cinema/releases) 选择所需版本。Windows 3.3.1 提供增量升级包、完整安装包和便携包（3.3.1 当前处于发版前验证阶段，正式附件以 Releases 公开页面为准）。旧版应用内下载失败或安装器无法创建临时目录时，可手动下载完整安装包，核对摘要，从系统托盘退出旧版后再覆盖安装。
+在 [GitHub Releases](https://github.com/binchen6/Liuguang-Cinema/releases) 选择所需版本。Windows 3.3.2 提供增量升级包、完整安装包和便携包。旧版应用内下载失败或安装器无法创建临时目录时，可手动下载完整安装包，核对摘要，从系统托盘退出旧版后再覆盖安装。
 - `TV-Setup-<version>-x64.exe` — Windows x64 标准安装器（免提权、支持静默覆盖升级）
 - `TV-<version>-win-x64-portable.zip` — 解压即用便携包（支持应用内纯净原地自动更新）
 
 社区构建可能没有 Authenticode 签名。请对照同名的 `.sha256` 文件校验下载结果。若 Windows 发出提示，先核对下载来源和签名，详见[签名与系统提示](docs/项目经验/专题/smart-app-control.md)。
 
 ```powershell
-Get-FileHash .\TV-Setup-3.3.1-x64.exe -Algorithm SHA256
-Get-Content .\TV-Setup-3.3.1-x64.exe.sha256
+Get-FileHash .\TV-Setup-3.3.2-x64.exe -Algorithm SHA256
+Get-Content .\TV-Setup-3.3.2-x64.exe.sha256
 ```
 
 ---
@@ -112,7 +112,7 @@ dotnet build src/TV/TV.csproj -c Release -p:Platform=x64 -p:RuntimeIdentifier=wi
 mvn -DskipTests -f engine/catvod/pom.xml package
 
 
-# 打包 3.3.1 安装器和便携包（输出至 artifacts/installers/）
+# 打包 3.3.2 安装器和便携包（输出至 artifacts/installers/）
 pwsh -NoProfile -File ./scripts/build-installer.ps1 -ForceFullUpdate
 ```
 
