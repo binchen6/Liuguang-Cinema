@@ -21,6 +21,7 @@ internal sealed class PointerFeedback
     private List<FrameworkElement> _path = [];
     private List<FrameworkElement> _next = [];
     private DependencyObject? _leaf;
+    private Point? _lastCheckPos;
 
     internal PointerFeedback(FrameworkElement root)
     {
@@ -69,10 +70,19 @@ internal sealed class PointerFeedback
         _next.Clear();
         for (DependencyObject? node = hit; node != null && !ReferenceEquals(node, _root); node = VisualTreeHelper.GetParent(node))
         {
-            if (node is FrameworkElement element && (element is ButtonBase or Slider or Thumb or ComboBox or ToggleSwitch or
+            if (node is not FrameworkElement element) continue;
+            // Common ancestor already on the previous path: its ancestors above it are unchanged too.
+            var shared = _path.IndexOf(element);
+            if (shared >= 0)
+            {
+                for (var k = shared; k < _path.Count; k++)
+                    if (!_next.Contains(_path[k])) _next.Add(_path[k]);
+                break;
+            }
+            if (element is ButtonBase or Slider or Thumb or ComboBox or ToggleSwitch or
                 SelectorItem or MenuFlyoutItemBase or LibraryPoster ||
                 GlassOpticsEngine.TracksPointer(element) || MotionService.HasTactile(element) ||
-                LeaveActions.TryGetValue(element, out _)))
+                LeaveActions.TryGetValue(element, out _))
                 _next.Add(element);
         }
         foreach (var element in _path)
@@ -87,6 +97,9 @@ internal sealed class PointerFeedback
     internal void CheckPosition(Point? clientDip)
     {
         if (!clientDip.HasValue) { Clear(); return; }
+        if (_lastCheckPos is { } prev && Math.Abs(prev.X - clientDip.Value.X) < 0.05 && Math.Abs(prev.Y - clientDip.Value.Y) < 0.05)
+            return;
+        _lastCheckPos = clientDip;
         for (var i = _path.Count - 1; i >= 0; i--)
         {
             var element = _path[i];
@@ -106,6 +119,7 @@ internal sealed class PointerFeedback
     internal void Clear()
     {
         _leaf = null;
+        _lastCheckPos = null;
         foreach (var element in _path) Release(element);
         _path.Clear();
     }

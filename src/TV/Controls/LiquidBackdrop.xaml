@@ -4,25 +4,11 @@
     xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
     IsHitTestVisible="False"
     Loaded="OnLoaded">
-    <!-- 全局自然日光场（全视口相对坐标多段径向柔光：任意分辨率、屏幕比例与 DPI 均无裁剪接缝与色块割裂；高对比自动隐藏） -->
+    <!-- 全局自然日光场（静态画布底纹 + 预烘焙共享柔光层，动态指针光斑独立在 IncidentLayer；高对比自动隐藏柔光） -->
     <Grid Background="{ThemeResource AppCanvasGradientBrush}">
         <Grid x:Name="AmbientLayer" IsHitTestVisible="False">
-            <Border HorizontalAlignment="Stretch" VerticalAlignment="Stretch">
-                <Border.Background>
-                    <LinearGradientBrush StartPoint="0.0,0.0" EndPoint="0.88,1.0">
-                        <GradientStop Color="{ThemeResource SolarCanvasKeyColor}" Offset="0.0" />
-                        <GradientStop Color="{ThemeResource SolarCanvasMidColor}" Offset="0.42" />
-                        <GradientStop Color="Transparent" Offset="0.86" />
-                    </LinearGradientBrush>
-                </Border.Background>
-            </Border>
-            <Border HorizontalAlignment="Stretch" VerticalAlignment="Stretch"
-                    Background="{ThemeResource BackdropGlowPrimaryBrush}" />
-            <Border HorizontalAlignment="Stretch" VerticalAlignment="Stretch"
-                    Background="{ThemeResource BackdropGlowSecondaryBrush}" />
-            <Border HorizontalAlignment="Stretch" VerticalAlignment="Stretch"
-                    Background="{ThemeResource BackdropGlowAccentBrush}" />
-            <Grid x:Name="IncidentLayer" IsHitTestVisible="False" />
+            <Image x:Name="StaticGlowImage" Stretch="Fill" IsHitTestVisible="False" />
         </Grid>
+        <Grid x:Name="IncidentLayer" IsHitTestVisible="False" />
     </Grid>
 </UserControl>

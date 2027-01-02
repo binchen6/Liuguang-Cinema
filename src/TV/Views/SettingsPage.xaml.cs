@@ -17,6 +17,10 @@ public sealed partial class SettingsPage : Page
     private int _activeSectionIndex;
     private bool _compactNav;
     private bool _storageSegmentsWired;
+    private bool _resizeQueued;
+    private double _lastArrangeWidth, _lastArrangeHeight, _lastArrangeScale;
+    private double _lastItemHeight = -1;
+    private bool _lastArrangeCompact;
 
     public SettingsPage()
     {
@@ -58,12 +62,23 @@ public sealed partial class SettingsPage : Page
 
     private void OnPageSizeChanged(object sender, SizeChangedEventArgs e)
     {
-        ArrangeSettings(e.NewSize.Width, e.NewSize.Height);
+        if (_resizeQueued) return;
+        _resizeQueued = true;
+        DispatcherQueue.TryEnqueue(Microsoft.UI.Dispatching.DispatcherQueuePriority.Low, () =>
+        {
+            _resizeQueued = false;
+            if (IsLoaded) ArrangeSettings(ActualWidth, ActualHeight);
+        });
     }
 
-    private void ArrangeSettings(double width, double height)
+    private void ArrangeSettings(double width, double height, bool force = false)
     {
         if (width <= 0 || height <= 0 || _sections is null) return;
+        if (!force && Math.Abs(width - _lastArrangeWidth) < 0.5 && Math.Abs(height - _lastArrangeHeight) < 0.5 &&
+            Math.Abs(AppTypography.Scale - _lastArrangeScale) < 0.001) return;
+        _lastArrangeWidth = width;
+        _lastArrangeHeight = height;
+        _lastArrangeScale = AppTypography.Scale;
         // Keep the title, search box and first row on shared guides. Distribute spare height
         // across the rail instead of leaving a large blank block underneath the last section.
         var scale = Math.Max(1, AppTypography.Scale);
@@ -87,14 +102,25 @@ public sealed partial class SettingsPage : Page
             _compactNav = compact;
             SettingsNavRail.Padding = compact ? new Thickness(5, 8, 5, 8) : new Thickness(8, 10, 8, 10);
         }
-        foreach (var (section, _, label) in _sections)
+        var compactChanged = compact != _lastArrangeCompact;
+        var heightChanged = itemHeight != _lastItemHeight;
+        if (compactChanged || heightChanged)
         {
-            section.MinHeight = itemHeight;
-            section.Padding = new Thickness(compact ? 0 : 14, 0, compact ? 0 : 14, 0);
-            section.HorizontalContentAlignment = compact ? HorizontalAlignment.Center : HorizontalAlignment.Stretch;
-            label.Visibility = compact ? Visibility.Collapsed : Visibility.Visible;
+            _lastArrangeCompact = compact;
+            _lastItemHeight = itemHeight;
+            foreach (var (section, _, label) in _sections)
+            {
+                if (section.MinHeight != itemHeight) section.MinHeight = itemHeight;
+                if (compactChanged)
+                {
+                    section.Padding = new Thickness(compact ? 0 : 14, 0, compact ? 0 : 14, 0);
+                    section.HorizontalContentAlignment = compact ? HorizontalAlignment.Center : HorizontalAlignment.Stretch;
+                    label.Visibility = compact ? Visibility.Collapsed : Visibility.Visible;
+                }
+            }
         }
-        DispatcherQueue.TryEnqueue(() => _navRail.Sync(animate: false));
+        // NavigationRailController.Sync already coalesces onto DispatcherQueue; call directly.
+        _navRail.Sync(animate: false);
     }
 
     private SettingsViewModel ViewModel => (SettingsViewModel)DataContext;
@@ -116,7 +142,7 @@ public sealed partial class SettingsPage : Page
     {
         try
         {
-            ArrangeSettings(ActualWidth, ActualHeight);
+            ArrangeSettings(ActualWidth, ActualHeight, force: true);
             App.Services.SiteLink.Changed -= RefreshSiteLink;
             App.Services.SiteLink.Changed += RefreshSiteLink;
             SyncSiteLink();

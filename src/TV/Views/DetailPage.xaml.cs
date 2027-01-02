@@ -60,7 +60,18 @@ public sealed partial class DetailPage : Page
         if (IsLoaded) MotionService.BindCoverParallax(DetailScroller, HeroBackdropLayer, .12f);
     }
 
-    private void OnPageSizeChanged(object sender, SizeChangedEventArgs e) => ArrangeStage();
+    private bool _resizeQueued;
+
+    private void OnPageSizeChanged(object sender, SizeChangedEventArgs e)
+    {
+        if (_resizeQueued) return;
+        _resizeQueued = true;
+        DispatcherQueue.TryEnqueue(DispatcherQueuePriority.Low, () =>
+        {
+            _resizeQueued = false;
+            if (IsLoaded) ArrangeStage();
+        });
+    }
 
     private void ArrangeStage()
     {
@@ -132,19 +143,53 @@ public sealed partial class DetailPage : Page
         Byline.MaxWidth = Math.Max(50, DetailInfo.MaxWidth - (string.IsNullOrWhiteSpace(_observed?.DetailRating) ? 0 : 95));
     }
 
+    private double _lastChapterAvailable, _lastChapterScale;
+    private int _lastChapterCount = -1;
+    private string? _lastChapterFilter;
+    private bool _chapterLayoutValid;
+    private int _maxNameCount = -1;
+    private string? _maxNameFilter;
+    private int _maxNameLength;
+
     private void OnPlaylistResize(object sender, SizeChangedEventArgs args) => ResizeChapters();
-    private void OnEpisodeGridLoaded(object sender, RoutedEventArgs args) => ResizeChapters();
+    private void OnEpisodeGridLoaded(object sender, RoutedEventArgs args)
+    {
+        _chapterLayoutValid = false;
+        ResizeChapters();
+    }
 
     private void ResizeChapters()
     {
         if (PlaybackPanel.ActualWidth < 1 || EpisodeGrid.ItemsPanelRoot is not ItemsWrapGrid cells) return;
         var available = Math.Max(1, PlaybackPanel.ActualWidth - 9);
-        var max = _observed?.Episodes.Take(80).Select(ep => ep.Name?.Length ?? 0).DefaultIfEmpty().Max() ?? 0;
+        var scale = AppTypography.Scale;
+        var count = _observed?.Episodes.Count ?? 0;
+        var filter = _observed?.EpisodeFilter;
+        if (_chapterLayoutValid && Math.Abs(available - _lastChapterAvailable) < 0.5 &&
+            Math.Abs(scale - _lastChapterScale) < 0.001 && count == _lastChapterCount &&
+            string.Equals(filter, _lastChapterFilter, StringComparison.Ordinal))
+            return;
+
+        _chapterLayoutValid = true;
+        _lastChapterAvailable = available;
+        _lastChapterScale = scale;
+        _lastChapterCount = count;
+        _lastChapterFilter = filter;
+
+        if (_maxNameCount != count || !string.Equals(_maxNameFilter, filter, StringComparison.Ordinal))
+        {
+            _maxNameCount = count;
+            _maxNameFilter = filter;
+            _maxNameLength = _observed?.Episodes.Take(80).Select(ep => ep.Name?.Length ?? 0).DefaultIfEmpty().Max() ?? 0;
+        }
+        var max = _maxNameLength;
         var min = max switch { <= 3 => 69, <= 6 => 98, <= 12 => 144, _ => 222 };
-        var columns = Math.Max(1, (int)(available / (min * Math.Max(1, AppTypography.Scale))));
-        cells.ItemWidth = Math.Floor(available / columns);
-        cells.ItemHeight = max>12 ? Math.Ceiling(68*Math.Max(1,AppTypography.Scale)) : 52;
-        if (ReorderEpisodes is not null) ReorderEpisodes.MinWidth=available<332 ? 46 : 54;
+        var columns = Math.Max(1, (int)(available / (min * Math.Max(1, scale))));
+        var itemWidth = Math.Floor(available / columns);
+        var itemHeight = max > 12 ? Math.Ceiling(68 * Math.Max(1, scale)) : 52;
+        if (Math.Abs(cells.ItemWidth - itemWidth) > 0.01) cells.ItemWidth = itemWidth;
+        if (Math.Abs(cells.ItemHeight - itemHeight) > 0.01) cells.ItemHeight = itemHeight;
+        if (ReorderEpisodes is not null) ReorderEpisodes.MinWidth = available < 332 ? 46 : 54;
         SitePicker.ShowHeader = LinePicker.ShowHeader = available >= 360;
     }
 
@@ -215,6 +260,8 @@ public sealed partial class DetailPage : Page
 
     private void OnEpisodesChanged(object? sender, System.Collections.Specialized.NotifyCollectionChangedEventArgs e)
     {
+        _chapterLayoutValid = false;
+        _maxNameCount = -1;
         UpdatePlayback();
         ScrollCurrentEpisode();
     }
@@ -576,6 +623,11 @@ public sealed partial class DetailPage : Page
 
     private void OnRelatedContainerChanging(ListViewBase sender, ContainerContentChangingEventArgs e)
     {
+        if (e.InRecycleQueue)
+        {
+            if (e.Item is VodCardViewModel cardVm) cardVm.OnContainerRecycled();
+            return;
+        }
         if (e.ItemContainer.ContentTemplateRoot is FrameworkElement card)
             _relatedCards.Reset(card);
     }

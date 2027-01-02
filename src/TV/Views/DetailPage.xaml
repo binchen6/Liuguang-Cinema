@@ -334,6 +334,7 @@
                 </Grid>
                 <ListView x:Name="RelatedList" Loaded="OnRelatedLayout" SizeChanged="OnRelatedResize" AutomationProperties.Name="相关推荐"
                           SelectionMode="None"
+                          ItemContainerStyle="{StaticResource PosterShelfItemContainerStyle}"
                           Background="Transparent"
                           BorderThickness="0"
                           controls:ScrollWheelBehavior.HorizontalWheelMode="Direct"
@@ -348,18 +349,11 @@
                             <ItemsWrapGrid Orientation="Vertical" MaximumRowsOrColumns="1" />
                         </ItemsPanelTemplate>
                     </ListView.ItemsPanel>
-                    <ListView.ItemContainerStyle>
-                        <Style TargetType="ListViewItem">
-                            <Setter Property="Padding" Value="0" />
-                            <Setter Property="Margin" Value="0,0,14,0" />
-                            <Setter Property="HorizontalContentAlignment" Value="Stretch" />
-                            <Setter Property="VerticalContentAlignment" Value="Stretch" />
-                        </Style>
-                    </ListView.ItemContainerStyle>
+
                     <ListView.ItemTemplate>
                         <DataTemplate>
                             <Button Style="{StaticResource MediaTileStyle}" HorizontalAlignment="Stretch"
-                                    Padding="0" Margin="0,4,0,4"
+                                    Padding="0" Margin="0"
                                     BorderThickness="0"
                                     Background="Transparent"
                                     HorizontalContentAlignment="Stretch"
@@ -370,24 +364,24 @@
                                     PointerPressed="OnRelatedPressed" PointerReleased="OnRelatedReleased" PointerCanceled="OnRelatedReleased">
                                 <Grid RowSpacing="{StaticResource SpaceMini}">
                                     <Grid.RowDefinitions><RowDefinition Height="*" /><RowDefinition Height="Auto" /></Grid.RowDefinitions>
-                                    <Border
-                                            CornerRadius="{StaticResource RadiusCard}"
-                                            BorderThickness="1"
-                                            BorderBrush="{ThemeResource GlassEdgeBrush}"
-                                            Background="{ThemeResource PosterPlaceholderBrush}">
+                                    <Border Style="{StaticResource PosterCardFrameStyle}">
                                         <Grid>
                                             <Border controls:PosterImage.SceneTitle="{Binding Item.Name}" IsHitTestVisible="False"
                                                     Visibility="{Binding Poster, Converter={StaticResource StringToVisibility}, ConverterParameter=Inverse}" />
-                                            <Image x:Name="RelatedArt" Source="{Binding Poster}" controls:PosterImage.ObserveCard="True" Stretch="UniformToFill" />
-                                            <Border Visibility="{Binding Rating, Converter={StaticResource StringToVisibility}}"
-                                                    Background="{ThemeResource GlassDarkBadgeBrush}" BorderBrush="#2EFFFFFF" BorderThickness="1"
-                                                    CornerRadius="5" Padding="7,3"
-                                                    HorizontalAlignment="Right" VerticalAlignment="Top"
-                                                    Margin="9">
-                                                <StackPanel Orientation="Horizontal" Spacing="4">
-                                                    <Ellipse Width="4.5" Height="4.5" Fill="{ThemeResource VermilionBrush}" VerticalAlignment="Center" />
+                                            <Image x:Name="RelatedArt" Source="{Binding Poster}" controls:PosterImage.ObserveCard="True"
+                                                   Stretch="UniformToFill" controls:PosterImage.AutoFit="True" />
+                                            <Border Style="{StaticResource PosterBadgeTagStyle}"
+                                                    Visibility="{Binding Badge, Converter={StaticResource StringToVisibility}}">
+                                                <TextBlock Text="{Binding Badge}" Style="{StaticResource MetaText}"
+                                                           FontWeight="SemiBold" Foreground="{ThemeResource GlassDarkBadgeInkBrush}"
+                                                           MaxWidth="96" TextTrimming="CharacterEllipsis" VerticalAlignment="Center" />
+                                            </Border>
+                                            <Border Style="{StaticResource PosterBadgeRatingStyle}"
+                                                    Visibility="{Binding Rating, Converter={StaticResource StringToVisibility}}">
+                                                <StackPanel Orientation="Horizontal" Spacing="5" VerticalAlignment="Center">
+                                                    <Ellipse Width="4.5" Height="4.5" Fill="{ThemeResource GlassDarkBadgeAccentBrush}" VerticalAlignment="Center" />
                                                     <TextBlock Text="{Binding Rating}" Style="{StaticResource MonoMetaText}"
-                                                               FontWeight="SemiBold" Foreground="{ThemeResource GlassDarkBadgeInkBrush}" />
+                                                               FontWeight="SemiBold" Foreground="{ThemeResource GlassDarkBadgeInkBrush}" VerticalAlignment="Center" />
                                                 </StackPanel>
                                             </Border>
                                         </Grid>

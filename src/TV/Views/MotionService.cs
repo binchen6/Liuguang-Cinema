@@ -29,6 +29,7 @@ public static class MotionService
     {
         public int Token;
         public bool TranslationEnabled;
+        public bool PivotWired;
         public byte PivotMode; // 0 = none, 1 = center, 2 = top-center
         public bool TactileWired;
         public bool IsHovered;
@@ -36,11 +37,12 @@ public static class MotionService
         public double LastIndicatorPos = double.NaN;
         public bool BeaconActive;
         public bool RadarActive;
+        public int OverlayToken;
     }
 
     /// <summary>
-    /// Per-Compositor cache of immutable easing curves and GPU CenterPoint expression templates.
-    /// Eliminates repeated WinRT COM allocations on every hover/press/transition and removes UI-thread SizeChanged churn.
+    /// Per-Compositor cache of immutable easing curves.
+    /// Eliminates repeated WinRT COM allocations on every hover/press/transition.
     /// </summary>
     private sealed class CompositorCache
     {
@@ -48,8 +50,6 @@ public static class MotionService
         public CubicBezierEasingFunction EaseOutQuint { get; }
         public CubicBezierEasingFunction EaseInOutSine { get; }
         public CubicBezierEasingFunction EaseInCubic { get; }
-        public ExpressionAnimation CenterPivotExpr { get; }
-        public ExpressionAnimation TopCenterPivotExpr { get; }
 
         public CompositorCache(Compositor c)
         {
@@ -57,8 +57,6 @@ public static class MotionService
             EaseOutQuint = c.CreateCubicBezierEasingFunction(new Vector2(0.22f, 1.0f), new Vector2(0.36f, 1.0f));
             EaseInOutSine = c.CreateCubicBezierEasingFunction(new Vector2(0.37f, 0.0f), new Vector2(0.63f, 1.0f));
             EaseInCubic = c.CreateCubicBezierEasingFunction(new Vector2(0.32f, 0.0f), new Vector2(0.67f, 0.0f));
-            CenterPivotExpr = c.CreateExpressionAnimation("Vector3(this.Target.Size.X * 0.5, this.Target.Size.Y * 0.5, 0.0)");
-            TopCenterPivotExpr = c.CreateExpressionAnimation("Vector3(this.Target.Size.X * 0.5, 0.0, 0.0)");
         }
     }
 
@@ -128,27 +126,42 @@ public static class MotionService
             state.TranslationEnabled = true;
         }
         var visual = ElementCompositionPreview.GetElementVisual(element);
-        if (centerPivot) EnsureCenterPivot(element, visual, state);
-        else if (topCenterPivot) EnsureTopCenterPivot(element, visual, state);
+        if (centerPivot) EnsurePivot(element, visual, state, 1);
+        else if (topCenterPivot) EnsurePivot(element, visual, state, 2);
         return visual;
     }
 
-    private static void EnsureCenterPivot(FrameworkElement element, Visual visual, MotionState state)
+    private static void EnsurePivot(FrameworkElement element, Visual visual, MotionState state, byte mode)
     {
-        if (state.PivotMode == 1) return;
-        state.PivotMode = 1;
-        if (element.ActualWidth > 0 && element.ActualHeight > 0)
-            visual.CenterPoint = new Vector3((float)(element.ActualWidth * 0.5), (float)(element.ActualHeight * 0.5), 0f);
-        visual.StartAnimation(nameof(Visual.CenterPoint), GetCache(visual.Compositor).CenterPivotExpr);
+        if (!state.PivotWired)
+        {
+            state.PivotWired = true;
+            element.SizeChanged += (_, _) =>
+            {
+                if (!element.IsLoaded || state.PivotMode == 0) return;
+                ApplyPivot(element, ElementCompositionPreview.GetElementVisual(element), state.PivotMode);
+            };
+            element.Unloaded += (_, _) =>
+            {
+                var v = ElementCompositionPreview.GetElementVisual(element);
+                v.StopAnimation(nameof(Visual.CenterPoint));
+                state.PivotMode = 0;
+            };
+        }
+        if (state.PivotMode != mode)
+        {
+            state.PivotMode = mode;
+        }
+        ApplyPivot(element, visual, mode);
     }
 
-    private static void EnsureTopCenterPivot(FrameworkElement element, Visual visual, MotionState state)
+    private static void ApplyPivot(FrameworkElement element, Visual visual, byte mode)
     {
-        if (state.PivotMode == 2) return;
-        state.PivotMode = 2;
-        if (element.ActualWidth > 0)
-            visual.CenterPoint = new Vector3((float)(element.ActualWidth * 0.5), 0f, 0f);
-        visual.StartAnimation(nameof(Visual.CenterPoint), GetCache(visual.Compositor).TopCenterPivotExpr);
+        var w = (float)element.ActualWidth;
+        var h = (float)element.ActualHeight;
+        visual.CenterPoint = mode == 2
+            ? new Vector3(w * 0.5f, 0f, 0f)
+            : new Vector3(w * 0.5f, h * 0.5f, 0f);
     }
 
     // Calibrated Easing Curves (cached per Compositor — zero per-call COM allocation)
@@ -298,6 +311,7 @@ public static class MotionService
         var distance = Math.Abs(previous - destination);
         var wasVisible = indicator.Opacity > 0;
         if (animate && wasVisible && distance < .25 && CanAnimate) return;
+        if (!animate && wasVisible && double.IsFinite(previous) && distance < .5) return;
         var visual = PrepareVisual(indicator, centerPivot: true);
         state.LastIndicatorPos = destination;
         indicator.Opacity = 1;
@@ -336,7 +350,9 @@ public static class MotionService
 
     public static void HideNavIndicator(FrameworkElement indicator)
     {
-        GetState(indicator).LastIndicatorPos = double.NaN;
+        var state = GetState(indicator);
+        if (indicator.Opacity <= 0 && double.IsNaN(state.LastIndicatorPos)) return;
+        state.LastIndicatorPos = double.NaN;
         indicator.Opacity = 0;
         var visual = PrepareVisual(indicator, centerPivot: true);
         visual.StopAnimation("Translation");
@@ -373,6 +389,7 @@ public static class MotionService
         bool hovered)
     {
         var state = GetState(card);
+        if (state.IsHovered == hovered && !state.IsPressed) return;
         state.IsHovered = hovered;
         var visual = PrepareVisual(card, centerPivot: true);
 
@@ -401,29 +418,52 @@ public static class MotionService
         var c = visual.Compositor;
         var targetScale = state.IsPressed ? new Vector3(0.985f, 0.985f, 1f) : hovered ? new Vector3(1.012f, 1.012f, 1f) : Vector3.One;
         var targetLift = hovered ? new Vector3(0f, -2.5f, 0f) : Vector3.Zero;
-        visual.StartAnimation(nameof(Visual.Scale), CreateSpringVector3(c, targetScale, 0.80f, 36));
-        visual.StartAnimation("Translation", CreateSpringVector3(c, targetLift, 0.82f, 36));
+        using var scaleAnim = CreateSpringVector3(c, targetScale, 0.80f, 36);
+        using var liftAnim = CreateSpringVector3(c, targetLift, 0.82f, 36);
+        visual.StartAnimation(nameof(Visual.Scale), scaleAnim);
+        visual.StartAnimation("Translation", liftAnim);
 
         if (artworkZoom is not null)
         {
             var av = PrepareVisual(artworkZoom, centerPivot: true);
             var artScale = hovered ? new Vector3(1.032f, 1.032f, 1f) : Vector3.One;
-            av.StartAnimation(nameof(Visual.Scale), CreateSpringVector3(c, artScale, 0.86f, 44));
+            using var artAnim = CreateSpringVector3(c, artScale, 0.86f, 44);
+            av.StartAnimation(nameof(Visual.Scale), artAnim);
         }
 
         if (playOverlay is not null)
         {
-            playOverlay.Opacity = 1.0;
+            var overlayToken = ++state.OverlayToken;
+            if (hovered) playOverlay.Opacity = 1.0;
             var ov = ElementCompositionPreview.GetElementVisual(playOverlay);
-            ov.StartAnimation(nameof(Visual.Opacity),
-                CreateScalarKeyFrame(c, hovered ? 1f : 0f, hovered ? 155 : 120, hovered ? EaseOutQuint(c) : EaseInCubic(c)));
+            using var overlayAnim = CreateScalarKeyFrame(c, hovered ? 1f : 0f, hovered ? 155 : 120, hovered ? EaseOutQuint(c) : EaseInCubic(c));
+            if (hovered)
+            {
+                ov.StartAnimation(nameof(Visual.Opacity), overlayAnim);
+            }
+            else
+            {
+                var batch = c.CreateScopedBatch(CompositionBatchTypes.Animation);
+                ov.StartAnimation(nameof(Visual.Opacity), overlayAnim);
+                batch.End();
+                batch.Completed += (_, _) =>
+                {
+                    if (overlayToken == state.OverlayToken && !state.IsHovered)
+                    {
+                        playOverlay.Opacity = 0.0;
+                        ov.Opacity = 0f;
+                    }
+                    batch.Dispose();
+                };
+            }
         }
 
         if (playBadge is not null)
         {
             var bv = PrepareVisual(playBadge, centerPivot: true);
             var badgeScale = hovered ? Vector3.One : new Vector3(0.76f, 0.76f, 1f);
-            bv.StartAnimation(nameof(Visual.Scale), CreateSpringVector3(c, badgeScale, 0.74f, 32));
+            using var badgeAnim = CreateSpringVector3(c, badgeScale, 0.74f, 32);
+            bv.StartAnimation(nameof(Visual.Scale), badgeAnim);
         }
     }
 
@@ -502,8 +542,10 @@ public static class MotionService
         var targetLift = pressed
             ? new Vector3(0f, -1f, 0f)
             : state.IsHovered ? new Vector3(0f, -2.5f, 0f) : Vector3.Zero;
-        visual.StartAnimation(nameof(Visual.Scale), CreateSpringVector3(c, targetScale, 0.84f, 28));
-        visual.StartAnimation("Translation", CreateSpringVector3(c, targetLift, 0.86f, 28));
+        using var scaleAnim = CreateSpringVector3(c, targetScale, 0.84f, 28);
+        using var liftAnim = CreateSpringVector3(c, targetLift, 0.86f, 28);
+        visual.StartAnimation(nameof(Visual.Scale), scaleAnim);
+        visual.StartAnimation("Translation", liftAnim);
     }
 
     /// <summary>
@@ -668,7 +710,8 @@ public static class MotionService
     }
 
     /// <summary>
-    /// Top-anchored frosted glass dropdown / suggestion overlay unfurl & fold.
+    /// Top-anchored frosted glass dropdown / suggestion overlay unfurl & fold using pure Opacity + Translation
+    /// (never Scale, so AcrylicBlur and text are never resampled and blurred).
     /// Completely interruptible if user resumes typing mid-dismissal.
     /// </summary>
     public static void SetOverlayVisible(FrameworkElement overlay, bool visible)
@@ -680,7 +723,7 @@ public static class MotionService
             return;
         }
         var token = ++state.Token;
-        var visual = PrepareVisual(overlay, topCenterPivot: true);
+        var visual = PrepareVisual(overlay);
 
         if (visible)
         {
@@ -704,23 +747,24 @@ public static class MotionService
             return;
         }
 
+        visual.StopAnimation(nameof(Visual.Scale));
+        visual.Scale = Vector3.One;
         var c = visual.Compositor;
         if (visible)
         {
             var wasHidden = visual.Opacity <= 0.04f;
-            visual.StartAnimation(nameof(Visual.Opacity),
-                CreateScalarKeyFrame(c, 1f, 155, EaseOutQuint(c), wasHidden ? 0f : null));
-            visual.StartAnimation("Translation",
-                CreateSpringVector3(c, Vector3.Zero, 0.86f, 34, wasHidden ? new Vector3(0f, -8f, 0f) : null));
-            visual.StartAnimation(nameof(Visual.Scale),
-                CreateSpringVector3(c, Vector3.One, 0.86f, 34, wasHidden ? new Vector3(0.975f, 0.96f, 1f) : null));
+            using var opacityAnim = CreateScalarKeyFrame(c, 1f, 155, EaseOutQuint(c), wasHidden ? 0f : null);
+            using var slideAnim = CreateSpringVector3(c, Vector3.Zero, 0.86f, 34, wasHidden ? new Vector3(0f, -8f, 0f) : null);
+            visual.StartAnimation(nameof(Visual.Opacity), opacityAnim);
+            visual.StartAnimation("Translation", slideAnim);
         }
         else
         {
             var batch = c.CreateScopedBatch(CompositionBatchTypes.Animation);
-            visual.StartAnimation(nameof(Visual.Opacity), CreateScalarKeyFrame(c, 0f, 125, EaseInCubic(c)));
-            visual.StartAnimation("Translation", CreateVector3KeyFrame(c, new Vector3(0f, -6f, 0f), 125, EaseInCubic(c)));
-            visual.StartAnimation(nameof(Visual.Scale), CreateVector3KeyFrame(c, new Vector3(0.98f, 0.97f, 1f), 125, EaseInCubic(c)));
+            using var opacityAnim = CreateScalarKeyFrame(c, 0f, 125, EaseInCubic(c));
+            using var slideAnim = CreateVector3KeyFrame(c, new Vector3(0f, -6f, 0f), 125, EaseInCubic(c));
+            visual.StartAnimation(nameof(Visual.Opacity), opacityAnim);
+            visual.StartAnimation("Translation", slideAnim);
             batch.End();
             batch.Completed += (_, _) =>
             {

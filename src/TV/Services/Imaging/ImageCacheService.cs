@@ -42,6 +42,7 @@ public sealed partial class ImageCacheService : IDisposable
     private readonly HttpClient _client;
     private readonly DispatcherQueue? _dispatcher;
     private readonly SemaphoreSlim _networkGate = new(24, 24);
+    private readonly SemaphoreSlim _backgroundQuotaGate = new(6, 6);
     private readonly SemaphoreSlim _decodeGate = new(6, 6);
     private readonly SemaphoreSlim _diskGate = new(2, 2);
     private readonly ArtworkRequests<BitmapImage?> _pending = new();
@@ -195,6 +196,11 @@ public sealed partial class ImageCacheService : IDisposable
     private readonly LinkedList<WarmItem> _warm = new();
     private int _warmBytes;
     private readonly Queue<ArtworkSource> _lookahead = new();
+    private CancellationTokenSource _prefetchBatchCts = new();
+    private readonly Queue<(string Path, byte[] Data, long Generation)> _diskQueue = new();
+    private readonly object _diskQueueLock = new();
+    private int _diskWorkers;
+    private const int MaxDiskQueueItems = 24;
     private int _warming;
 
     private byte[]? RecentlyFetched(string key)
@@ -245,36 +251,44 @@ public sealed partial class ImageCacheService : IDisposable
             if (IsCoolingDown(url) || RecentlyFetched(url) != null || _pendingBytes.Contains(RequestKey(Interlocked.Read(ref _generation), url))) continue;
             next.Add(item);
         }
+        CancellationToken batchToken;
         lock (_memoryLock)
         {
             if (_disposed) return;
             _lookahead.Clear();
             foreach (var url in next) _lookahead.Enqueue(url);
+            // New batch replaces the previous one and cancels its in-flight/queued prefetch readers.
+            _prefetchBatchCts.Cancel();
+            _prefetchBatchCts = new CancellationTokenSource();
+            batchToken = _prefetchBatchCts.Token;
             while (_warming < Math.Min(4, _lookahead.Count))
             {
                 _warming++;
-                _ = Task.Run(WarmAsync);
+                _ = Task.Run(() => WarmAsync(batchToken));
             }
         }
     }
 
-    private async Task WarmAsync()
+    private async Task WarmAsync(CancellationToken batchToken)
     {
-        while (true)
+        try
         {
-            ArtworkSource key;
-            lock (_memoryLock)
+            while (!batchToken.IsCancellationRequested)
             {
-                if (_disposed || _lookahead.Count == 0)
+                ArtworkSource key;
+                lock (_memoryLock)
                 {
-                    _warming--;
-                    return;
+                    if (_disposed || _lookahead.Count == 0 || batchToken.IsCancellationRequested) return;
+                    key = _lookahead.Dequeue();
                 }
-                key = _lookahead.Dequeue();
+                try { await GetBytesCachedAsync(key, batchToken, background: true).ConfigureAwait(false); }
+                catch (OperationCanceledException) { if (batchToken.IsCancellationRequested) return; }
+                catch (Exception ex) { Diagnostics.Log($"封面预取失败 {ex.GetType().Name}"); }
             }
-            try { await GetBytesCachedAsync(key, CancellationToken.None).ConfigureAwait(false); }
-            catch (OperationCanceledException) { }
-            catch (Exception ex) { Diagnostics.Log($"封面预取失败 {ex.GetType().Name}"); }
+        }
+        finally
+        {
+            lock (_memoryLock) _warming--;
         }
     }
 
@@ -362,17 +376,17 @@ public sealed partial class ImageCacheService : IDisposable
         return Math.Clamp((int)Math.Min(width, 1440L * width / height), 1, requested);
     }
 
-    private Task<ArtworkBytes?> GetBytesCachedAsync(ArtworkSource source, CancellationToken token)
+    private Task<ArtworkBytes?> GetBytesCachedAsync(ArtworkSource source, CancellationToken token, bool background = false)
     {
         var url = source.Key;
         token.ThrowIfCancellationRequested();
         if (RecentlyFetched(url) is { } data) return Task.FromResult<ArtworkBytes?>(new ArtworkBytes(data, false));
         if (_disposed || IsCoolingDown(url)) return Task.FromResult<ArtworkBytes?>(null);
         var generation = Interlocked.Read(ref _generation);
-        return _pendingBytes.RunAsync(RequestKey(generation, url), ct => LoadOrFetchBytesCoreAsync(source, generation, ct), token);
+        return _pendingBytes.RunAsync(RequestKey(generation, url), ct => LoadOrFetchBytesCoreAsync(source, generation, background, ct), token);
     }
 
-    private async Task<ArtworkBytes?> LoadOrFetchBytesCoreAsync(ArtworkSource source, long generation, CancellationToken token)
+    private async Task<ArtworkBytes?> LoadOrFetchBytesCoreAsync(ArtworkSource source, long generation, bool background, CancellationToken token)
     {
         var url = source.Key;
         try
@@ -410,16 +424,17 @@ public sealed partial class ImageCacheService : IDisposable
             byte[] raw;
             for (int attempt = 0; ; attempt++)
             {
+                var bgHeld = false;
+                var fgHeld = false;
                 try
                 {
+                    // Background prefetch may hold at most 6 of the 24 network slots, leaving 18 reserved for visible covers.
+                    if (background) { await _backgroundQuotaGate.WaitAsync(token).ConfigureAwait(false); bgHeld = true; }
                     await _networkGate.WaitAsync(token).ConfigureAwait(false);
-                    try
-                    {
-                        token.ThrowIfCancellationRequested();
-                        if (_disposed || generation != Interlocked.Read(ref _generation)) return null;
-                        raw = await FetchImageBytesAsync(source, token).ConfigureAwait(false);
-                    }
-                    finally { _networkGate.Release(); }
+                    fgHeld = true;
+                    token.ThrowIfCancellationRequested();
+                    if (_disposed || generation != Interlocked.Read(ref _generation)) return null;
+                    raw = await FetchImageBytesAsync(source, token).ConfigureAwait(false);
                     break;
                 }
                 catch (Exception ex) when (attempt == 0 && !token.IsCancellationRequested && !_disposed &&
@@ -428,12 +443,17 @@ public sealed partial class ImageCacheService : IDisposable
                 {
                     await Task.Delay(180, token).ConfigureAwait(false);
                 }
+                finally
+                {
+                    if (fgHeld) _networkGate.Release();
+                    if (bgHeld) _backgroundQuotaGate.Release();
+                }
             }
             if (!LooksLikeImage(raw)) throw new InvalidDataException("图片地址返回了非图片内容。");
             token.ThrowIfCancellationRequested();
             _failed.TryRemove(url, out _);
             Remember(url, raw, generation);
-            _ = Task.Run(() => PersistNormalizedToDiskAsync(path, raw, generation), CancellationToken.None);
+            QueuePersistNormalized(path, raw, generation);
             return new(raw, false);
         }
         catch (OperationCanceledException) when (token.IsCancellationRequested) { throw; }
@@ -545,6 +565,38 @@ public sealed partial class ImageCacheService : IDisposable
         throw new InvalidDataException("图片重定向次数过多。");
     }
 
+    private void QueuePersistNormalized(string path, byte[] raw, long generation)
+    {
+        lock (_diskQueueLock)
+        {
+            if (_disposed || _diskQueue.Count >= MaxDiskQueueItems) return;
+            _diskQueue.Enqueue((path, raw, generation));
+            if (_diskWorkers < 2)
+            {
+                _diskWorkers++;
+                _ = Task.Run(ProcessDiskQueueAsync);
+            }
+        }
+    }
+
+    private async Task ProcessDiskQueueAsync()
+    {
+        while (true)
+        {
+            (string Path, byte[] Data, long Generation) item;
+            lock (_diskQueueLock)
+            {
+                if (_diskQueue.Count == 0)
+                {
+                    _diskWorkers--;
+                    return;
+                }
+                item = _diskQueue.Dequeue();
+            }
+            await PersistNormalizedToDiskAsync(item.Path, item.Data, item.Generation).ConfigureAwait(false);
+        }
+    }
+
     private async Task PersistNormalizedToDiskAsync(string path, byte[] raw, long generation)
     {
         var temp = $"{path}.{Guid.NewGuid():N}.tmp";
@@ -643,6 +695,7 @@ public sealed partial class ImageCacheService : IDisposable
             _warm.Clear();
             _warmBytes = 0;
             _lookahead.Clear();
+            _prefetchBatchCts.Cancel();
             while (_memory.Count > target && _lru.Last is { } last)
             {
                 _lru.RemoveLast();
@@ -667,7 +720,9 @@ public sealed partial class ImageCacheService : IDisposable
             _warm.Clear();
             _warmBytes = 0;
             _lookahead.Clear();
+            _prefetchBatchCts.Cancel();
         }
+        lock (_diskQueueLock) _diskQueue.Clear();
         _failed.Clear();
     }
 

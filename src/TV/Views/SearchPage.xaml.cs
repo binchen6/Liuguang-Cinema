@@ -446,6 +446,11 @@ public sealed partial class SearchPage : Page
 
     private void OnResultContainerChanging(ListViewBase sender, ContainerContentChangingEventArgs e)
     {
+        if (e.InRecycleQueue)
+        {
+            if (e.Item is VodCardViewModel cardVm) cardVm.OnContainerRecycled();
+            return;
+        }
         if (e.ItemContainer.ContentTemplateRoot is FrameworkElement card)
             _resultCards.Reset(card);
     }

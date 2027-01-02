@@ -89,6 +89,7 @@ public sealed class NavigationRailController
     private readonly Func<FrameworkElement?> _targetResolver;
     private ScrollViewer? _innerScroller;
     private bool _hasPlaced;
+    private bool _scrollSyncQueued;
     private int _syncVersion;
     private bool _waitingLayout;
     private int _layoutWaitPasses;
@@ -213,7 +214,14 @@ public sealed class NavigationRailController
 
     private void OnInnerScrollViewChanged(object? sender, ScrollViewerViewChangedEventArgs e)
     {
-        ApplyImmediate(animate: false, bringIntoView: false);
+        if (_scrollSyncQueued || !_host.IsLoaded) return;
+        _scrollSyncQueued = true;
+        _host.DispatcherQueue.TryEnqueue(() =>
+        {
+            _scrollSyncQueued = false;
+            if (_host.IsLoaded && _host.XamlRoot is not null)
+                ApplyImmediate(animate: false, bringIntoView: false);
+        });
     }
 
     private void ScheduleSync(int version, bool animate, bool bringIntoView, int retry)

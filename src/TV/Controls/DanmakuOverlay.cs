@@ -58,8 +58,6 @@ public sealed partial class DanmakuOverlay : Canvas
         public DanmakuMotion ScrollMotion;
         public bool ScrollRunning;
         public bool ScrollCompleted;
-        public int MotionVersion;
-        public CompositionScopedBatch? MotionBatch;
         public DanmakuEntry Entry = null!;
         public int Row;
         public double Started;
@@ -382,7 +380,7 @@ public sealed partial class DanmakuOverlay : Canvas
         {
             var node = _active[i];
             var completed = IsHorizontalScroll(node.Entry.Mode)
-                ? node.ScrollCompleted
+                ? (node.ScrollRunning ? _clock.Time - node.Started >= node.Duration + 0.05 : node.ScrollCompleted)
                 : _clock.Time - node.Started >= node.Duration;
             if (completed) Recycle(i);
         }
@@ -397,7 +395,7 @@ public sealed partial class DanmakuOverlay : Canvas
             _next < _comments.Length && _comments[_next].Seconds <= due; tried++)
         {
             var entry = _comments[_next++];
-            if (IsAllowed(entry) && TrySpawn(entry)) spawned++;
+            if (IsAllowed(entry) && TrySpawn(entry, now)) spawned++;
         }
 
         UpdateRendering();
@@ -416,7 +414,7 @@ public sealed partial class DanmakuOverlay : Canvas
 
     private static bool IsHorizontalScroll(DanmakuMode mode) => mode is DanmakuMode.Scroll or DanmakuMode.Reverse;
 
-    private bool TrySpawn(DanmakuEntry entry)
+    private bool TrySpawn(DanmakuEntry entry, long nowTimestamp)
     {
         if (entry.Mode==DanmakuMode.Special) return SpawnSpecial(entry);
         var scroll = entry.Mode == DanmakuMode.Scroll;
@@ -434,18 +432,20 @@ public sealed partial class DanmakuOverlay : Canvas
             {
                 if (scroll)
                 {
-                    if (lane.Tail is not { Entry.Mode: DanmakuMode.Scroll } tail ||
-                        PositionX(tail) + tail.Width + gap > _width) continue;
+                    if (lane.Tail is not { Entry.Mode: DanmakuMode.Scroll } tail) continue;
+                    var tailX = PositionX(tail, nowTimestamp);
+                    if (tailX + tail.Width + gap > _width) continue;
                     node ??= PrepareNode(entry);
-                    if (!DanmakuTimeline.CanEnterLane(_width, PositionX(tail) + tail.Width, TravelSpeed(tail), TravelSpeed(node), gap))
+                    if (!DanmakuTimeline.CanEnterLane(_width, tailX + tail.Width, TravelSpeed(tail), TravelSpeed(node), gap))
                         continue;
                 }
                 else if (reverse)
                 {
-                    if (lane.Tail is not { Entry.Mode: DanmakuMode.Reverse } tail ||
-                        PositionX(tail) - gap < 0) continue;
+                    if (lane.Tail is not { Entry.Mode: DanmakuMode.Reverse } tail) continue;
+                    var tailX = PositionX(tail, nowTimestamp);
+                    if (tailX - gap < 0) continue;
                     node ??= PrepareNode(entry);
-                    if (!DanmakuTimeline.CanEnterReverseLane(_width, PositionX(tail), TravelSpeed(tail), TravelSpeed(node), gap))
+                    if (!DanmakuTimeline.CanEnterReverseLane(_width, tailX, TravelSpeed(tail), TravelSpeed(node), gap))
                         continue;
                 }
                 else
@@ -462,7 +462,7 @@ public sealed partial class DanmakuOverlay : Canvas
             // layout for every live comment while their compositor animations run.
             if (node.Root.Parent is null) Children.Add(node.Root);
             node.Root.Opacity = 1;
-            Place(node);
+            Place(node, nowTimestamp);
             return true;
         }
         if (node is not null) ReturnToPool(node);
@@ -495,8 +495,8 @@ public sealed partial class DanmakuOverlay : Canvas
         }
 
         var width = measured.Width;
-        node.Root.Width = measured.Width;
-        node.Root.Height = measured.Height;
+        if (node.Root.Width != measured.Width) node.Root.Width = measured.Width;
+        if (node.Root.Height != measured.Height) node.Root.Height = measured.Height;
 
         node.Started = _clock.Time;
         node.Width = width;
@@ -522,17 +522,19 @@ public sealed partial class DanmakuOverlay : Canvas
 
     private double TravelSpeed(DanmakuNode node) => (_width + node.Width + OffscreenPadding) / node.Duration;
 
-    private double PositionX(DanmakuNode node)
+    private double PositionX(DanmakuNode node, long timestamp)
     {
         if (!IsHorizontalScroll(node.Entry.Mode)) return Math.Max(8, (_width - node.Width) * 0.5);
-        if (node.ScrollRunning) return node.ScrollMotion.At(Stopwatch.GetTimestamp());
+        if (node.ScrollRunning) return node.ScrollMotion.At(timestamp);
         var traveled = (_clock.Time - node.Started) * TravelSpeed(node);
         return node.Entry.Mode == DanmakuMode.Reverse
             ? -node.Width + traveled
             : _width - traveled;
     }
 
-    private void Place(DanmakuNode node)
+    private void Place(DanmakuNode node) => Place(node, Stopwatch.GetTimestamp());
+
+    private void Place(DanmakuNode node, long timestamp)
     {
         if (node.Visual is null)
         {
@@ -544,8 +546,8 @@ public sealed partial class DanmakuOverlay : Canvas
             PositionSpecial(node,_clock.Running && !_motionStalled);
             return;
         }
-        var now = Stopwatch.GetTimestamp();
-        var x = PositionX(node);
+        var now = timestamp;
+        var x = PositionX(node, now);
         var y = (float)(_rowTop + node.Row * _rowStride);
         if (!IsHorizontalScroll(node.Entry.Mode) || !_clock.Running || _motionStalled)
         {
@@ -566,7 +568,6 @@ public sealed partial class DanmakuOverlay : Canvas
         _linearEasing ??= compositor.CreateLinearEasingFunction();
         node.Animation ??= compositor.CreateVector3KeyFrameAnimation();
         var animation = node.Animation;
-        StopMotionBatch(node);
         node.Visual.StopAnimation("Translation");
         animation.Duration = TimeSpan.FromSeconds(remaining);
         animation.InsertKeyFrame(0, new((float)x, y, 0), _linearEasing);
@@ -574,21 +575,7 @@ public sealed partial class DanmakuOverlay : Canvas
         node.ScrollMotion = new(now, x, end, remaining);
         node.ScrollRunning = true;
         node.ScrollCompleted = false;
-        var batch = compositor.CreateScopedBatch(CompositionBatchTypes.Animation);
-        node.MotionBatch = batch;
-        var version = node.MotionVersion;
-        batch.Completed += (_, _) =>
-        {
-            if (node.MotionVersion != version) return;
-            node.ScrollCompleted = true;
-            node.MotionBatch = null;
-            batch.Dispose();
-            var idx = _active.IndexOf(node);
-            if (idx >= 0)
-                Recycle(idx);
-        };
         node.Visual.StartAnimation("Translation", animation);
-        batch.End();
     }
 
     private void FreezeScrolling(long now)
@@ -611,7 +598,6 @@ public sealed partial class DanmakuOverlay : Canvas
 
     private void FreezeNode(DanmakuNode node, double x, float y)
     {
-        StopMotionBatch(node);
         node.ScrollRunning = false;
         node.ScrollCompleted = node.Entry.Mode switch
         {
@@ -693,18 +679,10 @@ public sealed partial class DanmakuOverlay : Canvas
 
     private static void StopNode(DanmakuNode node)
     {
-        StopMotionBatch(node);
         if (node.Entry.Mode==DanmakuMode.Special) ResetSpecial(node);
         if (!IsHorizontalScroll(node.Entry.Mode)) return;
         node.ScrollRunning = false;
         node.Visual?.StopAnimation("Translation");
-    }
-
-    private static void StopMotionBatch(DanmakuNode node)
-    {
-        node.MotionVersion++;
-        node.MotionBatch?.Dispose();
-        node.MotionBatch = null;
     }
 
     private void ReturnToPool(DanmakuNode node)

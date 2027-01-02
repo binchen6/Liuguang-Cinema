@@ -35,7 +35,8 @@ public sealed partial class MainWindow : Window, IDisposable
     private bool _compact;
     private OverlappedPresenter? _playerOverlappedPresenter;
     private OverlappedPresenterState? _overlappedState;
-    private SystemBackdrop? _defaultSystemBackdrop;
+    private bool _isWindowMinimized;
+    private bool _isWindowDeactivated;
     private bool _leavingPlayer;
     private Task? _leavePlayerTask;
     private readonly WindowTray? _tray;
@@ -87,16 +88,9 @@ public sealed partial class MainWindow : Window, IDisposable
             AppTitleBar.Children.Remove(NavPane);
             AppBackdrop.Visibility = Visibility.Collapsed;
         }
-        else
-        {
-            try
-            {
-                if (Microsoft.UI.Composition.SystemBackdrops.MicaController.IsSupported())
-                    SystemBackdrop = new MicaBackdrop();
-            }
-            catch (Exception ex) { Diagnostics.Log($"Mica 背景不可用，已降级纯色背景: {ex.GetType().Name}"); }
-        }
-        _defaultSystemBackdrop = SystemBackdrop;
+        // AppCanvasGradientBrush / AppBackgroundBrush are fully opaque: MicaBackdrop would be
+        // invisible while still forcing DWM backdrop sampling. Keep SystemBackdrop null.
+        SystemBackdrop = null;
         ExtendsContentIntoTitleBar = true;
         try
         {
@@ -112,7 +106,8 @@ public sealed partial class MainWindow : Window, IDisposable
             var stateChanged = overlappedState != _overlappedState;
             _overlappedState = overlappedState;
             var minimized = overlappedState == OverlappedPresenterState.Minimized;
-            if (_owner==null) MotionService.SetWindowMinimized(minimized);
+            _isWindowMinimized = minimized;
+            if (_owner==null) SyncBackgroundSleep();
             if (minimized && stateChanged) App.Services.TrimIdleMemory(24);
             if (args.DidPresenterChange || stateChanged)
             {
@@ -216,6 +211,8 @@ public sealed partial class MainWindow : Window, IDisposable
         };
         Activated += (_, args) =>
         {
+            _isWindowDeactivated = args.WindowActivationState == WindowActivationState.Deactivated;
+            if (_owner == null) SyncBackgroundSleep();
             if (!_closing && args.WindowActivationState == WindowActivationState.Deactivated)
             {
                 PointerFeedback.Clear();
@@ -227,7 +224,7 @@ public sealed partial class MainWindow : Window, IDisposable
         _tray.VisibilityChanged += (_, _) =>
         {
             var hidden = _tray.IsHidden;
-            if (_owner==null) MotionService.SetWindowMinimized(hidden);
+            if (_owner==null) SyncBackgroundSleep();
             if (hidden) App.Services.TrimIdleMemory(16);
         };
         _tray.EndingSession += () =>
@@ -905,6 +902,12 @@ public sealed partial class MainWindow : Window, IDisposable
         UpdateWindowChrome();
     }
 
+    private void SyncBackgroundSleep()
+    {
+        var trayHidden = _tray?.IsHidden == true;
+        MotionService.SetWindowMinimized(_isWindowMinimized || trayHidden || _isWindowDeactivated);
+    }
+
     private void UpdateWindowChrome()
     {
         var presenterKind = AppWindow.Presenter.Kind;
@@ -917,18 +920,14 @@ public sealed partial class MainWindow : Window, IDisposable
         if (ContentFrame.Content is CastPage cast && _currentTag == "cast")
             cast.SetFullScreenLayout(isCastFullScreen);
         AppBackdrop.Visibility = isPlayer ? Visibility.Collapsed : Visibility.Visible;
-        var systemBackdrop = isPlayer ? null : _defaultSystemBackdrop;
-        if (!ReferenceEquals(SystemBackdrop, systemBackdrop)) SystemBackdrop = systemBackdrop;
+        if (SystemBackdrop is not null) SystemBackdrop = null;
 
         AppTitleBar.Visibility = showExtendedTitleBar ? Visibility.Visible : Visibility.Collapsed;
         if (showExtendedTitleBar && !IsPlaybackOnly) UpdatePaneLayout();
         else TitleBarRow.Height = new GridLength(0);
 
         ContentFrame.Background = isPlayer ? PlayerBlackBrush : null;
-        if (isPlayer)
-            ShellRoot.Background = PlayerBlackBrush;
-        else if (ThemeResources.ResolveThemeBrush(ShellRoot, "AppBackgroundBrush") is { } appBackground)
-            ShellRoot.Background = appBackground;
+        ShellRoot.Background = isPlayer ? PlayerBlackBrush : null;
 
         if (AppWindowTitleBar.IsCustomizationSupported())
         {

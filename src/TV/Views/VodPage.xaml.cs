@@ -23,6 +23,7 @@ public sealed partial class VodPage : Page
     private bool _syncingCategory;
     private bool _browseLayoutReady;
     private bool _backToTopVisible;
+    private bool _resizeQueued;
 
     public VodPage()
     {
@@ -71,12 +72,24 @@ public sealed partial class VodPage : Page
 
     private void OnVodResize(object sender, SizeChangedEventArgs e)
     {
-        var narrow = e.NewSize.Width < 760;
-        var edge = DesktopSpacing.Edge(e.NewSize.Width);
+        if (_resizeQueued) return;
+        _resizeQueued = true;
+        DispatcherQueue.TryEnqueue(Microsoft.UI.Dispatching.DispatcherQueuePriority.Low, () =>
+        {
+            _resizeQueued = false;
+            if (IsLoaded) ApplyVodLayout(ActualWidth, ActualHeight);
+        });
+    }
+
+    private void ApplyVodLayout(double layoutWidth, double layoutHeight)
+    {
+        if (layoutWidth <= 0 || layoutHeight <= 0) return;
+        var narrow = layoutWidth < 760;
+        var edge = DesktopSpacing.Edge(layoutWidth);
         VodRoot.Padding = new Thickness(edge, 4, Math.Max(4, edge - 14), 6);
         WelcomeCopy.Padding = new Thickness(narrow ? 22 : 36);
-        WelcomeCopy.MaxWidth = Math.Max(250, Math.Min(520, e.NewSize.Width - 58));
-        WelcomeFrame.Height = Math.Clamp(Math.Min(e.NewSize.Width * .32, e.NewSize.Height * .56), 270, 480);
+        WelcomeCopy.MaxWidth = Math.Max(250, Math.Min(520, layoutWidth - 58));
+        WelcomeFrame.Height = Math.Clamp(Math.Min(layoutWidth * .32, layoutHeight * .56), 270, 480);
         for (var i = 0; i < WelcomeLinks.Children.Count; i++)
         {
             var item = (Button)WelcomeLinks.Children[i];
@@ -85,7 +98,7 @@ public sealed partial class VodPage : Page
             Grid.SetColumnSpan(item, narrow ? 3 : 1);
             item.MinHeight = narrow ? 74 : 106;
         }
-        var width = e.NewSize.Width;
+        var width = layoutWidth;
         var slim = width < 630;
         var stacked = width < 1110;
         var tiny = width < 510;
@@ -516,11 +529,16 @@ public sealed partial class VodPage : Page
 
     private void OnPosterContainerChanging(ListViewBase sender, ContainerContentChangingEventArgs args)
     {
+        if (args.InRecycleQueue)
+        {
+            if (args.Item is VodCardViewModel cardVm) cardVm.OnContainerRecycled();
+            return;
+        }
         if (args.ItemContainer.ContentTemplateRoot is FrameworkElement card)
             _posterCards.Reset(card);
     }
 
-    private void OnPosterViewportChanged(object sender, SizeChangedEventArgs args) => ResizeShelf();
+    private void OnPosterViewportChanged(object sender, SizeChangedEventArgs args) => OnVodResize(sender, args);
 
     private void OnSpotlightSizeChanged(object sender, SizeChangedEventArgs args)
     {
@@ -654,6 +672,7 @@ public sealed partial class VodPage : Page
             AcFunVodProvider.Supports(site) || TangDouVodProvider.Supports(site) || WweHighlightsProvider.Supports(site) ||
             KanqiuVodProvider.Supports(site) || TuXiaoBeiVodProvider.Supports(site));
         var wide = CoverStyle.SelectedIndex switch { 1 => true, 2 => false, _ => video };
+        if (_postersScroll is null) _postersScroll = VisualTreeHelpers.FindDescendant<ScrollViewer>(Posters);
         var viewport = _postersScroll?.ViewportWidth ?? 0;
         var available = viewport > 0 ? Math.Min(Posters.ActualWidth, viewport) : Posters.ActualWidth;
         var layout = CoverLayout.Measure(available, wide, CoverSize.SelectedIndex, XamlRoot?.RasterizationScale ?? 1);

@@ -934,6 +934,43 @@
         <Setter Property="controls:GlassOpticsEngine.Profile" Value="Card" />
     </Style>
 
+    <!-- 三页统一海报卡框 / 槽位间距 / 角标规范：Badge 左上、Rating 右上、RadiusTag 圆角与统一高度内边距 -->
+    <Style x:Key="PosterCardFrameStyle" TargetType="Border" BasedOn="{StaticResource GlassOpticalPanelBorderStyle}">
+        <Setter Property="CornerRadius" Value="{StaticResource RadiusCard}" />
+        <Setter Property="BorderThickness" Value="1" />
+        <Setter Property="BorderBrush" Value="{ThemeResource GlassEdgeBrush}" />
+        <Setter Property="Background" Value="{ThemeResource PosterPlaceholderBrush}" />
+    </Style>
+    <Style x:Key="PosterGridItemContainerStyle" TargetType="GridViewItem">
+        <Setter Property="Padding" Value="0" />
+        <Setter Property="Margin" Value="{StaticResource PosterCardSlotMargin}" />
+        <Setter Property="HorizontalContentAlignment" Value="Stretch" />
+        <Setter Property="VerticalContentAlignment" Value="Stretch" />
+    </Style>
+    <Style x:Key="PosterShelfItemContainerStyle" TargetType="ListViewItem">
+        <Setter Property="Padding" Value="0" />
+        <Setter Property="Margin" Value="{StaticResource PosterShelfItemMargin}" />
+        <Setter Property="HorizontalContentAlignment" Value="Stretch" />
+        <Setter Property="VerticalContentAlignment" Value="Stretch" />
+    </Style>
+    <Style x:Key="PosterBadgeBaseStyle" TargetType="Border">
+        <Setter Property="Background" Value="{ThemeResource GlassDarkBadgeBrush}" />
+        <Setter Property="BorderBrush" Value="#2EFFFFFF" />
+        <Setter Property="BorderThickness" Value="1" />
+        <Setter Property="CornerRadius" Value="{StaticResource RadiusTag}" />
+        <Setter Property="Height" Value="{StaticResource PosterBadgeHeight}" />
+        <Setter Property="Padding" Value="{StaticResource PosterBadgePadding}" />
+        <Setter Property="Margin" Value="{StaticResource PosterBadgeInset}" />
+        <Setter Property="VerticalAlignment" Value="Top" />
+    </Style>
+    <Style x:Key="PosterBadgeTagStyle" TargetType="Border" BasedOn="{StaticResource PosterBadgeBaseStyle}">
+        <Setter Property="HorizontalAlignment" Value="Left" />
+        <Setter Property="MaxWidth" Value="112" />
+    </Style>
+    <Style x:Key="PosterBadgeRatingStyle" TargetType="Border" BasedOn="{StaticResource PosterBadgeBaseStyle}">
+        <Setter Property="HorizontalAlignment" Value="Right" />
+    </Style>
+
     <Style x:Key="GlassOpticalChipBorderStyle" TargetType="Border">
         <Setter Property="CornerRadius" Value="{StaticResource RadiusCard}" />
     </Style>

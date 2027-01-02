@@ -3,7 +3,7 @@
     xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
     xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
     xmlns:controls="using:TV.Controls">
-    <Grid x:Name="ShellRoot" Background="{ThemeResource AppBackgroundBrush}">
+    <Grid x:Name="ShellRoot" Background="Transparent">
         <Grid.RowDefinitions>
             <RowDefinition x:Name="TitleBarRow" Height="66" />
             <RowDefinition Height="*" />

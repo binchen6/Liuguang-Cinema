@@ -1,5 +1,6 @@
 using System.Runtime.CompilerServices;
 using Microsoft.UI.Xaml;
+using Microsoft.UI.Xaml.Media;
 using TV.Views;
 
 namespace TV.Controls;
@@ -25,13 +26,14 @@ public sealed class CardHoverTracker
 
     private CardParts Resolve(FrameworkElement card)
     {
-        if (_cache.TryGetValue(card, out var cached) && (cached.Art is not null || cached.Overlay is not null))
+        if (_cache.TryGetValue(card, out var cached))
             return cached;
         var overlay = _withPlayOverlay ? VisualTreeHelpers.FindDescendantByName(card, "PlayOverlay") : null;
         var badge = _withPlayOverlay ? VisualTreeHelpers.FindDescendantByName(card, "PlayBadge") : null;
         var art = VisualTreeHelpers.FindDescendantByName(card, _artName);
         var parts = new CardParts(overlay, badge, art);
-        if (art is not null || overlay is not null)
+        // Cache negative lookups once the template has produced children, and wire OnLeave at most once per card.
+        if (art is not null || overlay is not null || VisualTreeHelper.GetChildrenCount(card) > 0)
         {
             _cache.AddOrUpdate(card, parts);
             PointerFeedback.OnLeave(card, () => MotionService.ReleaseCardHover(card, overlay, badge, art));

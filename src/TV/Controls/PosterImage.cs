@@ -20,6 +20,7 @@ public static class PosterImage
     {
         public int Version;
         public Action? Cancel;
+        public string? AppliedUrl;
     }
 
     private static readonly ConditionalWeakTable<Image, LoadState> LoadStates = new();
@@ -161,28 +162,38 @@ public static class PosterImage
             image.Loaded += OnCacheLoaded;
             image.Unloaded += OnCacheUnloaded;
         }
-        ResetCachedImage(image, state);
+        ResetCachedImage(image, state, keepSourceUntilLoaded: true);
         if (image.IsLoaded) _ = BindCachedAsync(image, state);
     }
 
     private static void OnCacheLoaded(object sender, RoutedEventArgs args)
     {
-        if (sender is Image image && image.Source is null && LoadStates.TryGetValue(image, out var state) &&
-            state.Cancel is null) _ = BindCachedAsync(image, state);
+        if (sender is Image image && LoadStates.TryGetValue(image, out var state) && state.Cancel is null)
+        {
+            var url = GetCachedSource(image);
+            if (image.Source is null || !string.Equals(state.AppliedUrl, url, StringComparison.Ordinal))
+                _ = BindCachedAsync(image, state);
+        }
     }
 
     private static void OnCacheUnloaded(object sender, RoutedEventArgs args)
     {
-        if (sender is Image image && LoadStates.TryGetValue(image, out var state)) ResetCachedImage(image, state);
+        // Keep the decoded bitmap on the Image so recycling back into view never flashes a placeholder.
+        if (sender is Image image && LoadStates.TryGetValue(image, out var state)) ResetCachedImage(image, state, keepSourceUntilLoaded: true);
     }
 
-    private static void ResetCachedImage(Image image, LoadState state)
+    private static void ResetCachedImage(Image image, LoadState state, bool keepSourceUntilLoaded)
     {
         ++state.Version;
         var cancel = state.Cancel;
         state.Cancel = null;
         cancel?.Invoke();
-        image.Source = null;
+        var url = GetCachedSource(image);
+        if (!keepSourceUntilLoaded || string.IsNullOrWhiteSpace(url))
+        {
+            image.Source = null;
+            state.AppliedUrl = null;
+        }
     }
 
     private static async Task BindCachedAsync(Image image, LoadState state)
@@ -197,6 +208,7 @@ public static class PosterImage
             var bitmap = await cache.GetImageAsync(url, owner.Token);
             if (state.Version != version || !image.IsLoaded) return;
             image.Source = bitmap;
+            state.AppliedUrl = bitmap is not null ? url : null;
             if (bitmap is not null && GetAutoFit(image)) Apply(image);
         }
         catch (OperationCanceledException) { }

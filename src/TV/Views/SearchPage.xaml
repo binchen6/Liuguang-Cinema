@@ -267,6 +267,7 @@
                               controls:ViewportPaging.More="{Binding MoreSearchResults}"
                               controls:ViewportPaging.Busy="{Binding LoadingResultsPage}"
                               SelectionMode="None"
+                              ItemContainerStyle="{StaticResource PosterGridItemContainerStyle}"
                               Background="Transparent"
                               BorderThickness="0"
                               ContainerContentChanging="OnResultContainerChanging"
@@ -279,18 +280,11 @@
                                 <ItemsWrapGrid Orientation="Horizontal" ItemWidth="206" ItemHeight="382" />
                             </ItemsPanelTemplate>
                         </GridView.ItemsPanel>
-                        <GridView.ItemContainerStyle>
-                            <Style TargetType="GridViewItem">
-                                <Setter Property="Padding" Value="0" />
-                                <Setter Property="Margin" Value="0" />
-                                <Setter Property="HorizontalContentAlignment" Value="Stretch" />
-                                    <Setter Property="VerticalContentAlignment" Value="Stretch" />
-                            </Style>
-                        </GridView.ItemContainerStyle>
+
                         <GridView.ItemTemplate>
                             <DataTemplate>
                                     <Button Style="{StaticResource MediaTileStyle}" ToolTipService.ToolTip="{Binding Item.Name}"
-                                            AutomationProperties.Name="{Binding Item.Name}" Margin="0,4,14,16"
+                                            AutomationProperties.Name="{Binding Item.Name}" Margin="0"
                                         Click="OnResultClick"
                                         PointerEntered="OnResultCardIn" PointerExited="OnResultCardOut"
                                         PointerPressed="OnResultCardPressed" PointerReleased="OnResultCardReleased" PointerCanceled="OnResultCardReleased">
@@ -301,46 +295,23 @@
                                                 <RowDefinition Height="Auto" />
                                         </Grid.RowDefinitions>
 
-                                        <Border Grid.Row="0" Style="{StaticResource GlassOpticalPanelBorderStyle}"
-                                                CornerRadius="{StaticResource RadiusCard}"
-                                                BorderThickness="1"
-                                                BorderBrush="{ThemeResource GlassEdgeBrush}"
-                                                Background="{ThemeResource PosterPlaceholderBrush}">
+                                        <Border Grid.Row="0" Style="{StaticResource PosterCardFrameStyle}">
                                             <Grid>
                                                 <Border controls:PosterImage.SceneTitle="{Binding Item.Name}" IsHitTestVisible="False"
                                                         Visibility="{Binding Poster, Converter={StaticResource StringToVisibility}, ConverterParameter=Inverse}" />
                                                 <Image x:Name="ResultArt" Source="{Binding Poster}" controls:PosterImage.ObserveCard="True" Stretch="UniformToFill" controls:PosterImage.AutoFit="True" />
-                                                <Rectangle VerticalAlignment="Bottom" Height="52" IsHitTestVisible="False">
-                                                    <Rectangle.Fill>
-                                                        <LinearGradientBrush StartPoint="0,0" EndPoint="0,1">
-                                                            <GradientStop Color="#000B0B0D" Offset="0" />
-                                                            <GradientStop Color="#720B0B0D" Offset="1" />
-                                                        </LinearGradientBrush>
-                                                    </Rectangle.Fill>
-                                                </Rectangle>
-                                                <Border Visibility="{Binding Badge, Converter={StaticResource StringToVisibility}}"
-                                                        MaxWidth="128"
-                                                        Background="{ThemeResource GlassDarkBadgeBrush}"
-                                                        BorderBrush="#2EFFFFFF" BorderThickness="1"
-                                                        CornerRadius="5" Height="24"
-                                                        Padding="8,0"
-                                                        HorizontalAlignment="Left" VerticalAlignment="Top"
-                                                        Margin="9">
+                                                <Border Style="{StaticResource PosterBadgeTagStyle}"
+                                                        Visibility="{Binding Badge, Converter={StaticResource StringToVisibility}}">
                                                     <TextBlock Text="{Binding Badge}"
                                                                Style="{StaticResource MetaText}"
                                                                FontWeight="SemiBold"
                                                                Foreground="{ThemeResource GlassDarkBadgeInkBrush}"
-                                                               MaxWidth="108" TextTrimming="CharacterEllipsis" VerticalAlignment="Center" />
+                                                               MaxWidth="96" TextTrimming="CharacterEllipsis" VerticalAlignment="Center" />
                                                 </Border>
-                                                <Border Visibility="{Binding Rating, Converter={StaticResource StringToVisibility}}"
-                                                        Background="{ThemeResource GlassDarkBadgeBrush}"
-                                                        BorderBrush="#2EFFFFFF" BorderThickness="1"
-                                                        CornerRadius="5" Height="24"
-                                                        Padding="8,0"
-                                                        HorizontalAlignment="Right" VerticalAlignment="Top"
-                                                        Margin="9">
+                                                <Border Style="{StaticResource PosterBadgeRatingStyle}"
+                                                        Visibility="{Binding Rating, Converter={StaticResource StringToVisibility}}">
                                                     <StackPanel Orientation="Horizontal" Spacing="5" VerticalAlignment="Center">
-                                                        <Ellipse Width="4.5" Height="4.5" Fill="{ThemeResource VermilionBrush}" VerticalAlignment="Center" />
+                                                        <Ellipse Width="4.5" Height="4.5" Fill="{ThemeResource GlassDarkBadgeAccentBrush}" VerticalAlignment="Center" />
                                                         <TextBlock Text="{Binding Rating}"
                                                                    Style="{StaticResource MonoMetaText}"
                                                                    FontWeight="SemiBold"
@@ -417,7 +388,7 @@
                 </Grid>
             </Grid>
 
-        <!-- 五层光学磨砂非抢焦搜索预选浮层：以顶部为锚点弹性展开，随时可打断 -->
+        <!-- 五层光学磨砂非抢焦搜索预选浮层：纯 Opacity + Translation 淡入微移，不重采样模糊层、文字始终清晰 -->
         <controls:GlassSurface x:Name="SuggestionsOverlay"
                                Grid.Row="1" Grid.RowSpan="2" Grid.Column="1"
                                Canvas.ZIndex="40"

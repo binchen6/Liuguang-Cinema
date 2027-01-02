@@ -115,6 +115,17 @@ public sealed partial class VodCardViewModel : ObservableObject
         Poster = null;
     }
 
+    internal void OnContainerRecycled()
+    {
+        _priorityLoaded = false;
+        _largeArtwork = false;
+        if (_visibleViews <= 0)
+        {
+            StopVisual();
+            Poster = null;
+        }
+    }
+
     private void StopVisual()
     {
         ++_visualRevision;
@@ -216,22 +227,15 @@ public sealed partial class VodCardViewModel : ObservableObject
         {
             if (Poster == null && large && _services.Images.TryGetPreview(primaryUrl) is { } preview)
                 Poster = preview;
-            var fetched = await _services.Images.GetImageAsync(primaryUrl, large, token);
+            var urls = new List<string>(3);
+            if (!string.IsNullOrWhiteSpace(primaryUrl)) urls.Add(primaryUrl);
+            if (item.WidePicture is { Length: > 0 } alternate && !urls.Contains(alternate)) urls.Add(alternate);
+            if (item.DoubanPicture is { Length: > 0 } linked && !urls.Contains(linked) &&
+                !item.LinkedTemporary && NativeVodProviderRouter.AllowsAutomaticTitleSearch(item.SiteKey, SourceSite))
+                urls.Add(linked);
+            var fetched = await FetchCoverWithHedgeAsync(urls, large, token);
             if (revision != _visualRevision) return;
             if (fetched is not null) Poster = fetched;
-            if (Poster == null && item.WidePicture is { Length: > 0 } alternate && alternate != primaryUrl)
-            {
-                var fallback = await _services.Images.GetImageAsync(alternate, large, token);
-                if (revision != _visualRevision) return;
-                if (fallback != null) Poster = fallback;
-            }
-            if (Poster == null && item.DoubanPicture is { Length: > 0 } linked && linked != primaryUrl &&
-                !item.LinkedTemporary && NativeVodProviderRouter.AllowsAutomaticTitleSearch(item.SiteKey, SourceSite))
-            {
-                var fallback = await _services.Images.GetImageAsync(linked, large, token);
-                if (revision != _visualRevision) return;
-                if (fallback != null) Poster = fallback;
-            }
         }
         Rating = item.Rating ?? string.Empty;
         if (item.LinkedTemporary || !NativeVodProviderRouter.AllowsAutomaticTitleSearch(item.SiteKey, SourceSite)) return;
@@ -279,6 +283,52 @@ public sealed partial class VodCardViewModel : ObservableObject
         finally
         {
             if (revision == _visualRevision) IsMetadataLoading = false;
+        }
+    }
+
+    // Start primary immediately; if it hasn't answered in 1.2s (or fails early), start the next
+    // candidate concurrently. First non-null bitmap wins and releases the remaining reader slots.
+    private async Task<BitmapImage?> FetchCoverWithHedgeAsync(List<string> urls, bool large, CancellationToken token)
+    {
+        if (urls.Count == 0) return null;
+        using var linked = CancellationTokenSource.CreateLinkedTokenSource(token);
+        var pending = new List<Task<BitmapImage?>>(urls.Count);
+        var started = 0;
+        void LaunchNext()
+        {
+            if (started >= urls.Count) return;
+            pending.Add(_services.Images.GetImageAsync(urls[started++], large, linked.Token));
+        }
+        LaunchNext();
+        try
+        {
+            while (pending.Count > 0 || started < urls.Count)
+            {
+                token.ThrowIfCancellationRequested();
+                if (pending.Count == 0) { LaunchNext(); continue; }
+                var any = Task.WhenAny(pending);
+                Task winner = started < urls.Count
+                    ? await Task.WhenAny(any, Task.Delay(1200, token))
+                    : await any;
+                if (winner != any)
+                {
+                    LaunchNext();
+                    continue;
+                }
+                var completed = (Task<BitmapImage?>)await any;
+                pending.Remove(completed);
+                BitmapImage? image;
+                try { image = await completed; }
+                catch (OperationCanceledException) when (token.IsCancellationRequested) { throw; }
+                catch { image = null; }
+                if (image is not null) return image;
+                if (started < urls.Count) LaunchNext();
+            }
+            return null;
+        }
+        finally
+        {
+            linked.Cancel();
         }
     }
 }

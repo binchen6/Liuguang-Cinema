@@ -151,7 +151,7 @@ public static partial class GlassOpticsEngine
     public static void NotifyGeometryChanged(FrameworkElement pointerHost)
     {
         if (Sessions.TryGetValue(pointerHost, out var session))
-            session.SyncGeometry();
+            session.InvalidateGeometry();
     }
 
     internal static bool TracksPointer(FrameworkElement element) => Sessions.TryGetValue(element, out _);
@@ -273,7 +273,16 @@ public static partial class GlassOpticsEngine
         private bool _wired;
         private bool _watchingMotion;
         private bool _visualsReady;
+        private bool _rootAttached;
         private bool _visualsUnavailable;
+        private bool _geometryDirty = true;
+        private bool _geometrySyncQueued;
+        private int _hoverFadeVersion;
+        private bool _hasIncidentSample;
+        private Vector2 _lastIncidentDir;
+        private float _lastIncidentOpacity;
+        private float _lastIncidentWarmth;
+        private Vector2 _lastIncidentSize;
         private bool _isHovering;
         private bool _pressed;
         private bool _dragging;
@@ -316,19 +325,23 @@ public static partial class GlassOpticsEngine
             {
                 ClearChildVisual();
                 _visualHost.Loaded -= OnVisualLoaded;
+                _visualHost.Unloaded -= OnVisualUnloaded;
                 _visualHost.SizeChanged -= OnVisualSizeChanged;
                 _visualHost = visualHost;
                 _visualHost.Loaded += OnVisualLoaded;
+                _visualHost.Unloaded += OnVisualUnloaded;
                 _visualHost.SizeChanged += OnVisualSizeChanged;
                 _visualsUnavailable = false;
             }
             _mode = mode;
             _profile = profile;
             _radiusOverride = radiusOverride;
+            _geometryDirty = true;
             if (_visualsReady)
             {
+                AttachRootVisual();
                 ApplyPalette();
-                SyncGeometry();
+                SyncGeometry(force: true);
                 OnMotionChanged(this, EventArgs.Empty);
             }
             else if (ShouldEagerlyAttachSolarLayer && _visualHost.IsLoaded)
@@ -338,21 +351,35 @@ public static partial class GlassOpticsEngine
         }
 
         /// <summary>
-        /// Materialize static light layer on load for architectural glass panels (GlassSurface, Ambient, Rail),
-        /// while keeping transparent buttons, virtualized Cards, and small Controls clean until pointer hover or incident light.
+        /// Materialize static light layer on load for architectural glass panels (Ambient, Rail).
+        /// GlassSurface already renders resting bevel/skylight in its XAML template layers.
         /// </summary>
         private bool ShouldEagerlyAttachSolarLayer =>
             !Accessibility.HighContrast &&
-            (_mode == GlassOpticsMode.Ambient ||
-             _pointerHost is GlassSurface ||
-             _profile == GlassOpticsProfile.Rail);
+            _pointerHost is not GlassSurface &&
+            (_mode == GlassOpticsMode.Ambient || _profile == GlassOpticsProfile.Rail);
 
         private void SyncRestingLight()
         {
-            if (_rootVisual is not null) _rootVisual.IsVisible = CanRenderAny;
             var opacity = ShouldEagerlyAttachSolarLayer ? 1f : 0f;
-            if (_solarAmbientVisual is not null) _solarAmbientVisual.Opacity = opacity;
-            if (_solarBevelVisual is not null) _solarBevelVisual.Opacity = opacity;
+            if (_solarAmbientVisual is not null)
+            {
+                _solarAmbientVisual.Opacity = opacity;
+                _solarAmbientVisual.IsVisible = opacity > 0f;
+            }
+            if (_solarBevelVisual is not null)
+            {
+                _solarBevelVisual.Opacity = opacity;
+                _solarBevelVisual.IsVisible = opacity > 0f;
+            }
+            if (!CanAnimatePointer && _hoverVisualGroup is not null)
+            {
+                _hoverFadeVersion++;
+                _hoverVisualGroup.StopAnimation(nameof(Visual.Opacity));
+                _hoverVisualGroup.Opacity = 0f;
+                _hoverVisualGroup.IsVisible = false;
+            }
+            if (_rootVisual is not null) _rootVisual.IsVisible = CanRenderAny;
         }
 
         private void Wire()
@@ -363,6 +390,7 @@ public static partial class GlassOpticsEngine
             _pointerHost.Unloaded += OnUnloaded;
             _pointerHost.ActualThemeChanged += OnThemeChanged;
             _visualHost.Loaded += OnVisualLoaded;
+            _visualHost.Unloaded += OnVisualUnloaded;
             _visualHost.SizeChanged += OnVisualSizeChanged;
 
             _pointerHost.AddHandler(UIElement.PointerEnteredEvent, _enteredHandler, handledEventsToo: true);
@@ -386,6 +414,7 @@ public static partial class GlassOpticsEngine
             _pointerHost.Unloaded -= OnUnloaded;
             _pointerHost.ActualThemeChanged -= OnThemeChanged;
             _visualHost.Loaded -= OnVisualLoaded;
+            _visualHost.Unloaded -= OnVisualUnloaded;
             _visualHost.SizeChanged -= OnVisualSizeChanged;
 
             _pointerHost.RemoveHandler(UIElement.PointerEnteredEvent, _enteredHandler);
@@ -403,13 +432,40 @@ public static partial class GlassOpticsEngine
         private void OnPointerHostLoaded(object sender, RoutedEventArgs e)
         {
             _visualsUnavailable = false;
-            if (ShouldEagerlyAttachSolarLayer) TryEnsureVisuals();
+            if (_visualsReady)
+            {
+                AttachRootVisual();
+                SyncGeometry(force: true);
+                SyncRestingLight();
+            }
+            else if (ShouldEagerlyAttachSolarLayer) TryEnsureVisuals();
         }
 
         private void OnVisualLoaded(object sender, RoutedEventArgs e)
         {
-            if (ShouldEagerlyAttachSolarLayer)
+            if (_visualsReady)
+            {
+                AttachRootVisual();
+                SyncGeometry(force: true);
+                SyncRestingLight();
+            }
+            else if (ShouldEagerlyAttachSolarLayer)
                 TryEnsureVisuals();
+        }
+
+        private void AttachRootVisual()
+        {
+            if (!_visualsReady || _rootVisual is null || !_visualHost.IsLoaded) return;
+            if (!_rootAttached)
+            {
+                try
+                {
+                    ElementCompositionPreview.SetElementChildVisual(_visualHost, _rootVisual);
+                    _rootAttached = true;
+                }
+                catch (COMException) { return; }
+            }
+            WatchMotion();
         }
 
         private void WatchMotion()
@@ -426,16 +482,32 @@ public static partial class GlassOpticsEngine
             _watchingMotion = false;
         }
 
-        private void OnUnloaded(object sender, RoutedEventArgs e)
+        private void OnUnloaded(object sender, RoutedEventArgs e) => DetachRootVisual();
+
+        private void OnVisualUnloaded(object sender, RoutedEventArgs e) => DetachRootVisual();
+
+        private void DetachRootVisual()
         {
             StopWatchingMotion();
-            ClearChildVisual();
+            _hoverFadeVersion++;
+            _isHovering = _pressed = _dragging = false;
+            if (_hoverVisualGroup is not null)
+            {
+                _hoverVisualGroup.StopAnimation(nameof(Visual.Opacity));
+                _hoverVisualGroup.Opacity = 0f;
+                _hoverVisualGroup.IsVisible = false;
+            }
+            if (_rootAttached)
+            {
+                try { ElementCompositionPreview.SetElementChildVisual(_visualHost, null); } catch { }
+                _rootAttached = false;
+            }
         }
 
         private void OnThemeChanged(FrameworkElement sender, object args)
         {
             ApplyPalette();
-            SyncGeometry();
+            SyncGeometry(force: true);
             SyncRestingLight();
         }
 
@@ -445,8 +517,10 @@ public static partial class GlassOpticsEngine
             {
                 _pressed = _dragging = _isHovering = false;
 
+                _hoverFadeVersion++;
                 _hoverVisualGroup.StopAnimation(nameof(Visual.Opacity));
                 _hoverVisualGroup.Opacity = 0f;
+                _hoverVisualGroup.IsVisible = false;
                 if (_rippleVisual is not null)
                 {
                     _rippleVisual.StopAnimation(nameof(Visual.Opacity));
@@ -470,6 +544,8 @@ public static partial class GlassOpticsEngine
                 {
                     _incidentGroup.StopAnimation(nameof(Visual.Opacity));
                     _incidentGroup.Opacity = 0f;
+                    _incidentGroup.IsVisible = false;
+                    _hasIncidentSample = false;
                 }
                 return;
             }
@@ -509,21 +585,45 @@ public static partial class GlassOpticsEngine
             }
 
             var size = new Vector2(_width, _height);
-            _incidentGroup.Size = size;
-            _incidentDiffuseVisual!.Size = size;
-            _incidentRimVisual!.Size = size;
-
             var clampedDir = new Vector2(Math.Clamp(direction.X, -1.6f, 1.6f), Math.Clamp(direction.Y, -1.6f, 1.6f));
-            var rx = Math.Clamp(_width * 0.52f, 92f, 420f);
-            var ry = Math.Clamp(_height * 1.18f, 68f, 260f);
-            _incidentDiffuseBrush!.EllipseRadius = new Vector2(rx, ry);
-
-            var rimR = Math.Clamp(MathF.Max(_width, _height) * 0.58f, 90f, 360f);
-            _incidentRimBrush!.EllipseRadius = new Vector2(rimR, rimR * 0.84f);
-
             var incidenceCos = 0.62f / MathF.Sqrt(0.3844f + clampedDir.LengthSquared());
             var fresnelGain = 0.58f + 1.55f * Fresnel(incidenceCos);
             var targetOpacity = Math.Clamp(illuminance * fresnelGain, 0f, 0.96f);
+
+            if (_hasIncidentSample &&
+                _incidentGroup.IsVisible &&
+                Vector2.DistanceSquared(clampedDir, _lastIncidentDir) < 0.0009f &&
+                MathF.Abs(targetOpacity - _lastIncidentOpacity) < 0.012f &&
+                MathF.Abs(warmth - _lastIncidentWarmth) < 0.02f &&
+                size == _lastIncidentSize)
+            {
+                return;
+            }
+
+            _hasIncidentSample = true;
+            _lastIncidentDir = clampedDir;
+            _lastIncidentOpacity = targetOpacity;
+            _lastIncidentWarmth = warmth;
+            _lastIncidentSize = size;
+
+            if (_incidentGroup.Size != size)
+            {
+                _incidentGroup.Size = size;
+                _incidentDiffuseVisual!.Size = size;
+                _incidentRimVisual!.Size = size;
+            }
+            if (!_incidentGroup.IsVisible) _incidentGroup.IsVisible = true;
+
+            var rx = Math.Clamp(_width * 0.52f, 92f, 420f);
+            var ry = Math.Clamp(_height * 1.18f, 68f, 260f);
+            var diffuseRadius = new Vector2(rx, ry);
+            if (_incidentDiffuseBrush!.EllipseRadius != diffuseRadius)
+                _incidentDiffuseBrush.EllipseRadius = diffuseRadius;
+
+            var rimR = Math.Clamp(MathF.Max(_width, _height) * 0.58f, 90f, 360f);
+            var rimRadius = new Vector2(rimR, rimR * 0.84f);
+            if (_incidentRimBrush!.EllipseRadius != rimRadius)
+                _incidentRimBrush.EllipseRadius = rimRadius;
 
             // Diffuse wash enters from the sunward side; Fresnel rim focuses right along the sunward beveled edge
             var diffuseCenter = new Vector2(
@@ -565,7 +665,16 @@ public static partial class GlassOpticsEngine
             _incidentRimBrush.ColorStops.Add(_compositor.CreateColorGradientStop(1.00f, Color.FromArgb(0, 186, 218, 255)));
         }
 
-        private void OnVisualSizeChanged(object sender, SizeChangedEventArgs e) => SyncGeometry();
+        private void OnVisualSizeChanged(object sender, SizeChangedEventArgs e)
+        {
+            if (_geometrySyncQueued || !_visualHost.IsLoaded) return;
+            _geometrySyncQueued = true;
+            _visualHost.DispatcherQueue.TryEnqueue(() =>
+            {
+                _geometrySyncQueued = false;
+                if (_visualsReady && _visualHost.IsLoaded) SyncGeometry(force: true);
+            });
+        }
 
         private bool CanRenderAny => !Accessibility.HighContrast && _mode != GlassOpticsMode.Off;
 
@@ -591,7 +700,11 @@ public static partial class GlassOpticsEngine
         private bool TryEnsureVisuals()
         {
             if (_visualsUnavailable || !CanRenderAny || !_visualHost.IsLoaded) return false;
-            if (_visualsReady) return true;
+            if (_visualsReady)
+            {
+                AttachRootVisual();
+                return true;
+            }
             try
             {
                 CreateVisuals();
@@ -652,6 +765,7 @@ public static partial class GlassOpticsEngine
             // Hover optical group
             _hoverVisualGroup = c.CreateContainerVisual();
             _hoverVisualGroup.Opacity = 0f;
+            _hoverVisualGroup.IsVisible = false;
 
             // Layer 1: Volumetric specular transmission + Snell lateral refraction
             _transmissionBrush = c.CreateRadialGradientBrush();
@@ -718,21 +832,33 @@ public static partial class GlassOpticsEngine
             _rootVisual.Children.InsertAtTop(_rippleVisual);
 
             ElementCompositionPreview.SetElementChildVisual(_visualHost, _rootVisual);
+            _rootAttached = true;
             _visualsReady = true;
+            _hasIncidentSample = false;
             SyncRestingLight();
             WatchMotion();
             ApplyPalette();
-            SyncGeometry();
+            SyncGeometry(force: true);
+        }
+
+        public void InvalidateGeometry()
+        {
+            _geometryDirty = true;
+            SyncGeometry(force: true);
         }
 
         private void ClearChildVisual()
         {
             StopWatchingMotion();
-            if (_visualsReady)
+            if (_visualsReady || _rootAttached)
             {
                 try { ElementCompositionPreview.SetElementChildVisual(_visualHost, null); } catch { }
             }
             _visualsReady = false;
+            _rootAttached = false;
+            _hoverFadeVersion++;
+            _hasIncidentSample = false;
+            _geometryDirty = true;
             _isHovering = false;
             _pressed = _dragging = false;
             _lastX = _lastY = -1000f;
@@ -776,12 +902,16 @@ public static partial class GlassOpticsEngine
             _incidentOpacityAnim = null;
         }
 
-        public void SyncGeometry()
+        public void SyncGeometry() => SyncGeometry(force: false);
+
+        private void SyncGeometry(bool force)
         {
             if (!_visualsReady || _rootVisual is null) return;
             var w = (float)_visualHost.ActualWidth;
             var h = (float)_visualHost.ActualHeight;
             if (w <= 1f || h <= 1f) return;
+            if (!force && !_geometryDirty && MathF.Abs(w - _width) < 0.5f && MathF.Abs(h - _height) < 0.5f) return;
+            _geometryDirty = false;
             _width = w;
             _height = h;
 
@@ -1098,7 +1228,24 @@ public static partial class GlassOpticsEngine
             if (!CanAnimatePointer) return;
             var point = e.GetCurrentPoint(_visualHost);
             if (point.PointerDeviceType == PointerDeviceType.Touch) return;
+            if (IsOverNestedOpticsSession(e.OriginalSource as DependencyObject))
+            {
+                if (HasPointer) ReleasePointer();
+                return;
+            }
             TrackPoint((float)point.Position.X, (float)point.Position.Y, point.Properties.IsLeftButtonPressed || point.IsInContact);
+        }
+
+        private bool IsOverNestedOpticsSession(DependencyObject? source)
+        {
+            for (var element = source; element is not null && element != _pointerHost;
+                element = VisualTreeHelper.GetParent(element))
+            {
+                if (element is FrameworkElement child && Sessions.TryGetValue(child, out var session) &&
+                    !ReferenceEquals(session, this) && session.CanAnimatePointer)
+                    return true;
+            }
+            return false;
         }
 
         private void TrackPoint(float x, float y, bool contact)
@@ -1218,12 +1365,7 @@ public static partial class GlassOpticsEngine
             var isPrimary = point.Properties.IsLeftButtonPressed || (point.PointerDeviceType != PointerDeviceType.Mouse && point.IsInContact);
             var isSecondary = point.Properties.IsRightButtonPressed;
             if (!isPrimary && !isSecondary) return;
-            for (var element = e.OriginalSource as DependencyObject; element is not null && element != _pointerHost;
-                element = VisualTreeHelper.GetParent(element))
-            {
-                if (element is FrameworkElement child && Sessions.TryGetValue(child, out var session) && session.CanAnimatePointer)
-                    return;
-            }
+            if (IsOverNestedOpticsSession(e.OriginalSource as DependencyObject)) return;
             if (!TryEnsureVisuals()) return;
             if (_width <= 1f || _height <= 1f) SyncGeometry();
             var pt = point.Position;
@@ -1338,10 +1480,24 @@ public static partial class GlassOpticsEngine
         private void AnimateHoverOpacity(float target, int durationMs, CompositionEasingFunction easing)
         {
             if (_compositor is null || _hoverVisualGroup is null) return;
+            var version = ++_hoverFadeVersion;
+            if (!_hoverVisualGroup.IsVisible) _hoverVisualGroup.IsVisible = true;
             using var anim = _compositor.CreateScalarKeyFrameAnimation();
             anim.InsertKeyFrame(1.0f, target, easing);
             anim.Duration = TimeSpan.FromMilliseconds(durationMs);
             _hoverVisualGroup.StartAnimation(nameof(Visual.Opacity), anim);
+            if (target <= 0.001f)
+                _ = HideHoverGroupAfterFadeAsync(durationMs + 40, version);
+        }
+
+        private async Task HideHoverGroupAfterFadeAsync(int delayMs, int version)
+        {
+            await Task.Delay(delayMs);
+            if (version == _hoverFadeVersion && !_isHovering && _hoverVisualGroup is not null)
+            {
+                _hoverVisualGroup.Opacity = 0f;
+                _hoverVisualGroup.IsVisible = false;
+            }
         }
 
         private void TriggerCausticRipple(float x, float y)

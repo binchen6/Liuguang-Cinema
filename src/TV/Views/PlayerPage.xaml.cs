@@ -82,6 +82,7 @@ public sealed partial class PlayerPage : Page, IDisposable
     private readonly PointerEventHandler _pointerMovedHandler;
     private const long HideIdleMs = 3000;
     private const long MoveSampleThrottleMs = 200;
+    private const long HiddenWakeThrottleMs = 30;
 
     private readonly HashSet<FlyoutBase> _openMenus = [];
     private bool _cursorHidden;
@@ -2933,6 +2934,8 @@ public sealed partial class PlayerPage : Page, IDisposable
             return;
         }
 
+        if (now - _lastMoveSampleTick < HiddenWakeThrottleMs) return;
+        _lastMoveSampleTick = now;
         if (e.Pointer.PointerDeviceType == PointerDeviceType.Mouse && !HasPhysicalWakeMovement()) return;
 
         _lastPointerActivityTick = now;
@@ -3121,13 +3124,14 @@ public sealed partial class PlayerPage : Page, IDisposable
 
     private bool HasPhysicalWakeMovement()
     {
-        if (!TryGetOwnedScreenCursor(out var current) || !TryConvertToClientDip(current, out var client) ||
-            !IsPointInsideElement(this, client)) return false;
+        if (!TryGetOwnedScreenCursor(out var current)) return false;
         var moved = !_hasHiddenCursorPos || Math.Abs(current.X - _hiddenCursorScreenPos.X) >= 3 ||
             Math.Abs(current.Y - _hiddenCursorScreenPos.Y) >= 3;
+        if (!moved) return false;
+        if (!TryConvertToClientDip(current, out var client) || !IsPointInsideElement(this, client)) return false;
         _lastScreenCursorPos = current;
         _hasLastScreenCursorPos = true;
-        return moved;
+        return true;
     }
 
     private void SetChromeVisible(bool visible, bool fromPointerMove = false)

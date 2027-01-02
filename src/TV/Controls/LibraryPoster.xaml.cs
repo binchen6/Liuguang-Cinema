@@ -12,6 +12,7 @@ public sealed partial class LibraryPoster : UserControl, IDisposable
     private bool _artworkDirty;
     private bool _artworkQueued;
     private string? _overrideTitle;
+    private string? _appliedPicture;
 
     public void Dispose() => CancelPendingLoad();
 
@@ -97,7 +98,6 @@ public sealed partial class LibraryPoster : UserControl, IDisposable
         CancelPendingLoad();
         var work = new CancellationTokenSource();
         _load = work;
-        Artwork.Source = null;
         if (_overrideTitle is not null)
         {
             _overrideTitle = null;
@@ -133,7 +133,19 @@ public sealed partial class LibraryPoster : UserControl, IDisposable
                     if (info.Picture.Length > 0) picture = info.Picture;
                 }
                 var bitmap = await services.Images.GetImageAsync(picture, token);
-                if (!token.IsCancellationRequested) Artwork.Source = bitmap;
+                if (!token.IsCancellationRequested)
+                {
+                    if (bitmap is not null)
+                    {
+                        Artwork.Source = bitmap;
+                        _appliedPicture = picture;
+                    }
+                    else if (!string.Equals(_appliedPicture, picture, StringComparison.Ordinal) || string.IsNullOrEmpty(picture))
+                    {
+                        Artwork.Source = null;
+                        _appliedPicture = null;
+                    }
+                }
             }
             catch (OperationCanceledException) when (token.IsCancellationRequested) { }
             catch (Exception ex) { Diagnostics.Log("媒体库封面: " + ex.GetType().Name); }

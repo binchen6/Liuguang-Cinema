@@ -10,6 +10,10 @@ namespace TV.Views;
 public sealed partial class LibraryPage : Page
 {
     private bool _dialogOpen;
+    private bool _resizeQueued;
+    private bool _coverLayoutQueued;
+    private GridView? _cachedScrollGrid;
+    private ScrollViewer? _cachedScrollViewer;
 
     private async void OnOpenMagnetClick(object sender, RoutedEventArgs e)
     {
@@ -92,10 +96,15 @@ public sealed partial class LibraryPage : Page
         UpdateCoverLayout(grid);
     }
 
-    private static void UpdateCoverLayout(GridView? grid)
+    private void UpdateCoverLayout(GridView? grid)
     {
         if (grid?.ItemsPanelRoot is not ItemsWrapGrid panel || grid.ActualWidth <= 20) return;
-        var viewport = VisualTreeHelpers.FindDescendant<ScrollViewer>(grid)?.ViewportWidth ?? 0;
+        if (!ReferenceEquals(_cachedScrollGrid, grid) || _cachedScrollViewer is not { IsLoaded: true })
+        {
+            _cachedScrollGrid = grid;
+            _cachedScrollViewer = VisualTreeHelpers.FindDescendant<ScrollViewer>(grid);
+        }
+        var viewport = _cachedScrollViewer?.ViewportWidth ?? 0;
         var width = viewport > 0 ? Math.Min(viewport, grid.ActualWidth) : grid.ActualWidth;
         var wide = grid.Name is "LocalGrid" or "DownloadsGrid" ||
             grid.Name == "HistoryGrid" && grid.Items.Count > 0 &&
@@ -113,7 +122,7 @@ public sealed partial class LibraryPage : Page
         ViewModel.SelectedTab = SegmentList.SelectedIndex;
         SetHistoryEditMode(false);
         MotionService.SlideAcross(ContentHost, SegmentList.SelectedIndex > previous ? 12 : -12);
-        DispatcherQueue.TryEnqueue(UpdateVisibleCoverLayout);
+        QueueVisibleCoverLayout();
     }
 
     private void OnManageHistoryClick(object sender, RoutedEventArgs e) =>
@@ -345,12 +354,25 @@ public sealed partial class LibraryPage : Page
 
     private void OnPageSizeChanged(object sender, SizeChangedEventArgs e)
     {
-        var width = e.NewSize.Width;
+        if (_resizeQueued) return;
+        _resizeQueued = true;
+        DispatcherQueue.TryEnqueue(Microsoft.UI.Dispatching.DispatcherQueuePriority.Low, () =>
+        {
+            _resizeQueued = false;
+            if (!IsLoaded) return;
+            ApplyHeaderLayout(ActualWidth, ActualHeight);
+            QueueVisibleCoverLayout();
+        });
+    }
+
+    private void ApplyHeaderLayout(double width, double height)
+    {
+        if (width <= 0 || height <= 0) return;
         var narrow = width < 910 * AppTypography.Scale;
         BiliEntryLabel.Visibility = width < 560 * AppTypography.Scale ? Visibility.Collapsed : Visibility.Visible;
         var mediaToolbarNarrow = width < 1100 * AppTypography.Scale;
         var veryNarrow = width < 540;
-        RootLayout.Padding = DesktopSpacing.Body(width, e.NewSize.Height);
+        RootLayout.Padding = DesktopSpacing.Body(width, height);
         var stacked = width < 990 * AppTypography.Scale;
         Grid.SetColumnSpan(SegmentTrack, stacked ? 2 : 1);
         Grid.SetColumn(TabTools, stacked ? 0 : 1);
@@ -374,8 +396,17 @@ public sealed partial class LibraryPage : Page
         Grid.SetColumn(MediaServerOpsPane, mediaToolbarNarrow ? 0 : 1);
         Grid.SetColumnSpan(MediaServerOpsPane, mediaToolbarNarrow ? 2 : 1);
         MediaServerOpsPane.HorizontalAlignment = mediaToolbarNarrow ? HorizontalAlignment.Left : HorizontalAlignment.Right;
+    }
 
-        DispatcherQueue.TryEnqueue(() => UpdateVisibleCoverLayout());
+    private void QueueVisibleCoverLayout()
+    {
+        if (_coverLayoutQueued) return;
+        _coverLayoutQueued = true;
+        DispatcherQueue.TryEnqueue(() =>
+        {
+            _coverLayoutQueued = false;
+            if (IsLoaded) UpdateVisibleCoverLayout();
+        });
     }
 
     private void OnBiliLibraryClick(object sender, RoutedEventArgs e) => App.Window.OpenBilibiliLibrary();
